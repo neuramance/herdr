@@ -48,21 +48,12 @@ pub(crate) fn render_tab_bar(
     } else {
         0
     };
-    let title_cap = title_width_cap(
+    let desired_widths = tab_widths(
         &label_widths,
         &title_widths,
         padding,
         content.width.saturating_sub(new_tab_width),
     );
-    let desired_widths = label_widths
-        .iter()
-        .zip(&title_widths)
-        .map(|(label, title)| {
-            (*label)
-                .max((*title).min(title_cap))
-                .saturating_add(padding)
-        })
-        .collect::<Vec<_>>();
     let desired_total = desired_widths
         .iter()
         .copied()
@@ -438,33 +429,43 @@ fn max_tab_scroll(widths: &[u16], available: u16) -> usize {
     start
 }
 
-fn title_width_cap(
+fn tab_widths(
     label_widths: &[u16],
     title_widths: &[u16],
     padding: u16,
     available: u16,
-) -> u16 {
-    let fits = |cap: u16| {
+) -> Vec<u16> {
+    let fitted = |cap: u16| {
         label_widths
             .iter()
             .zip(title_widths)
-            .map(|(label, title)| {
-                u32::from((*label).max((*title).min(cap))) + u32::from(padding) + 1
-            })
-            .sum::<u32>()
-            <= u32::from(available) + 1
+            .map(move |(label, title)| (*label).max((*title).min(cap)))
     };
-    let mut low = 0;
+    let total = |cap: u16| {
+        fitted(cap)
+            .map(|width| u32::from(width) + u32::from(padding) + 1)
+            .sum::<u32>()
+    };
+    let budget = u32::from(available) + 1;
+    let mut cap = 0;
     let mut high = title_widths.iter().copied().max().unwrap_or(0);
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if fits(middle) {
-            low = middle;
+    while cap < high {
+        let middle = cap + (high - cap).div_ceil(2);
+        if total(middle) <= budget {
+            cap = middle;
         } else {
             high = middle - 1;
         }
     }
-    low
+    let mut spare = budget.saturating_sub(total(cap));
+    fitted(cap)
+        .zip(fitted(cap.saturating_add(1)))
+        .map(|(width, grown)| {
+            let extra = u16::from(spare > 0 && grown > width);
+            spare -= u32::from(extra);
+            (width + extra).saturating_add(padding)
+        })
+        .collect()
 }
 
 fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a str {
