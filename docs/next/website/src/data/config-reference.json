@@ -1024,6 +1024,12 @@
           "description": "Blank columns on each side of a tab label."
         },
         {
+          "key": "ui.new_tab_button",
+          "type": "boolean",
+          "default": "true",
+          "description": "Draw the new-tab button at the end of the tab row."
+        },
+        {
           "key": "ui.tab_bar_position",
           "type": "enum",
           "default": "\"top\"",

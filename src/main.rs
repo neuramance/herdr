@@ -326,6 +326,10 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Blank columns on each side of a tab label.
 # tab_padding = 2
 
+# Draw the new-tab button at the end of the tab row.
+# Set false to reclaim its columns; the new_tab keybinding still creates tabs.
+# new_tab_button = true
+
 # Desktop tab row placement: "top" or "bottom".
 # tab_bar_position = "top"
 

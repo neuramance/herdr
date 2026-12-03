@@ -43,7 +43,11 @@ pub(crate) fn render_tab_bar(
     let padding = config.tab_padding.saturating_mul(2);
     let content = tab_bar_content_area(snapshot, area);
     let mouse_chrome = config.mouse_capture;
-    let new_tab_width = if mouse_chrome { NEW_TAB_WIDTH } else { 0 };
+    let new_tab_width = if mouse_chrome && config.new_tab_button {
+        NEW_TAB_WIDTH
+    } else {
+        0
+    };
     let title_cap = title_width_cap(
         &label_widths,
         &title_widths,
@@ -70,7 +74,7 @@ pub(crate) fn render_tab_bar(
     let available = if overflow && mouse_chrome {
         content
             .width
-            .saturating_sub(NEW_TAB_WIDTH)
+            .saturating_sub(new_tab_width)
             .saturating_sub(TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2))
     } else {
         content.width.saturating_sub(new_tab_width)
@@ -114,7 +118,7 @@ pub(crate) fn render_tab_bar(
         x = hits.tab_scroll_left.right();
         content
             .right()
-            .saturating_sub(NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH)
+            .saturating_sub(new_tab_width + TAB_SCROLL_BUTTON_WIDTH)
     } else {
         content.right().saturating_sub(new_tab_width)
     };
@@ -216,14 +220,14 @@ pub(crate) fn render_tab_bar(
             content
                 .right()
                 .saturating_sub(hits.tab_scroll_right.right())
-                .min(NEW_TAB_WIDTH),
+                .min(new_tab_width),
             area.height,
         );
     } else if mouse_chrome {
         hits.new_tab = Rect::new(
             x.min(content.right()),
             area.y,
-            content.right().saturating_sub(x).min(NEW_TAB_WIDTH),
+            content.right().saturating_sub(x).min(new_tab_width),
             area.height,
         );
     }

@@ -24,6 +24,7 @@ pub(crate) struct ClientShellConfig {
     pub(super) show_agent_status_on_tabs: bool,
     pub(super) show_terminal_title_on_tabs: bool,
     pub(super) tab_padding: u16,
+    pub(super) new_tab_button: bool,
     pub(super) spaces: SpacesSidebarConfig,
     pub(super) agents: crate::config::AgentsSidebarConfig,
     pub(super) agent_panel_sort: crate::config::AgentPanelSortConfig,

@@ -124,6 +124,7 @@ impl ClientShellConfig {
             show_agent_status_on_tabs: config.ui.show_agent_status_on_tabs,
             show_terminal_title_on_tabs: config.ui.show_terminal_title_on_tabs,
             tab_padding: config.ui.tab_padding,
+            new_tab_button: config.ui.new_tab_button,
             spaces: config.ui.sidebar.spaces.clone(),
             agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
@@ -354,6 +355,7 @@ impl ClientShellConfig {
                 self.show_agent_status_on_tabs = ui.show_agent_status_on_tabs;
                 self.show_terminal_title_on_tabs = ui.show_terminal_title_on_tabs;
                 self.tab_padding = ui.tab_padding;
+                self.new_tab_button = ui.new_tab_button;
                 self.spaces = ui.sidebar.spaces.clone();
                 self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
