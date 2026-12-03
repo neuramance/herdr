@@ -1,6 +1,7 @@
 use super::*;
 
 const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
+const MIN_TAB_LABEL_WIDTH: u16 = 4;
 const MIN_TAB_STRIP_WIDTH: u16 =
     MIN_TAB_WIDTH + NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2);
 
@@ -24,8 +25,9 @@ pub(crate) fn render_tab_bar(
     let desired_widths = tabs
         .iter()
         .map(|tab| {
-            let label = tab_label(tab);
-            display_width(&label).saturating_add(4).max(MIN_TAB_WIDTH)
+            display_width(&tab_label(tab, config))
+                .max(MIN_TAB_LABEL_WIDTH)
+                .saturating_add(config.tab_padding.saturating_mul(2))
         })
         .collect::<Vec<_>>();
     let content = tab_bar_content_area(snapshot, area);
@@ -92,7 +94,7 @@ pub(crate) fn render_tab_bar(
     let mut first_visible = None;
     let mut last_visible = None;
     for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
-        let name = tab_label(tab);
+        let name = tab_label(tab, config);
         let desired = desired_widths[index];
         let remaining = tab_right.saturating_sub(x);
         let width = desired.min(remaining);
@@ -123,6 +125,18 @@ pub(crate) fn render_tab_bar(
             right_padding = padding.saturating_sub(left) as usize,
         );
         put_text(buffer, rect.x, rect.y, rect.width, &text, style);
+        if !tab.focused {
+            let icon = Rect::new(
+                rect.x.saturating_add(left),
+                rect.y,
+                display_width(tab_status_icon(tab, config)),
+                1,
+            );
+            buffer.set_style(
+                icon.intersection(rect),
+                Style::default().fg(status_color(tab.agent_status, palette)),
+            );
+        }
         hits.tabs.push((rect, tab.tab_id.clone()));
         first_visible.get_or_insert(index);
         last_visible = Some(index);
@@ -371,11 +385,20 @@ fn max_tab_scroll(widths: &[u16], available: u16) -> usize {
     start
 }
 
-fn tab_label(tab: &ClientShellTab) -> String {
-    if tab.zoomed {
-        format!("{} Z", tab.label)
+fn tab_status_icon(tab: &ClientShellTab, config: &ClientShellConfig) -> &'static str {
+    if config.show_agent_status_on_tabs {
+        status_icon(tab.agent_status, config.status_indicators)
     } else {
-        tab.label.clone()
+        ""
+    }
+}
+
+fn tab_label(tab: &ClientShellTab, config: &ClientShellConfig) -> String {
+    let icon = tab_status_icon(tab, config);
+    if tab.zoomed {
+        format!("{icon}{} Z", tab.label)
+    } else {
+        format!("{icon}{}", tab.label)
     }
 }
 

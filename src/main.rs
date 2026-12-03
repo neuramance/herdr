@@ -315,6 +315,13 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # New tabs can still be created with the configured keybinding.
 # hide_tab_bar_when_single_tab = false
 
+# Draw each tab's agent status before its label, in the status color on unfocused tabs.
+# The glyph follows status_indicators.
+# show_agent_status_on_tabs = false
+
+# Blank columns on each side of a tab label.
+# tab_padding = 2
+
 # Desktop tab row placement: "top" or "bottom".
 # tab_bar_position = "top"
 
