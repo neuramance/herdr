@@ -478,9 +478,9 @@ fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a
         .unwrap_or("")
 }
 
-fn tab_status_icon(tab: &ClientShellTab, config: &ClientShellConfig) -> &'static str {
+fn tab_status_icon<'a>(tab: &ClientShellTab, config: &'a ClientShellConfig) -> &'a str {
     if config.show_agent_status_on_tabs {
-        status_icon(tab.agent_status, config.status_indicators)
+        config.status_icon(tab.agent_status)
     } else {
         ""
     }

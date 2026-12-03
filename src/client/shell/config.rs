@@ -129,6 +129,7 @@ impl ClientShellConfig {
             agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
             status_indicators: config.ui.status_indicators,
+            blocked_status_icon: config.ui.blocked_status_icon.clone(),
             sound_enabled: config.ui.sound.enabled,
             toast_delivery: config.ui.toast.delivery,
             toast_delay_seconds: config.ui.toast.delay_seconds,
@@ -360,6 +361,7 @@ impl ClientShellConfig {
                 self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
                 self.status_indicators = ui.status_indicators;
+                self.blocked_status_icon = ui.blocked_status_icon.clone();
                 self.sound_enabled = ui.sound.enabled;
                 self.toast_delivery = ui.toast.delivery;
                 self.toast_delay_seconds = ui.toast.delay_seconds;
@@ -388,6 +390,13 @@ impl ClientShellConfig {
         }
 
         diagnostics
+    }
+
+    pub(super) fn status_icon(&self, status: crate::api::schema::AgentStatus) -> &str {
+        self.blocked_status_icon
+            .as_deref()
+            .filter(|_| status == crate::api::schema::AgentStatus::Blocked)
+            .unwrap_or_else(|| status_icon(status, self.status_indicators))
     }
 
     pub(super) fn layout(

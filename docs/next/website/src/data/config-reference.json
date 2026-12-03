@@ -1115,6 +1115,12 @@
           "description": "Expanded Space sidebar layout. Entries may be token strings or inline { token, fg, bold, dim, rules } style tables. Text-valued built-ins and $name metadata tokens accept up to 16 ordered rules using equals, contains, starts_with, gt, or lt; the first match overrides specified styles. Text conditions optionally accept ignore_case for ASCII matching; numeric conditions require full finite numbers. state_icon and git_status accept fixed styles only. At most 16 rows and 16 tokens per row."
         },
         {
+          "key": "ui.blocked_status_icon",
+          "type": "string",
+          "default": "unset",
+          "description": "Glyph drawn for a blocked agent in place of the status_indicators one. One column wide."
+        },
+        {
           "key": "ui.accent",
           "type": "color",
           "default": "\"cyan\"",
