@@ -983,6 +983,7 @@ pub struct UiConfig {
     /// Hide the tab row when the workspace has one tab. Default: false.
     pub hide_tab_bar_when_single_tab: bool,
     pub show_agent_status_on_tabs: bool,
+    pub show_terminal_title_on_tabs: bool,
     pub tab_padding: u16,
     /// Desktop tab row placement. Default: top.
     pub tab_bar_position: TabBarPositionConfig,
@@ -1222,6 +1223,7 @@ impl Default for UiConfig {
             show_agent_labels_on_pane_borders: false,
             hide_tab_bar_when_single_tab: false,
             show_agent_status_on_tabs: false,
+            show_terminal_title_on_tabs: false,
             tab_padding: 2,
             tab_bar_position: TabBarPositionConfig::Top,
             tab_bar_right: Vec::new(),

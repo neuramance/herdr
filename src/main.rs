@@ -319,6 +319,10 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # The glyph follows status_indicators.
 # show_agent_status_on_tabs = false
 
+# Make the tab row two rows high and draw under each label the terminal title
+# of the tab's agent that most needs attention.
+# show_terminal_title_on_tabs = false
+
 # Blank columns on each side of a tab label.
 # tab_padding = 2
 

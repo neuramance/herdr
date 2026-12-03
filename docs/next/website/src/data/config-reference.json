@@ -1012,6 +1012,12 @@
           "description": "Draw each tab's agent status before its label, in the status color on unfocused tabs."
         },
         {
+          "key": "ui.show_terminal_title_on_tabs",
+          "type": "boolean",
+          "default": "false",
+          "description": "Make the tab row two rows high and draw under each label the terminal title of the tab's agent that most needs attention."
+        },
+        {
           "key": "ui.tab_padding",
           "type": "integer",
           "default": "2",

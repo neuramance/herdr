@@ -122,6 +122,7 @@ impl ClientShellConfig {
             tab_bar_position: config.ui.tab_bar_position,
             hide_tab_bar_when_single_tab: config.ui.hide_tab_bar_when_single_tab,
             show_agent_status_on_tabs: config.ui.show_agent_status_on_tabs,
+            show_terminal_title_on_tabs: config.ui.show_terminal_title_on_tabs,
             tab_padding: config.ui.tab_padding,
             spaces: config.ui.sidebar.spaces.clone(),
             agents: config.ui.sidebar.agents.clone(),
@@ -351,6 +352,7 @@ impl ClientShellConfig {
                 self.tab_bar_position = ui.tab_bar_position;
                 self.hide_tab_bar_when_single_tab = ui.hide_tab_bar_when_single_tab;
                 self.show_agent_status_on_tabs = ui.show_agent_status_on_tabs;
+                self.show_terminal_title_on_tabs = ui.show_terminal_title_on_tabs;
                 self.tab_padding = ui.tab_padding;
                 self.spaces = ui.sidebar.spaces.clone();
                 self.agents = ui.sidebar.agents.clone();
@@ -420,7 +422,9 @@ impl ClientShellConfig {
         .min(cols.saturating_sub(1));
         let main = Rect::new(sidebar_width, 0, cols.saturating_sub(sidebar_width), rows);
         let show_tab_bar = rows > 1 && !(self.hide_tab_bar_when_single_tab && tab_count == 1);
-        let tab_height = u16::from(show_tab_bar);
+        let tab_height = (u16::from(show_tab_bar)
+            + u16::from(show_tab_bar && self.show_terminal_title_on_tabs))
+        .min(rows.saturating_sub(1));
         let (tab_bar, pane_surface) = match self.tab_bar_position {
             TabBarPositionConfig::Top => (
                 Rect::new(main.x, 0, main.width, tab_height),
