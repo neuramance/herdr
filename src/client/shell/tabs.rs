@@ -83,18 +83,12 @@ pub(crate) fn render_tab_bar(
         *tab_scroll = (*tab_scroll).min(max_scroll);
     }
     *reveal_focused_tab = false;
-    let scrolled_labels = &label_widths[*tab_scroll..];
-    let scrolled_titles = &title_widths[*tab_scroll..];
+    let scrolled_widths = &desired_widths[*tab_scroll..];
     let left_marker = if *tab_scroll > 0 { marker_width } else { 0 };
     let room = strip.saturating_sub(left_marker);
-    let mut widths = visible_tab_widths(scrolled_labels, scrolled_titles, padding, room);
-    if marker_width > 0 && widths.len() < scrolled_labels.len() {
-        widths = visible_tab_widths(
-            scrolled_labels,
-            scrolled_titles,
-            padding,
-            room.saturating_sub(marker_width),
-        );
+    let mut widths = visible_tab_widths(scrolled_widths, room);
+    if marker_width > 0 && widths.len() < scrolled_widths.len() {
+        widths = visible_tab_widths(scrolled_widths, room.saturating_sub(marker_width));
     }
 
     let mut x = content.x;
@@ -471,39 +465,21 @@ fn tab_widths(
         .collect()
 }
 
-fn visible_tab_widths(
-    label_widths: &[u16],
-    title_widths: &[u16],
-    padding: u16,
-    room: u16,
-) -> Vec<u16> {
-    let mut end = 0_u32;
-    let fitting = label_widths
-        .iter()
-        .take_while(|label| {
-            end += u32::from(label.saturating_add(padding)) + 1;
-            end <= u32::from(room) + 1
-        })
-        .count();
-    let mut widths = tab_widths(
-        &label_widths[..fitting],
-        &title_widths[..fitting],
-        padding,
-        room,
-    );
-    let start = widths
-        .iter()
-        .map(|width| u32::from(*width) + 1)
-        .sum::<u32>();
-    if let Some(label) = label_widths.get(fitting) {
-        let clipped = u32::from(room)
-            .saturating_sub(start)
-            .min(u32::from(label.saturating_add(padding)));
-        if clipped > 0 {
-            widths.push(clipped as u16);
+fn visible_tab_widths(widths: &[u16], room: u16) -> Vec<u16> {
+    let mut x = 0_u16;
+    let mut visible = Vec::new();
+    for &width in widths {
+        let clipped = width.min(room.saturating_sub(x));
+        if clipped == 0 {
+            break;
         }
+        visible.push(clipped);
+        if clipped < width {
+            break;
+        }
+        x = x.saturating_add(width.saturating_add(1));
     }
-    widths
+    visible
 }
 
 fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a str {
