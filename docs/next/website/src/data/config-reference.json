@@ -1021,7 +1021,7 @@
           "key": "ui.tab_padding",
           "type": "integer",
           "default": "2",
-          "description": "Blank columns on each side of a tab label."
+          "description": "Blank columns on each side of a tab label. A tab stays at least 8 columns wide."
         },
         {
           "key": "ui.new_tab_button",

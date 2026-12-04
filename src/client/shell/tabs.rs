@@ -1,7 +1,6 @@
 use super::*;
 
 const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
-const MIN_TAB_LABEL_WIDTH: u16 = 4;
 const MIN_TAB_STRIP_WIDTH: u16 =
     MIN_TAB_WIDTH + NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2);
 
@@ -32,15 +31,16 @@ pub(crate) fn render_tab_bar(
             }
         })
         .collect::<Vec<_>>();
+    let padding = config.tab_padding.saturating_mul(2);
+    let min_label_width = MIN_TAB_WIDTH.saturating_sub(padding);
     let label_widths = tabs
         .iter()
-        .map(|tab| display_width(&tab_label(tab, config)).max(MIN_TAB_LABEL_WIDTH))
+        .map(|tab| display_width(&tab_label(tab, config)).max(min_label_width))
         .collect::<Vec<_>>();
     let title_widths = titles
         .iter()
         .map(|title| display_width(title))
         .collect::<Vec<_>>();
-    let padding = config.tab_padding.saturating_mul(2);
     let content = tab_bar_content_area(snapshot, area);
     let mouse_chrome = config.mouse_capture;
     let new_tab_width = if mouse_chrome && config.new_tab_button {
@@ -148,7 +148,7 @@ pub(crate) fn render_tab_bar(
         let left = (width.saturating_sub(name_width) / 2).min(
             config
                 .tab_padding
-                .saturating_add(MIN_TAB_LABEL_WIDTH.saturating_sub(name_width) / 2),
+                .saturating_add(min_label_width.saturating_sub(name_width) / 2),
         );
         let text_x = rect.x.saturating_add(left);
         let text_width = rect.width.saturating_sub(left);
@@ -532,11 +532,9 @@ fn tab_status_icon<'a>(tab: &ClientShellTab, config: &'a ClientShellConfig) -> &
 
 fn tab_label(tab: &ClientShellTab, config: &ClientShellConfig) -> String {
     let icon = tab_status_icon(tab, config);
-    if tab.zoomed {
-        format!("{icon}{} Z", tab.label)
-    } else {
-        format!("{icon}{}", tab.label)
-    }
+    let separator = if icon.is_empty() { "" } else { " " };
+    let zoom = if tab.zoomed { " Z" } else { "" };
+    format!("{icon}{separator}{}{zoom}", tab.label)
 }
 
 #[cfg(test)]

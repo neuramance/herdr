@@ -323,7 +323,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # of the tab's agent that most needs attention.
 # show_terminal_title_on_tabs = false
 
-# Blank columns on each side of a tab label.
+# Blank columns on each side of a tab label. A tab stays at least 8 columns wide.
 # tab_padding = 2
 
 # Draw the new-tab button at the end of the tab row.
