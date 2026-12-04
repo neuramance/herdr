@@ -144,14 +144,8 @@ pub(crate) fn render_tab_bar(
         } else {
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
-        let name_width = display_width(&name);
-        let left = (width.saturating_sub(name_width) / 2).min(
-            config
-                .tab_padding
-                .saturating_add(min_label_width.saturating_sub(name_width) / 2),
-        );
-        let text_x = rect.x.saturating_add(left);
-        let text_width = rect.width.saturating_sub(left);
+        let text_x = rect.x.saturating_add(config.tab_padding);
+        let text_width = rect.width.saturating_sub(config.tab_padding);
         buffer.set_style(rect, style);
         put_text(buffer, text_x, rect.y, text_width, &name, style);
         if rect.height > 1 {
