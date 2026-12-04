@@ -62,7 +62,7 @@ pub(crate) fn render_tab_bar(
         .saturating_add(new_tab_width);
     let overflow =
         desired_total > content.width && (!mouse_chrome || content.width >= MIN_TAB_STRIP_WIDTH);
-    let available = if overflow && mouse_chrome {
+    let strip = if overflow && mouse_chrome {
         content
             .width
             .saturating_sub(new_tab_width)
@@ -70,6 +70,8 @@ pub(crate) fn render_tab_bar(
     } else {
         content.width.saturating_sub(new_tab_width)
     };
+    let marker_width = 1_u16.saturating_sub(config.tab_padding);
+    let available = strip.saturating_sub(marker_width);
     let max_scroll = max_tab_scroll(&desired_widths, available);
     if !overflow {
         *tab_scroll = 0;
@@ -81,9 +83,22 @@ pub(crate) fn render_tab_bar(
         *tab_scroll = (*tab_scroll).min(max_scroll);
     }
     *reveal_focused_tab = false;
+    let scrolled_labels = &label_widths[*tab_scroll..];
+    let scrolled_titles = &title_widths[*tab_scroll..];
+    let left_marker = if *tab_scroll > 0 { marker_width } else { 0 };
+    let room = strip.saturating_sub(left_marker);
+    let mut widths = visible_tab_widths(scrolled_labels, scrolled_titles, padding, room);
+    if marker_width > 0 && widths.len() < scrolled_labels.len() {
+        widths = visible_tab_widths(
+            scrolled_labels,
+            scrolled_titles,
+            padding,
+            room.saturating_sub(marker_width),
+        );
+    }
 
     let mut x = content.x;
-    let tab_right = if overflow && mouse_chrome {
+    if overflow && mouse_chrome {
         hits.tab_scroll_left = Rect::new(
             content.x,
             content.y,
@@ -107,23 +122,13 @@ pub(crate) fn render_tab_bar(
             style,
         );
         x = hits.tab_scroll_left.right();
-        content
-            .right()
-            .saturating_sub(new_tab_width + TAB_SCROLL_BUTTON_WIDTH)
-    } else {
-        content.right().saturating_sub(new_tab_width)
-    };
+    }
+    x = x.saturating_add(left_marker);
 
     let mut first_visible = None;
     let mut last_visible = None;
-    for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
+    for ((index, tab), width) in tabs.iter().enumerate().skip(*tab_scroll).zip(widths) {
         let name = tab_label(tab, config);
-        let desired = desired_widths[index];
-        let remaining = tab_right.saturating_sub(x);
-        let width = desired.min(remaining);
-        if width == 0 {
-            break;
-        }
         let rect = Rect::new(x, area.y, width, area.height);
         let style = if tab.focused {
             let base = Style::default()
@@ -181,13 +186,17 @@ pub(crate) fn render_tab_bar(
         first_visible.get_or_insert(index);
         last_visible = Some(index);
         x = x.saturating_add(width + 1);
-        if width < desired {
-            break;
-        }
     }
 
     if overflow && mouse_chrome {
-        hits.tab_scroll_right = Rect::new(tab_right, area.y, TAB_SCROLL_BUTTON_WIDTH, area.height);
+        hits.tab_scroll_right = Rect::new(
+            content
+                .right()
+                .saturating_sub(new_tab_width + TAB_SCROLL_BUTTON_WIDTH),
+            area.y,
+            TAB_SCROLL_BUTTON_WIDTH,
+            area.height,
+        );
         let can_scroll_right = *tab_scroll < max_scroll;
         let style = Style::default()
             .fg(if can_scroll_right {
@@ -466,6 +475,41 @@ fn tab_widths(
             (width + extra).saturating_add(padding)
         })
         .collect()
+}
+
+fn visible_tab_widths(
+    label_widths: &[u16],
+    title_widths: &[u16],
+    padding: u16,
+    room: u16,
+) -> Vec<u16> {
+    let mut end = 0_u32;
+    let fitting = label_widths
+        .iter()
+        .take_while(|label| {
+            end += u32::from(label.saturating_add(padding)) + 1;
+            end <= u32::from(room) + 1
+        })
+        .count();
+    let mut widths = tab_widths(
+        &label_widths[..fitting],
+        &title_widths[..fitting],
+        padding,
+        room,
+    );
+    let start = widths
+        .iter()
+        .map(|width| u32::from(*width) + 1)
+        .sum::<u32>();
+    if let Some(label) = label_widths.get(fitting) {
+        let clipped = u32::from(room)
+            .saturating_sub(start)
+            .min(u32::from(label.saturating_add(padding)));
+        if clipped > 0 {
+            widths.push(clipped as u16);
+        }
+    }
+    widths
 }
 
 fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a str {
