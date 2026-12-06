@@ -79,6 +79,8 @@ Unusual new agent prompts may initially show as `idle` instead of `blocked` unti
 
 Antigravity and Grok count as idle once they return to their prompt, even if background tasks, monitors, or subagents are still running. `agent wait` and `agent prompt --wait` observe the agent's state, not completion of those jobs.
 
+Claude Code stays `working` while its agents panel lists background subagents, including subagents waiting on their own shells, so `agent wait` returns only after they finish. Claude background shells alone do not keep it working.
+
 Suspending an agent with Ctrl+Z preserves its name, session reference, and hook authority while the exact process remains alive behind the shell or another non-agent command. Returning with `fg` keeps that identity. This does not cover another recognized agent taking over the foreground. A retained identity does not mean the agent can receive input while suspended; inspect the pane before prompting it.
 
 ## Detection manifests
