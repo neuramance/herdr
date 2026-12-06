@@ -1006,6 +1006,30 @@
           "description": "Hide the tab row when the workspace has one tab."
         },
         {
+          "key": "ui.show_agent_status_on_tabs",
+          "type": "boolean",
+          "default": "false",
+          "description": "Draw each tab's agent status before its label, in the status color on unfocused tabs."
+        },
+        {
+          "key": "ui.show_terminal_title_on_tabs",
+          "type": "boolean",
+          "default": "false",
+          "description": "Make the tab row two rows high and draw under each label the terminal title of the tab's agent that most needs attention."
+        },
+        {
+          "key": "ui.tab_padding",
+          "type": "integer",
+          "default": "2",
+          "description": "Blank columns on each side of a tab label. A tab stays at least 8 columns wide."
+        },
+        {
+          "key": "ui.new_tab_button",
+          "type": "boolean",
+          "default": "true",
+          "description": "Draw the new-tab button at the end of the tab row."
+        },
+        {
           "key": "ui.tab_bar_position",
           "type": "enum",
           "default": "\"top\"",
@@ -1089,6 +1113,12 @@
           "type": "list of token rows",
           "default": "[[\"state_icon\", \"workspace\"], [\"branch\", \"git_status\"]]",
           "description": "Expanded Space sidebar layout. Entries may be token strings or inline { token, fg, bold, dim, rules } style tables. Text-valued built-ins and $name metadata tokens accept up to 16 ordered rules using equals, contains, starts_with, gt, or lt; the first match overrides specified styles. Text conditions optionally accept ignore_case for ASCII matching; numeric conditions require full finite numbers. state_icon and git_status accept fixed styles only. At most 16 rows and 16 tokens per row."
+        },
+        {
+          "key": "ui.blocked_status_icon",
+          "type": "string",
+          "default": "unset",
+          "description": "Glyph drawn for a blocked agent in place of the status_indicators one. One column wide."
         },
         {
           "key": "ui.accent",

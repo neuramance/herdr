@@ -144,10 +144,15 @@ impl ClientShellConfig {
             mobile_width_threshold: config.ui.mobile_width_threshold,
             tab_bar_position: config.ui.tab_bar_position,
             hide_tab_bar_when_single_tab: config.ui.hide_tab_bar_when_single_tab,
+            show_agent_status_on_tabs: config.ui.show_agent_status_on_tabs,
+            show_terminal_title_on_tabs: config.ui.show_terminal_title_on_tabs,
+            tab_padding: config.ui.tab_padding,
+            new_tab_button: config.ui.new_tab_button,
             spaces: config.ui.sidebar.spaces.clone(),
             agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
             status_indicators: config.ui.status_indicators,
+            blocked_status_icon: config.ui.blocked_status_icon.clone(),
             sound_enabled: config.ui.sound.enabled,
             toast_delivery: config.ui.toast.delivery,
             toast_delay_seconds: config.ui.toast.delay_seconds,
@@ -371,10 +376,15 @@ impl ClientShellConfig {
                 self.mobile_width_threshold = ui.mobile_width_threshold;
                 self.tab_bar_position = ui.tab_bar_position;
                 self.hide_tab_bar_when_single_tab = ui.hide_tab_bar_when_single_tab;
+                self.show_agent_status_on_tabs = ui.show_agent_status_on_tabs;
+                self.show_terminal_title_on_tabs = ui.show_terminal_title_on_tabs;
+                self.tab_padding = ui.tab_padding;
+                self.new_tab_button = ui.new_tab_button;
                 self.spaces = ui.sidebar.spaces.clone();
                 self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
                 self.status_indicators = ui.status_indicators;
+                self.blocked_status_icon = ui.blocked_status_icon.clone();
                 self.sound_enabled = ui.sound.enabled;
                 self.toast_delivery = ui.toast.delivery;
                 self.toast_delay_seconds = ui.toast.delay_seconds;
@@ -403,6 +413,13 @@ impl ClientShellConfig {
         }
 
         diagnostics
+    }
+
+    pub(super) fn status_icon(&self, status: crate::api::schema::AgentStatus) -> &str {
+        self.blocked_status_icon
+            .as_deref()
+            .filter(|_| status == crate::api::schema::AgentStatus::Blocked)
+            .unwrap_or_else(|| status_icon(status, self.status_indicators))
     }
 
     pub(super) fn layout(
@@ -439,7 +456,9 @@ impl ClientShellConfig {
         .min(cols.saturating_sub(1));
         let main = Rect::new(sidebar_width, 0, cols.saturating_sub(sidebar_width), rows);
         let show_tab_bar = rows > 1 && !(self.hide_tab_bar_when_single_tab && tab_count == 1);
-        let tab_height = u16::from(show_tab_bar);
+        let tab_height = (u16::from(show_tab_bar)
+            + u16::from(show_tab_bar && self.show_terminal_title_on_tabs))
+        .min(rows.saturating_sub(1));
         let (tab_bar, pane_surface) = match self.tab_bar_position {
             TabBarPositionConfig::Top => (
                 Rect::new(main.x, 0, main.width, tab_height),

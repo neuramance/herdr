@@ -315,6 +315,21 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # New tabs can still be created with the configured keybinding.
 # hide_tab_bar_when_single_tab = false
 
+# Draw each tab's agent status before its label, in the status color on unfocused tabs.
+# The glyph follows status_indicators.
+# show_agent_status_on_tabs = false
+
+# Make the tab row two rows high and draw under each label the terminal title
+# of the tab's agent that most needs attention.
+# show_terminal_title_on_tabs = false
+
+# Blank columns on each side of a tab label. A tab stays at least 8 columns wide.
+# tab_padding = 2
+
+# Draw the new-tab button at the end of the tab row.
+# Set false to reclaim its columns; the new_tab keybinding still creates tabs.
+# new_tab_button = true
+
 # Desktop tab row placement: "top" or "bottom".
 # tab_bar_position = "top"
 
@@ -339,6 +354,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Agent status indicators: "dots" preserves the compact color marks; "symbols" uses
 # distinct static glyphs for blocked, working, done, idle, and unknown states.
 # status_indicators = "dots"
+
+# Glyph drawn for a blocked agent in place of the status_indicators one. One column wide.
+# blocked_status_icon = "?"
 
 # Accent color for highlights, borders, and navigation UI.
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)

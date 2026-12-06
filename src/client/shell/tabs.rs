@@ -21,16 +21,39 @@ pub(crate) fn render_tab_bar(
         .iter()
         .filter(|tab| Some(tab.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref())
         .collect::<Vec<_>>();
-    let desired_widths = tabs
+    let titles = tabs
         .iter()
         .map(|tab| {
-            let label = tab_label(tab);
-            display_width(&label).saturating_add(4).max(MIN_TAB_WIDTH)
+            if area.height > 1 {
+                tab_title(snapshot, tab)
+            } else {
+                ""
+            }
         })
+        .collect::<Vec<_>>();
+    let padding = config.tab_padding.saturating_mul(2);
+    let min_label_width = MIN_TAB_WIDTH.saturating_sub(padding);
+    let label_widths = tabs
+        .iter()
+        .map(|tab| display_width(&tab_label(tab, config)).max(min_label_width))
+        .collect::<Vec<_>>();
+    let title_widths = titles
+        .iter()
+        .map(|title| display_width(title))
         .collect::<Vec<_>>();
     let content = tab_bar_content_area(snapshot, area);
     let mouse_chrome = config.mouse_capture;
-    let new_tab_width = if mouse_chrome { NEW_TAB_WIDTH } else { 0 };
+    let new_tab_width = if mouse_chrome && config.new_tab_button {
+        NEW_TAB_WIDTH
+    } else {
+        0
+    };
+    let desired_widths = tab_widths(
+        &label_widths,
+        &title_widths,
+        padding,
+        content.width.saturating_sub(new_tab_width),
+    );
     let desired_total = desired_widths
         .iter()
         .copied()
@@ -39,14 +62,16 @@ pub(crate) fn render_tab_bar(
         .saturating_add(new_tab_width);
     let overflow =
         desired_total > content.width && (!mouse_chrome || content.width >= MIN_TAB_STRIP_WIDTH);
-    let available = if overflow && mouse_chrome {
+    let strip = if overflow && mouse_chrome {
         content
             .width
-            .saturating_sub(NEW_TAB_WIDTH)
+            .saturating_sub(new_tab_width)
             .saturating_sub(TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2))
     } else {
         content.width.saturating_sub(new_tab_width)
     };
+    let marker_width = 1_u16.saturating_sub(config.tab_padding);
+    let available = strip.saturating_sub(marker_width);
     let max_scroll = max_tab_scroll(&desired_widths, available);
     if !overflow {
         *tab_scroll = 0;
@@ -58,48 +83,47 @@ pub(crate) fn render_tab_bar(
         *tab_scroll = (*tab_scroll).min(max_scroll);
     }
     *reveal_focused_tab = false;
+    let scrolled_widths = &desired_widths[*tab_scroll..];
+    let left_marker = if *tab_scroll > 0 { marker_width } else { 0 };
+    let room = strip.saturating_sub(left_marker);
+    let mut widths = visible_tab_widths(scrolled_widths, room);
+    if marker_width > 0 && widths.len() < scrolled_widths.len() {
+        widths = visible_tab_widths(scrolled_widths, room.saturating_sub(marker_width));
+    }
 
     let mut x = content.x;
-    let tab_right = if overflow && mouse_chrome {
+    if overflow && mouse_chrome {
         hits.tab_scroll_left = Rect::new(
             content.x,
             content.y,
             TAB_SCROLL_BUTTON_WIDTH.min(content.width),
-            1,
+            area.height,
         );
+        let style = Style::default()
+            .fg(if *tab_scroll > 0 {
+                palette.overlay1
+            } else {
+                palette.overlay0
+            })
+            .bg(palette.surface0);
+        buffer.set_style(hits.tab_scroll_left, style);
         put_text(
             buffer,
             hits.tab_scroll_left.x,
             content.y,
             hits.tab_scroll_left.width,
             " < ",
-            Style::default()
-                .fg(if *tab_scroll > 0 {
-                    palette.overlay1
-                } else {
-                    palette.overlay0
-                })
-                .bg(palette.surface0),
+            style,
         );
         x = hits.tab_scroll_left.right();
-        content
-            .right()
-            .saturating_sub(NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH)
-    } else {
-        content.right().saturating_sub(new_tab_width)
-    };
+    }
+    x = x.saturating_add(left_marker);
 
     let mut first_visible = None;
     let mut last_visible = None;
-    for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
-        let name = tab_label(tab);
-        let desired = desired_widths[index];
-        let remaining = tab_right.saturating_sub(x);
-        let width = desired.min(remaining);
-        if width == 0 {
-            break;
-        }
-        let rect = Rect::new(x, area.y, width, 1);
+    for ((index, tab), width) in tabs.iter().enumerate().skip(*tab_scroll).zip(widths) {
+        let name = tab_label(tab, config);
+        let rect = Rect::new(x, area.y, width, area.height);
         let style = if tab.focused {
             let base = Style::default()
                 .fg(palette.accent_foreground())
@@ -114,40 +138,69 @@ pub(crate) fn render_tab_bar(
         } else {
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
-        let padding = width.saturating_sub(display_width(&name));
-        let left = padding / 2;
-        let text = format!(
-            "{empty:left$}{name}{empty:right_padding$}",
-            empty = "",
-            left = left as usize,
-            right_padding = padding.saturating_sub(left) as usize,
-        );
-        put_text(buffer, rect.x, rect.y, rect.width, &text, style);
+        let text_x = rect.x.saturating_add(config.tab_padding);
+        let text_width = rect.width.saturating_sub(config.tab_padding);
+        buffer.set_style(rect, style);
+        put_text(buffer, text_x, rect.y, text_width, &name, style);
+        if rect.height > 1 {
+            let title = crate::ui::truncate_end(
+                titles[index],
+                usize::from(text_width.saturating_sub(config.tab_padding)),
+            );
+            put_text(
+                buffer,
+                text_x,
+                rect.y.saturating_add(1),
+                text_width,
+                &title,
+                style
+                    .remove_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::DIM),
+            );
+        }
+        if !tab.focused {
+            let icon = Rect::new(
+                text_x,
+                rect.y,
+                display_width(tab_status_icon(tab, config)),
+                1,
+            );
+            buffer.set_style(
+                icon.intersection(rect),
+                Style::default().fg(status_color(tab.agent_status, palette)),
+            );
+        }
         hits.tabs.push((rect, tab.tab_id.clone()));
         first_visible.get_or_insert(index);
         last_visible = Some(index);
         x = x.saturating_add(width + 1);
-        if width < desired {
-            break;
-        }
     }
 
     if overflow && mouse_chrome {
-        hits.tab_scroll_right = Rect::new(tab_right, area.y, TAB_SCROLL_BUTTON_WIDTH, 1);
+        hits.tab_scroll_right = Rect::new(
+            content
+                .right()
+                .saturating_sub(new_tab_width + TAB_SCROLL_BUTTON_WIDTH),
+            area.y,
+            TAB_SCROLL_BUTTON_WIDTH,
+            area.height,
+        );
         let can_scroll_right = *tab_scroll < max_scroll;
+        let style = Style::default()
+            .fg(if can_scroll_right {
+                palette.overlay1
+            } else {
+                palette.overlay0
+            })
+            .bg(palette.surface0);
+        buffer.set_style(hits.tab_scroll_right, style);
         put_text(
             buffer,
             hits.tab_scroll_right.x,
             area.y,
             hits.tab_scroll_right.width,
             " > ",
-            Style::default()
-                .fg(if can_scroll_right {
-                    palette.overlay1
-                } else {
-                    palette.overlay0
-                })
-                .bg(palette.surface0),
+            style,
         );
         hits.new_tab = Rect::new(
             hits.tab_scroll_right.right(),
@@ -155,15 +208,15 @@ pub(crate) fn render_tab_bar(
             content
                 .right()
                 .saturating_sub(hits.tab_scroll_right.right())
-                .min(NEW_TAB_WIDTH),
-            1,
+                .min(new_tab_width),
+            area.height,
         );
     } else if mouse_chrome {
         hits.new_tab = Rect::new(
             x.min(content.right()),
             area.y,
-            content.right().saturating_sub(x).min(NEW_TAB_WIDTH),
-            1,
+            content.right().saturating_sub(x).min(new_tab_width),
+            area.height,
         );
     }
     if mouse_chrome {
@@ -210,14 +263,16 @@ pub(crate) fn render_tab_bar(
 
     if let Some(insert_index) = tab_drag_insert_index {
         if let Some(indicator_x) = tab_drop_indicator_x(hits, &tabs, insert_index) {
-            put_text(
-                buffer,
-                indicator_x.min(content.right().saturating_sub(1)),
-                area.y,
-                1,
-                "│",
-                Style::default().fg(palette.accent),
-            );
+            for y in area.y..area.bottom() {
+                put_text(
+                    buffer,
+                    indicator_x.min(content.right().saturating_sub(1)),
+                    y,
+                    1,
+                    "│",
+                    Style::default().fg(palette.accent),
+                );
+            }
         }
     }
     render_tab_bar_status(buffer, area, snapshot, palette);
@@ -371,12 +426,85 @@ fn max_tab_scroll(widths: &[u16], available: u16) -> usize {
     start
 }
 
-fn tab_label(tab: &ClientShellTab) -> String {
-    if tab.zoomed {
-        format!("{} Z", tab.label)
-    } else {
-        tab.label.clone()
+fn tab_widths(
+    label_widths: &[u16],
+    title_widths: &[u16],
+    padding: u16,
+    available: u16,
+) -> Vec<u16> {
+    let fitted = |cap: u16| {
+        label_widths
+            .iter()
+            .zip(title_widths)
+            .map(move |(label, title)| (*label).max((*title).min(cap)))
+    };
+    let total = |cap: u16| {
+        fitted(cap)
+            .map(|width| u32::from(width) + u32::from(padding) + 1)
+            .sum::<u32>()
+    };
+    let budget = u32::from(available) + 1;
+    let mut cap = 0;
+    let mut high = title_widths.iter().copied().max().unwrap_or(0);
+    while cap < high {
+        let middle = cap + (high - cap).div_ceil(2);
+        if total(middle) <= budget {
+            cap = middle;
+        } else {
+            high = middle - 1;
+        }
     }
+    let mut spare = budget.saturating_sub(total(cap));
+    fitted(cap)
+        .zip(fitted(cap.saturating_add(1)))
+        .map(|(width, grown)| {
+            let extra = u16::from(spare > 0 && grown > width);
+            spare -= u32::from(extra);
+            (width + extra).saturating_add(padding)
+        })
+        .collect()
+}
+
+fn visible_tab_widths(widths: &[u16], room: u16) -> Vec<u16> {
+    let mut x = 0_u16;
+    let mut visible = Vec::new();
+    for &width in widths {
+        let clipped = width.min(room.saturating_sub(x));
+        if clipped == 0 {
+            break;
+        }
+        visible.push(clipped);
+        if clipped < width {
+            break;
+        }
+        x = x.saturating_add(width.saturating_add(1));
+    }
+    visible
+}
+
+fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a str {
+    snapshot
+        .agents
+        .iter()
+        .filter(|agent| agent.tab_id == tab.tab_id)
+        .max_by_key(|agent| status_priority(agent.agent_status))
+        .and_then(|agent| agent.terminal_title_stripped.as_deref())
+        .unwrap_or("")
+}
+
+fn tab_status_icon<'a>(tab: &ClientShellTab, config: &'a ClientShellConfig) -> &'a str {
+    if config.show_agent_status_on_tabs {
+        config.status_icon(tab.agent_status)
+    } else {
+        ""
+    }
+}
+
+fn tab_label(tab: &ClientShellTab, config: &ClientShellConfig) -> String {
+    let icon = tab_status_icon(tab, config);
+    let separator = if icon.is_empty() { "" } else { " " };
+    let zoom = if tab.zoomed { " Z" } else { "" };
+    format!("{icon}{separator}{}{zoom}", tab.label)
 }
 
 #[cfg(test)]
