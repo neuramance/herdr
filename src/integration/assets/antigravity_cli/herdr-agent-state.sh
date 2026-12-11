@@ -46,6 +46,14 @@ session_id = text("conversationId")
 if session_id is None:
     raise SystemExit(0)
 
+root_id = text("rootConversationId")
+if root_id is not None and root_id != session_id:
+    raise SystemExit(0)
+
+invocation_num = payload.get("invocationNum")
+if isinstance(invocation_num, int) and invocation_num > 0:
+    raise SystemExit(0)
+
 seq = time.time_ns()
 params = {
     "pane_id": os.environ["HERDR_PANE_ID"],

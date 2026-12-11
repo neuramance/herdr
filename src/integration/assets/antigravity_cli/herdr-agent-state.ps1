@@ -35,6 +35,11 @@ if ($null -eq $payload) { Exit-Hook }
 $conversationId = if ($payload.conversationId -is [string]) { $payload.conversationId } else { $null }
 if ([string]::IsNullOrWhiteSpace($conversationId)) { Exit-Hook }
 
+$rootConversationId = if ($payload.rootConversationId -is [string]) { $payload.rootConversationId } else { $null }
+if (-not [string]::IsNullOrWhiteSpace($rootConversationId) -and $rootConversationId -ne $conversationId) { Exit-Hook }
+
+if ($null -ne $payload.invocationNum -and [int]$payload.invocationNum -gt 0) { Exit-Hook }
+
 $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 $herdr = if ([string]::IsNullOrWhiteSpace($env:HERDR_BIN_PATH)) { "herdr" } else { $env:HERDR_BIN_PATH }
 try {

@@ -487,9 +487,14 @@ fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a
         .agents
         .iter()
         .filter(|agent| agent.tab_id == tab.tab_id)
-        .max_by_key(|agent| status_priority(agent.agent_status))
-        .and_then(|agent| agent.terminal_title_stripped.as_deref())
-        .unwrap_or("")
+        .filter_map(|agent| {
+            agent
+                .terminal_title_stripped
+                .as_deref()
+                .map(|title| (status_priority(agent.agent_status), agent.focused, title))
+        })
+        .max_by_key(|&(priority, focused, _)| (priority, focused))
+        .map_or("", |(_, _, title)| title)
 }
 
 fn tab_status_icon<'a>(tab: &ClientShellTab, config: &'a ClientShellConfig) -> &'a str {

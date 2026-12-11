@@ -1,60 +1,58 @@
 id = "agy"
-version = "2026.10.05.1"
-min_engine_version = 1
-updated_at = "2026-10-05T00:00:00Z"
+version = "2026.12.11.1"
+min_engine_version = 2
+updated_at = "2026-12-11T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
 
-# Evidence: Antigravity CLI 1.2.17 live pane reads, plus reporter captures
-# from 1.1.28 through 1.2.16.
-#
-# Dialogs replace the prompt box and end with a key-hint row directly above
-# the "esc to cancel" footer:
-#   permission: "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command"
-#               "↑/↓ Navigate · tab Amend · f full diff"
-#   question:   "↑/↓ Navigate · enter Select · esc Skip"
-#   trust:      "↑/↓ Navigate · enter Confirm"
-#   slash menu: "↑/↓ Navigate · enter Select · tab Complete" (idle)
-# Some captures hold only the two footer rows, so dialog rules must not
-# require the question text.
-#
-# Working turns draw a braille spinner followed by either an -ing word or a
-# thought summary above the prompt box, and the footer reads "esc to cancel"
-# directly under the prompt box's bottom border. The idle footer reads
-# "? for shortcuts".
-#
-# Background tasks and subagents show "· N task(s)" in the footer and a task
-# panel under the prompt box. Once the agent is back at its prompt they do
-# not count as working.
+[[rules]]
+id = "osc_progress_blocked"
+state = "blocked"
+priority = 1400
+region = "osc_progress"
+visible_blocker = true
+regex = ['^4;4(?:;|$)']
+
+[[rules]]
+id = "osc_title_blocked"
+state = "blocked"
+priority = 1350
+region = "osc_title"
+visible_blocker = true
+regex = ['^◐(?: |$)']
 
 [[rules]]
 id = "permission_prompt"
 state = "blocked"
-priority = 300
-region = "bottom_non_empty_lines(2)"
+priority = 1300
+region = "bottom_non_empty_lines(3)"
 visible_blocker = true
 contains = ["navigate", "tab amend"]
 
 [[rules]]
 id = "question_prompt"
 state = "blocked"
-priority = 290
-region = "bottom_non_empty_lines(2)"
+priority = 1290
+region = "bottom_non_empty_lines(3)"
 visible_blocker = true
-contains = ["navigate", "esc skip"]
+any = [
+  { contains = ["navigate", "esc skip"] },
+  { contains = ["enter submit", "esc back"] },
+]
 
 [[rules]]
 id = "trust_prompt"
 state = "blocked"
-priority = 280
+priority = 1280
 region = "bottom_non_empty_lines(8)"
 visible_blocker = true
-contains = ["do you trust the contents of this project?", "yes, i trust this folder", "enter confirm"]
+contains = ["yes, i trust this folder", "enter confirm"]
+regex = ['(?i)do you trust the contents of this\s+project\?']
 
 # Pre-1.1.28 permission dialog.
 [[rules]]
 id = "legacy_permission_prompt"
 state = "blocked"
-priority = 270
+priority = 1270
 region = "whole_recent"
 visible_blocker = true
 contains = ["requesting permission for:"]
@@ -64,17 +62,44 @@ any = [
 ]
 
 [[rules]]
+id = "osc_title_working"
+state = "working"
+priority = 1100
+region = "osc_title"
+visible_working = true
+regex = ['^[\x{2800}-\x{28FF}](?: |$)']
+
+[[rules]]
 id = "esc_cancel_footer_working"
 state = "working"
-priority = 110
-region = "bottom_non_empty_lines(2)"
+priority = 1060
+region = "bottom_non_empty_lines(3)"
 visible_working = true
 regex = ['(?m)^\s*─{3,}\s*esc to cancel\b']
 
 [[rules]]
 id = "spinner_working"
 state = "working"
-priority = 100
+priority = 1050
 region = "bottom_non_empty_lines(12)"
 visible_working = true
-line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+line_regex = ['^\s*[\x{2801}-\x{28FF}]+\s+\S']
+
+[[rules]]
+id = "background_work_panel_working"
+state = "working"
+priority = 1040
+region = "bottom_non_empty_lines(4)"
+visible_working = true
+any = [
+  { line_regex = ['^\s*●\s+Agent\('], not = [{ line_regex = ['^\s*●\s+Agent\(.*(?:·\s*(?:Done|Killed|Blocked)\b|Error:)'] }] },
+  { line_regex = ['^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+.*\brunning\s*$'] },
+]
+
+[[rules]]
+id = "osc_title_idle"
+state = "idle"
+priority = 900
+region = "osc_title"
+visible_idle = true
+regex = ['^\x{2733}(?: |$)']

@@ -519,7 +519,7 @@ impl AgentOscStateTracker {
                     *terminal_title = title.clone();
                     *latest_title = title;
                 }
-                b"9" => {
+                b"9" if payload.starts_with(b"4;") || payload == b"4" => {
                     *latest_progress =
                         Some(sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS));
                 }

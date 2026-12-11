@@ -1434,13 +1434,23 @@ impl HeadlessServer {
             })
             .map(|tab| tab.layout.focused())
             .is_some_and(|pane_id| sources.contains(&pane_id));
-        let changes = self.app.sync_terminal_titles(sources);
+        let (changes, agent_stripped_workspaces) = self.app.sync_terminal_titles_detailed(sources);
         let outer_title_synced = focused_source && self.app.window_title_uses_terminal_title();
         if outer_title_synced {
             self.sync_window_title();
         }
+        let tab_title_changed = self.app.state.show_terminal_title_on_tabs
+            && !agent_stripped_workspaces.is_empty()
+            && self.clients.iter().any(|(&client_id, client)| {
+                client.is_active_shell_client()
+                    && self
+                        .shell_target_for_client(client_id)
+                        .map(|target| target.workspace_index)
+                        .or(self.app.state.active)
+                        .is_some_and(|ws_idx| agent_stripped_workspaces.contains(&ws_idx))
+            });
         (
-            self.app.terminal_title_sidebar_changed(&changes),
+            self.app.terminal_title_sidebar_changed(&changes) || tab_title_changed,
             outer_title_synced,
         )
     }

@@ -25,20 +25,33 @@ impl App {
 
     pub(crate) fn sync_pending_terminal_titles(&mut self) -> TerminalTitleChanges {
         let sources = self.render_dirty.pending_terminal_title_sources();
-        let changes = self.sync_terminal_titles(&sources);
-        if self.terminal_title_sidebar_changed(&changes) {
+        let (changes, agent_stripped_workspaces) = self.sync_terminal_titles_detailed(&sources);
+        let tab_title_changed = self.state.show_terminal_title_on_tabs
+            && self
+                .state
+                .active
+                .is_some_and(|active| agent_stripped_workspaces.contains(&active));
+        if self.terminal_title_sidebar_changed(&changes) || tab_title_changed {
             self.render_dirty.request_generic();
             self.render_notify.notify_one();
         }
         changes
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_terminal_titles(
         &mut self,
         sources: &HashSet<PaneId>,
     ) -> TerminalTitleChanges {
+        self.sync_terminal_titles_detailed(sources).0
+    }
+
+    pub(crate) fn sync_terminal_titles_detailed(
+        &mut self,
+        sources: &HashSet<PaneId>,
+    ) -> (TerminalTitleChanges, Vec<usize>) {
         if sources.is_empty() {
-            return TerminalTitleChanges::default();
+            return (TerminalTitleChanges::default(), Vec::new());
         }
 
         let mut observations = Vec::with_capacity(sources.len());
@@ -56,6 +69,7 @@ impl App {
         }
 
         let mut changes = TerminalTitleChanges::default();
+        let mut agent_stripped_workspaces = Vec::new();
         let mut publish = Vec::new();
         for (ws_idx, pane_id, terminal_id, title) in observations {
             let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
@@ -65,6 +79,9 @@ impl App {
             changes.raw_changed |= change.raw_changed;
             changes.stripped_changed |= change.stripped_changed;
             if change.stripped_changed {
+                if terminal.is_agent_terminal() && !agent_stripped_workspaces.contains(&ws_idx) {
+                    agent_stripped_workspaces.push(ws_idx);
+                }
                 publish.push((ws_idx, pane_id));
             }
         }
@@ -73,7 +90,7 @@ impl App {
             self.emit_pane_updated(ws_idx, pane_id);
         }
 
-        changes
+        (changes, agent_stripped_workspaces)
     }
 }
 
