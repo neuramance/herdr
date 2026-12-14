@@ -1,16 +1,8 @@
 id = "agy"
-version = "2026.12.11.1"
+version = "2026.12.14.1"
 min_engine_version = 2
-updated_at = "2026-12-11T00:00:00Z"
+updated_at = "2026-12-14T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
-
-[[rules]]
-id = "osc_progress_blocked"
-state = "blocked"
-priority = 1400
-region = "osc_progress"
-visible_blocker = true
-regex = ['^4;4(?:;|$)']
 
 [[rules]]
 id = "osc_title_blocked"
