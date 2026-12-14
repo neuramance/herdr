@@ -7,6 +7,7 @@ use crate::layout::PaneId;
 pub(crate) struct TerminalTitleChanges {
     pub(crate) raw_changed: bool,
     pub(crate) stripped_changed: bool,
+    pub(crate) background_activity_changed: bool,
 }
 
 impl App {
@@ -31,7 +32,10 @@ impl App {
                 .state
                 .active
                 .is_some_and(|active| agent_stripped_workspaces.contains(&active));
-        if self.terminal_title_sidebar_changed(&changes) || tab_title_changed {
+        if self.terminal_title_sidebar_changed(&changes)
+            || tab_title_changed
+            || changes.background_activity_changed
+        {
             self.render_dirty.request_generic();
             self.render_notify.notify_one();
         }
@@ -78,10 +82,14 @@ impl App {
             let change = terminal.set_terminal_title(title);
             changes.raw_changed |= change.raw_changed;
             changes.stripped_changed |= change.stripped_changed;
-            if change.stripped_changed {
-                if terminal.is_agent_terminal() && !agent_stripped_workspaces.contains(&ws_idx) {
-                    agent_stripped_workspaces.push(ws_idx);
-                }
+            changes.background_activity_changed |= change.background_activity_changed;
+            if change.stripped_changed
+                && terminal.is_agent_terminal()
+                && !agent_stripped_workspaces.contains(&ws_idx)
+            {
+                agent_stripped_workspaces.push(ws_idx);
+            }
+            if change.stripped_changed || change.background_activity_changed {
                 publish.push((ws_idx, pane_id));
             }
         }
@@ -132,6 +140,7 @@ mod tests {
             TerminalTitleChanges {
                 raw_changed: true,
                 stripped_changed: true,
+                background_activity_changed: false,
             }
         );
         let pane = app.pane_info(0, pane_id).unwrap();
@@ -153,6 +162,7 @@ mod tests {
             TerminalTitleChanges {
                 raw_changed: true,
                 stripped_changed: false,
+                background_activity_changed: false,
             }
         );
         let pane = app.pane_info(0, pane_id).unwrap();
@@ -177,6 +187,71 @@ mod tests {
         assert_eq!(pane.terminal_title, None);
         assert_eq!(pane.terminal_title_stripped, None);
         assert_eq!(pane.revision, 3);
+        assert_eq!(pane_updated_events(&event_hub), 3);
+    }
+
+    #[tokio::test]
+    async fn sync_emits_and_revises_when_background_activity_marker_toggles() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("one")];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.detected_agent = Some(Agent::Antigravity);
+        terminal.state = AgentState::Idle;
+        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes("\x1b]0;✳ Demo\x07".as_bytes());
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        let sources = HashSet::from([pane_id]);
+
+        assert_eq!(
+            app.sync_terminal_titles(&sources),
+            TerminalTitleChanges {
+                raw_changed: true,
+                stripped_changed: true,
+                background_activity_changed: false,
+            }
+        );
+        assert_eq!(pane_updated_events(&event_hub), 1);
+
+        app.terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes("\x1b]0;◎ Demo\x07".as_bytes());
+        assert_eq!(
+            app.sync_terminal_titles(&sources),
+            TerminalTitleChanges {
+                raw_changed: true,
+                stripped_changed: false,
+                background_activity_changed: true,
+            }
+        );
+        assert_eq!(pane_updated_events(&event_hub), 2);
+
+        app.terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes("\x1b]0;✳ Demo\x07".as_bytes());
+        assert_eq!(
+            app.sync_terminal_titles(&sources),
+            TerminalTitleChanges {
+                raw_changed: true,
+                stripped_changed: false,
+                background_activity_changed: true,
+            }
+        );
         assert_eq!(pane_updated_events(&event_hub), 3);
     }
 

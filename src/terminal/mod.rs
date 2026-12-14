@@ -13,4 +13,6 @@ pub use state::{
     AgentMetadataReport, EffectivePresentation, EffectiveStateChange, TerminalState,
     TerminalStateMutation,
 };
-pub(crate) use title::stripped_terminal_title;
+pub(crate) use title::{
+    has_background_activity_title_marker, stripped_terminal_title, BACKGROUND_ACTIVITY_ICON,
+};

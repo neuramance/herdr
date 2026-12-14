@@ -1450,7 +1450,9 @@ impl HeadlessServer {
                         .is_some_and(|ws_idx| agent_stripped_workspaces.contains(&ws_idx))
             });
         (
-            self.app.terminal_title_sidebar_changed(&changes) || tab_title_changed,
+            self.app.terminal_title_sidebar_changed(&changes)
+                || tab_title_changed
+                || changes.background_activity_changed,
             outer_title_synced,
         )
     }

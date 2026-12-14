@@ -1,4 +1,17 @@
 const CLAUDE_ACTIVITY_GLYPHS: &str = "·✢✳✶✻✽◐◓◑◒";
+pub(crate) const BACKGROUND_ACTIVITY_GLYPH: char = '◎';
+pub(crate) const BACKGROUND_ACTIVITY_ICON: &str = "◎";
+
+pub(crate) fn has_background_activity_title_marker(title: Option<&str>) -> bool {
+    let Some(title) = title else {
+        return false;
+    };
+    let title = crate::platform::terminal_title_for_presentation(title).trim();
+    let Some(rest) = title.strip_prefix(BACKGROUND_ACTIVITY_GLYPH) else {
+        return false;
+    };
+    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
+}
 
 pub(crate) fn stripped_terminal_title(title: &str) -> Option<String> {
     let title = crate::platform::terminal_title_for_presentation(title).trim();
@@ -9,8 +22,9 @@ pub(crate) fn stripped_terminal_title(title: &str) -> Option<String> {
     let mut chars = title.char_indices();
     let (_, first) = chars.next()?;
     let after_first = &title[first.len_utf8()..];
-    let recognized =
-        matches!(first, '\u{2800}'..='\u{28ff}') || CLAUDE_ACTIVITY_GLYPHS.contains(first);
+    let recognized = matches!(first, '\u{2800}'..='\u{28ff}')
+        || first == BACKGROUND_ACTIVITY_GLYPH
+        || CLAUDE_ACTIVITY_GLYPHS.contains(first);
     let stripped = if recognized
         && (after_first.is_empty() || after_first.chars().next().is_some_and(char::is_whitespace))
     {
@@ -24,13 +38,14 @@ pub(crate) fn stripped_terminal_title(title: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::stripped_terminal_title;
+    use super::{has_background_activity_title_marker, stripped_terminal_title};
 
     #[test]
     fn strips_one_recognized_leading_activity_glyph() {
         for title in [
             "⠋ task",
             "✳ task",
+            "◎ task",
             "  ⠙   task  ",
             "✢ task",
             "✻ task",
@@ -45,6 +60,17 @@ mod tests {
             stripped_terminal_title("⠋ ⠙ task").as_deref(),
             Some("⠙ task")
         );
+    }
+
+    #[test]
+    fn detects_bounded_background_activity_title_marker() {
+        assert!(has_background_activity_title_marker(Some("◎ task")));
+        assert!(has_background_activity_title_marker(Some("  ◎   task  ")));
+        assert!(has_background_activity_title_marker(Some("◎")));
+        assert!(!has_background_activity_title_marker(Some("◎task")));
+        assert!(!has_background_activity_title_marker(Some("✳ task")));
+        assert!(!has_background_activity_title_marker(Some("task ◎")));
+        assert!(!has_background_activity_title_marker(None));
     }
 
     #[test]

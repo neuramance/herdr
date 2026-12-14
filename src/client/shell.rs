@@ -60,9 +60,9 @@ use crate::config::{
     TabBarPositionConfig,
 };
 use crate::protocol::{
-    ClientMessage, ClientMousePosition, ClientPaneInputEvent, ClientShellSnapshot, ClientShellTab,
-    ClientShellWorkspace, ClientSurfaceSize, FrameData, PaneSurfaceFrame, SemanticNotification,
-    SemanticNotificationKind, SemanticNotificationSound,
+    ClientMessage, ClientMousePosition, ClientPaneInputEvent, ClientShellAgent,
+    ClientShellSnapshot, ClientShellTab, ClientShellWorkspace, ClientSurfaceSize, FrameData,
+    PaneSurfaceFrame, SemanticNotification, SemanticNotificationKind, SemanticNotificationSound,
 };
 #[cfg(test)]
 use crate::raw_input::RawInputEvent;
@@ -234,6 +234,23 @@ fn status_color(
         AgentStatus::Idle => palette.green,
         AgentStatus::Unknown => palette.overlay0,
     }
+}
+
+fn agent_has_background_activity(agent: &ClientShellAgent) -> bool {
+    agent.agent_status == crate::api::schema::AgentStatus::Idle
+        && crate::terminal::has_background_activity_title_marker(agent.terminal_title.as_deref())
+}
+
+fn tab_has_background_activity(snapshot: &ClientShellSnapshot, tab: &ClientShellTab) -> bool {
+    tab.agent_status == crate::api::schema::AgentStatus::Idle
+        && snapshot
+            .agents
+            .iter()
+            .any(|agent| agent.tab_id == tab.tab_id && agent_has_background_activity(agent))
+}
+
+fn background_status_color(palette: &Palette) -> ratatui::style::Color {
+    palette.blue
 }
 
 fn blit_pane_surface(target: &mut FrameData, source: &FrameData, area: Rect) {

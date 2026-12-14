@@ -35,7 +35,7 @@ pub(crate) fn render_tab_bar(
     let min_label_width = MIN_TAB_WIDTH.saturating_sub(padding);
     let label_widths = tabs
         .iter()
-        .map(|tab| display_width(&tab_label(tab, config)).max(min_label_width))
+        .map(|tab| display_width(&tab_label(snapshot, tab, config)).max(min_label_width))
         .collect::<Vec<_>>();
     let title_widths = titles
         .iter()
@@ -122,7 +122,7 @@ pub(crate) fn render_tab_bar(
     let mut first_visible = None;
     let mut last_visible = None;
     for ((index, tab), width) in tabs.iter().enumerate().skip(*tab_scroll).zip(widths) {
-        let name = tab_label(tab, config);
+        let name = tab_label(snapshot, tab, config);
         let rect = Rect::new(x, area.y, width, area.height);
         let style = if tab.focused {
             let base = Style::default()
@@ -162,13 +162,15 @@ pub(crate) fn render_tab_bar(
             let icon = Rect::new(
                 text_x,
                 rect.y,
-                display_width(tab_status_icon(tab, config)),
+                display_width(tab_status_icon(snapshot, tab, config)),
                 1,
             );
-            buffer.set_style(
-                icon.intersection(rect),
-                Style::default().fg(status_color(tab.agent_status, palette)),
-            );
+            let color = if tab_has_background_activity(snapshot, tab) {
+                background_status_color(palette)
+            } else {
+                status_color(tab.agent_status, palette)
+            };
+            buffer.set_style(icon.intersection(rect), Style::default().fg(color));
         }
         hits.tabs.push((rect, tab.tab_id.clone()));
         first_visible.get_or_insert(index);
@@ -497,16 +499,27 @@ fn tab_title<'a>(snapshot: &'a ClientShellSnapshot, tab: &ClientShellTab) -> &'a
         .map_or("", |(_, _, title)| title)
 }
 
-fn tab_status_icon<'a>(tab: &ClientShellTab, config: &'a ClientShellConfig) -> &'a str {
-    if config.show_agent_status_on_tabs {
-        config.status_icon(tab.agent_status)
+fn tab_status_icon<'a>(
+    snapshot: &ClientShellSnapshot,
+    tab: &ClientShellTab,
+    config: &'a ClientShellConfig,
+) -> &'a str {
+    if !config.show_agent_status_on_tabs {
+        return "";
+    }
+    if tab_has_background_activity(snapshot, tab) {
+        crate::terminal::BACKGROUND_ACTIVITY_ICON
     } else {
-        ""
+        config.status_icon(tab.agent_status)
     }
 }
 
-fn tab_label(tab: &ClientShellTab, config: &ClientShellConfig) -> String {
-    let icon = tab_status_icon(tab, config);
+fn tab_label(
+    snapshot: &ClientShellSnapshot,
+    tab: &ClientShellTab,
+    config: &ClientShellConfig,
+) -> String {
+    let icon = tab_status_icon(snapshot, tab, config);
     let separator = if icon.is_empty() { "" } else { " " };
     let zoom = if tab.zoomed { " Z" } else { "" };
     format!("{icon}{separator}{}{zoom}", tab.label)

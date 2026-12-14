@@ -1682,3 +1682,107 @@ fn semantic_notifications_use_client_policy_and_stable_navigation_targets() {
     assert!(state.visible_notification.is_none());
     assert_eq!(state.pending_notifications.len(), 1);
 }
+
+#[test]
+fn tab_bar_shows_background_activity_icon_only_when_idle() {
+    let mut config = Config::default();
+    config.ui.status_indicators = crate::config::StatusIndicatorStyle::Symbols;
+    config.ui.show_agent_status_on_tabs = true;
+    config.ui.show_terminal_title_on_tabs = true;
+    config.ui.sidebar_collapsed_mode = crate::config::SidebarCollapsedModeConfig::Hidden;
+
+    let build_snapshot = |status: AgentStatus, title: &str, seq: u64| {
+        let mut projected = snapshot();
+        projected.tabs[0].focused = false;
+        projected.tabs[0].agent_status = status;
+        let mut second_tab = projected.tabs[0].clone();
+        second_tab.tab_id = "tab_2".into();
+        second_tab.number = 2;
+        second_tab.label = "two".into();
+        second_tab.focused = true;
+        second_tab.agent_status = AgentStatus::Idle;
+        projected.tabs.push(second_tab);
+        let mut second_pane = projected.panes[0].clone();
+        second_pane.pane_id = "pane_2".into();
+        second_pane.tab_id = "tab_2".into();
+        second_pane.focused = true;
+        projected.panes[0].focused = false;
+        projected.panes.push(second_pane);
+        projected.focused_tab_id = Some("tab_2".into());
+        projected.focused_pane_id = Some("pane_2".into());
+        projected.agents = vec![ClientShellAgent {
+            pane_id: "pane_1".into(),
+            workspace_id: "ws_1".into(),
+            tab_id: "tab_1".into(),
+            name: Some("agy".into()),
+            display_agent: None,
+            agent: Some("agy".into()),
+            title: None,
+            terminal_title: Some(title.into()),
+            terminal_title_stripped: Some("Demo".into()),
+            agent_status: status,
+            state_change_seq: seq,
+            state_labels: Vec::new(),
+            tokens: Vec::new(),
+            focused: false,
+        }];
+        projected
+    };
+
+    for (status, title, expected_icon) in [
+        (AgentStatus::Idle, "◎ Demo", "◎"),
+        (AgentStatus::Idle, "✳ Demo", "○"),
+        (AgentStatus::Working, "◎ Demo", "◐"),
+        (AgentStatus::Blocked, "◎ Demo", "×"),
+    ] {
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+        state.set_snapshot(Box::new(build_snapshot(status, title, 1)));
+        state.set_pane_surface(surface());
+        let frame = state.compose(80, 20).expect("tab frame");
+        let first_row: String = frame.cells[..frame.width as usize]
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect();
+        assert!(
+            first_row.contains(&format!("{expected_icon} 1")),
+            "status={status:?} title={title:?} row={first_row:?}"
+        );
+        if expected_icon == "◎" {
+            let icon_cell = frame.cells[..frame.width as usize]
+                .iter()
+                .find(|cell| cell.symbol == "◎")
+                .expect("background activity icon cell");
+            assert_eq!(
+                icon_cell.fg,
+                crate::protocol::color_to_u32(state.config.palette.blue)
+            );
+        }
+    }
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(build_snapshot(AgentStatus::Working, "⠋ Demo", 1)));
+    state.set_snapshot(Box::new(build_snapshot(AgentStatus::Idle, "◎ Demo", 2)));
+    let mut tab2_surface = surface();
+    tab2_surface.panes[0].pane_id = "pane_2".into();
+    state.set_pane_surface(tab2_surface);
+    let frame = state.compose(80, 20).expect("done tab frame");
+    let first_row: String = frame.cells[..frame.width as usize]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(
+        first_row.contains("✓ 1"),
+        "unseen completion must show done over background icon; row={first_row:?}"
+    );
+
+    state.set_pane_surface(surface());
+    let seen_frame = state.compose(80, 20).expect("seen background tab frame");
+    let seen_row: String = seen_frame.cells[..seen_frame.width as usize]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(
+        seen_row.contains("◎ 1"),
+        "seen idle tab with background activity must show ◎; row={seen_row:?}"
+    );
+}

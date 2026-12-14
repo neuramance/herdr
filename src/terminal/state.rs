@@ -100,6 +100,7 @@ pub struct EffectiveStateChange {
 pub(crate) struct TerminalTitleChange {
     pub(crate) raw_changed: bool,
     pub(crate) stripped_changed: bool,
+    pub(crate) background_activity_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -274,14 +275,19 @@ impl TerminalState {
             return TerminalTitleChange::default();
         }
         let previous_stripped = self.terminal_title_stripped();
+        let previous_background =
+            super::has_background_activity_title_marker(self.terminal_title.as_deref());
         self.terminal_title = title;
         let stripped_changed = previous_stripped != self.terminal_title_stripped();
-        if stripped_changed {
+        let background_activity_changed = previous_background
+            != super::has_background_activity_title_marker(self.terminal_title.as_deref());
+        if stripped_changed || background_activity_changed {
             self.revision = self.revision.wrapping_add(1);
         }
         TerminalTitleChange {
             raw_changed: true,
             stripped_changed,
+            background_activity_changed,
         }
     }
 
