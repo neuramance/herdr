@@ -3114,14 +3114,14 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
     let w = usize::from(local_frame.frame.width);
     let tab1 = state.hits.tabs[0].0;
     let tab2 = state.hits.tabs[1].0;
-    let teal = crate::protocol::color_to_u32(state.config.palette.teal);
-    let mauve = crate::protocol::color_to_u32(state.config.palette.mauve);
+    let local_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x66, 0x66, 0x66));
+    let remote_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xea, 0xb3, 0x08));
 
     for tab_rect in [tab1, tab2] {
         for y in tab_rect.y..tab_rect.bottom() {
             let cell = &local_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
             assert_eq!(cell.symbol, " ");
-            assert_eq!(cell.bg, teal);
+            assert_eq!(cell.bg, local_color);
         }
     }
     let tab2_icon = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 1)];
@@ -3137,7 +3137,7 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
             let cell =
                 &remote_client_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
             assert_eq!(cell.symbol, " ");
-            assert_eq!(cell.bg, mauve);
+            assert_eq!(cell.bg, remote_color);
         }
     }
 
@@ -3157,7 +3157,7 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
             let cell =
                 &federated_remote_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
             assert_eq!(cell.symbol, " ");
-            assert_eq!(cell.bg, mauve);
+            assert_eq!(cell.bg, remote_color);
         }
     }
 }

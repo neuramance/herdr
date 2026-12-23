@@ -1,5 +1,18 @@
 use super::*;
 
+const LOCAL_TAB_INDICATOR_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0x66, 0x66, 0x66);
+const REMOTE_TAB_INDICATOR_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0xea, 0xb3, 0x08);
+
+fn tab_endpoint_indicator_color(remote_session: bool) -> ratatui::style::Color {
+    if remote_session {
+        REMOTE_TAB_INDICATOR_COLOR
+    } else {
+        LOCAL_TAB_INDICATOR_COLOR
+    }
+}
+
 const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
 const MIN_TAB_STRIP_WIDTH: u16 =
     MIN_TAB_WIDTH + NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2);
@@ -152,11 +165,7 @@ pub(crate) fn render_tab_bar(
         buffer.set_style(rect, style);
         if indicator_width > 0 && rect.width > 0 {
             let indicator = Rect::new(rect.x, rect.y, 1, rect.height);
-            let indicator_color = if remote_session {
-                palette.mauve
-            } else {
-                palette.teal
-            };
+            let indicator_color = tab_endpoint_indicator_color(remote_session);
             buffer.set_style(indicator, Style::default().bg(indicator_color));
         }
         put_text(buffer, text_x, rect.y, text_width, &name, style);
