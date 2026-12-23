@@ -113,9 +113,14 @@ use attach::direct_attach_pixel_mouse;
 use attach::AttachEscapeState;
 #[cfg(unix)]
 use attach::{write_attach_semantic_action, AttachInputAction};
+#[cfg(all(test, unix))]
+use clipboard_images::read_image_file_from_terminal_drop_in_temp_dir;
 use clipboard_images::{
-    client_remote_image_paste_key, endpoint_accepts_local_images, write_remote_image_to_server,
+    client_remote_image_paste_key, endpoint_accepts_local_images, terminal_drop_image_bridge,
+    write_remote_image_to_server,
 };
+#[cfg(test)]
+use clipboard_images::{is_macos_temporary_items_path, TerminalDropImageBridge};
 #[cfg(windows)]
 use clipboard_images::{read_image_file_from_client_events, should_bridge_clipboard_image_events};
 #[cfg(unix)]
@@ -908,6 +913,11 @@ async fn run_client_loop(
                     write_stream.active_id(),
                     write_stream.active_surface_available(),
                 );
+                let drop_bridge = terminal_drop_image_bridge(
+                    is_remote_client,
+                    write_stream.active_id(),
+                    write_stream.active_surface_available(),
+                );
                 if state.shell.is_some() {
                     if will_query_host_cell_size {
                         let events = crate::raw_input::parse_framed_input(&data);
@@ -939,8 +949,7 @@ async fn run_client_loop(
                                 "clipboard image paste trigger received, but local clipboard has no image"
                             );
                         }
-                        if let Some(image) =
-                            read_image_file_from_terminal_drop(&data, image_bridge_active)
+                        if let Some(image) = read_image_file_from_terminal_drop(&data, drop_bridge)
                         {
                             write_remote_image_to_server(
                                 &mut write_stream,
@@ -1078,8 +1087,7 @@ async fn run_client_loop(
                         "clipboard image paste trigger received, but local clipboard has no image"
                     );
                 }
-                if let Some(image) = read_image_file_from_terminal_drop(&data, image_bridge_active)
-                {
+                if let Some(image) = read_image_file_from_terminal_drop(&data, drop_bridge) {
                     write_remote_image_to_server(
                         &mut write_stream,
                         crate::protocol::ClientClipboardImageTarget::DirectTerminal,
@@ -1227,6 +1235,11 @@ async fn run_client_loop(
                     write_stream.active_id(),
                     write_stream.active_surface_available(),
                 );
+                let drop_bridge = terminal_drop_image_bridge(
+                    is_remote_client,
+                    write_stream.active_id(),
+                    write_stream.active_surface_available(),
+                );
                 if state.shell.is_some() {
                     if events.iter().any(|event| {
                         matches!(event, crate::protocol::ClientInputEvent::FocusGained)
@@ -1265,7 +1278,7 @@ async fn run_client_loop(
                             );
                         }
                         if let Some(image) =
-                            read_image_file_from_client_events(&events, image_bridge_active)
+                            read_image_file_from_client_events(&events, drop_bridge)
                         {
                             write_remote_image_to_server(
                                 &mut write_stream,

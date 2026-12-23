@@ -29,7 +29,7 @@ pub(super) fn write_remote_image_to_server(
         bytes = image.bytes.len(),
         extension = image.extension,
         source,
-        "bridging local image to remote server"
+        "bridging local image to server"
     );
     write_to_server(
         stream,
@@ -54,12 +54,37 @@ pub(super) fn client_remote_image_paste_key(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalDropImageBridge {
+    Disabled,
+    EphemeralOnly,
+    AllLocalFiles,
+}
+
 pub(super) fn endpoint_accepts_local_images(
     remote_client_process: bool,
     endpoint_id: &super::endpoint::ClientEndpointId,
     active_surface_available: bool,
 ) -> bool {
     active_surface_available && (remote_client_process || !endpoint_id.is_local())
+}
+
+pub(super) fn terminal_drop_image_bridge(
+    remote_client_process: bool,
+    endpoint_id: &super::endpoint::ClientEndpointId,
+    active_surface_available: bool,
+) -> TerminalDropImageBridge {
+    if !active_surface_available {
+        return TerminalDropImageBridge::Disabled;
+    }
+    if remote_client_process || !endpoint_id.is_local() {
+        return TerminalDropImageBridge::AllLocalFiles;
+    }
+    if cfg!(target_os = "macos") {
+        TerminalDropImageBridge::EphemeralOnly
+    } else {
+        TerminalDropImageBridge::Disabled
+    }
 }
 
 #[cfg(unix)]
@@ -122,23 +147,38 @@ pub(super) fn should_bridge_clipboard_image_events(
 #[cfg(unix)]
 pub(super) fn read_image_file_from_terminal_drop(
     data: &[u8],
-    is_remote_client: bool,
+    bridge: TerminalDropImageBridge,
 ) -> Option<crate::platform::ClipboardImage> {
-    let (path, extension) = image_path_from_terminal_drop(data, is_remote_client)?;
+    read_image_file_from_terminal_drop_in_temp_dir(data, bridge, &std::env::temp_dir())
+}
+
+#[cfg(unix)]
+pub(super) fn read_image_file_from_terminal_drop_in_temp_dir(
+    data: &[u8],
+    bridge: TerminalDropImageBridge,
+    temp_dir: &std::path::Path,
+) -> Option<crate::platform::ClipboardImage> {
+    let (path, extension) = image_path_from_terminal_drop_in_temp_dir(data, bridge, temp_dir)?;
     read_image_file(path, extension)
 }
 
 #[cfg(windows)]
 pub(super) fn read_image_file_from_client_events(
     events: &[ClientInputEvent],
-    is_remote_client: bool,
+    bridge: TerminalDropImageBridge,
 ) -> Option<crate::platform::ClipboardImage> {
+    if bridge == TerminalDropImageBridge::Disabled {
+        return None;
+    }
     let [ClientInputEvent::Paste { text }] = events else {
         return None;
     };
     let text = normalized_terminal_drop_text(text)?;
-    let (path, extension) =
-        image_path_from_drop_text(strip_matching_path_quotes(text), is_remote_client)?;
+    let (path, extension) = image_path_from_drop_text(
+        strip_matching_path_quotes(text),
+        bridge,
+        &std::env::temp_dir(),
+    )?;
     read_image_file(path, extension)
 }
 
@@ -146,12 +186,36 @@ fn read_image_file(
     path: PathBuf,
     extension: &'static str,
 ) -> Option<crate::platform::ClipboardImage> {
-    let metadata = std::fs::metadata(&path).ok()?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to stat dropped image file"
+                );
+            }
+            return None;
+        }
+    };
     if !metadata.is_file() {
         return None;
     }
 
-    let file = std::fs::File::open(&path).ok()?;
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to open dropped image file"
+                );
+            }
+            return None;
+        }
+    };
     let bytes =
         match crate::platform::read_limited_reader(file, MAX_CLIPBOARD_IMAGE_PAYLOAD).ok()? {
             crate::platform::LimitedRead::Complete(bytes) => bytes,
@@ -169,35 +233,101 @@ fn read_image_file(
 }
 
 #[cfg(unix)]
-pub(super) fn image_path_from_terminal_drop(
+fn image_path_from_terminal_drop_in_temp_dir(
     data: &[u8],
-    is_remote_client: bool,
+    bridge: TerminalDropImageBridge,
+    temp_dir: &std::path::Path,
 ) -> Option<(PathBuf, &'static str)> {
+    if bridge == TerminalDropImageBridge::Disabled {
+        return None;
+    }
     let bytes = bracketed_paste_payload(data).unwrap_or(data);
     let text = std::str::from_utf8(bytes).ok()?;
     let text = normalized_terminal_drop_text(text)?;
-    let text = unescape_terminal_drop_path(strip_matching_path_quotes(text));
-    image_path_from_drop_text(&text, is_remote_client)
+    let text = strip_matching_path_quotes(text);
+    if !text.starts_with('/') {
+        return None;
+    }
+    let text = unescape_terminal_drop_path(text);
+    image_path_from_drop_text(&text, bridge, temp_dir)
 }
 
 fn normalized_terminal_drop_text(text: &str) -> Option<&str> {
-    let text = text.trim_end_matches(['\r', '\n']);
+    let text = text.trim_end_matches(['\r', '\n', ' ']);
     (!text.is_empty() && !text.contains(['\r', '\n'])).then_some(text)
 }
 
 fn image_path_from_drop_text(
     text: &str,
-    is_remote_client: bool,
+    bridge: TerminalDropImageBridge,
+    temp_dir: &std::path::Path,
 ) -> Option<(PathBuf, &'static str)> {
-    if !is_remote_client {
+    if bridge == TerminalDropImageBridge::Disabled {
         return None;
     }
     let path = PathBuf::from(text);
     if !path.is_absolute() {
         return None;
     }
+    if bridge == TerminalDropImageBridge::EphemeralOnly
+        && !is_macos_temporary_items_path(&path, temp_dir)
+    {
+        return None;
+    }
     let extension = recognized_image_extension(path.extension()?.to_str()?)?;
     Some((path, extension))
+}
+
+fn normal_components_after_root(path: &std::path::Path) -> Option<Vec<&std::ffi::OsStr>> {
+    let mut components = path.components();
+    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in components {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts)
+}
+
+fn strip_private_var<'a>(parts: &'a [&'a std::ffi::OsStr]) -> &'a [&'a std::ffi::OsStr] {
+    match parts {
+        [first, second, ..] if *first == "private" && *second == "var" => &parts[1..],
+        _ => parts,
+    }
+}
+
+pub(super) fn is_macos_temporary_items_path(
+    path: &std::path::Path,
+    temp_dir: &std::path::Path,
+) -> bool {
+    let Some(path_parts) = normal_components_after_root(path) else {
+        return false;
+    };
+    let path_parts = strip_private_var(&path_parts);
+    if matches!(
+        path_parts,
+        [var, folders, bucket, hash, t, temp_items, _, ..]
+            if *var == "var"
+                && *folders == "folders"
+                && !bucket.is_empty()
+                && !hash.is_empty()
+                && *t == "T"
+                && *temp_items == "TemporaryItems"
+    ) {
+        return true;
+    }
+    let Some(temp_parts) = normal_components_after_root(temp_dir) else {
+        return false;
+    };
+    let temp_parts = strip_private_var(&temp_parts);
+    path_parts.len() >= temp_parts.len() + 2
+        && path_parts.starts_with(temp_parts)
+        && path_parts[temp_parts.len()] == "TemporaryItems"
 }
 
 #[cfg(unix)]
@@ -220,7 +350,10 @@ fn strip_matching_path_quotes(text: &str) -> &str {
 }
 
 #[cfg(unix)]
-fn unescape_terminal_drop_path(text: &str) -> String {
+fn unescape_terminal_drop_path(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\\') {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let mut unescaped = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
@@ -234,7 +367,7 @@ fn unescape_terminal_drop_path(text: &str) -> String {
             unescaped.push(ch);
         }
     }
-    unescaped
+    std::borrow::Cow::Owned(unescaped)
 }
 
 fn recognized_image_extension(extension: &str) -> Option<&'static str> {

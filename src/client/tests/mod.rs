@@ -282,19 +282,76 @@ fn image_bridge_follows_the_selected_remote_endpoint() {
     let remote = crate::client::endpoint::ClientEndpointId::Ssh(
         crate::client::endpoint::ProfileId::parse("0123456789abcdef0123456789abcdef").unwrap(),
     );
+    let local = crate::client::endpoint::ClientEndpointId::Local;
 
     assert!(endpoint_accepts_local_images(false, &remote, true));
-    assert!(endpoint_accepts_local_images(
-        true,
-        &crate::client::endpoint::ClientEndpointId::Local,
-        true,
-    ));
-    assert!(!endpoint_accepts_local_images(
-        false,
-        &crate::client::endpoint::ClientEndpointId::Local,
-        true,
-    ));
+    assert!(endpoint_accepts_local_images(true, &local, true));
+    assert!(!endpoint_accepts_local_images(false, &local, true));
     assert!(!endpoint_accepts_local_images(false, &remote, false));
+
+    assert_eq!(
+        terminal_drop_image_bridge(false, &remote, true),
+        TerminalDropImageBridge::AllLocalFiles
+    );
+    assert_eq!(
+        terminal_drop_image_bridge(true, &local, true),
+        TerminalDropImageBridge::AllLocalFiles
+    );
+    assert_eq!(
+        terminal_drop_image_bridge(false, &remote, false),
+        TerminalDropImageBridge::Disabled
+    );
+    assert_eq!(
+        terminal_drop_image_bridge(false, &local, false),
+        TerminalDropImageBridge::Disabled
+    );
+    assert_eq!(
+        terminal_drop_image_bridge(false, &local, true),
+        if cfg!(target_os = "macos") {
+            TerminalDropImageBridge::EphemeralOnly
+        } else {
+            TerminalDropImageBridge::Disabled
+        }
+    );
+}
+
+#[test]
+fn macos_temporary_items_path_matches_ephemeral_screenshot_drops_only() {
+    let temp_dir = std::path::Path::new("/var/folders/tb/0fjx9wf93m7fhv4vtfcsq1br0000gn/T");
+    let shot = std::path::Path::new(
+        "/var/folders/tb/0fjx9wf93m7fhv4vtfcsq1br0000gn/T/TemporaryItems/NSIRD_screencaptureui_HpeIKS/Screenshot 2026-12-23 at 2.42.04\u{202f}PM.png",
+    );
+    let private_shot = std::path::Path::new(
+        "/private/var/folders/tb/0fjx9wf93m7fhv4vtfcsq1br0000gn/T/TemporaryItems/NSIRD_screencaptureui_L2E6IL/Screenshot 2026-12-23 at 2.43.34\u{202f}PM.png",
+    );
+    let custom_temp = std::path::Path::new("/tmp/custom-temp");
+    let custom_shot = std::path::Path::new("/tmp/custom-temp/TemporaryItems/NSIRD_test/shot.png");
+
+    assert!(is_macos_temporary_items_path(shot, temp_dir));
+    assert!(is_macos_temporary_items_path(private_shot, temp_dir));
+    assert!(is_macos_temporary_items_path(shot, custom_temp));
+    assert!(is_macos_temporary_items_path(custom_shot, custom_temp));
+
+    assert!(!is_macos_temporary_items_path(
+        std::path::Path::new("/var/folders/tb/0fjx9wf93m7fhv4vtfcsq1br0000gn/T/TemporaryItems"),
+        temp_dir,
+    ));
+    assert!(!is_macos_temporary_items_path(
+        std::path::Path::new(
+            "/var/folders/tb/0fjx9wf93m7fhv4vtfcsq1br0000gn/T/TemporaryItems/../Desktop/shot.png",
+        ),
+        temp_dir,
+    ));
+    assert!(!is_macos_temporary_items_path(
+        std::path::Path::new(
+            "/var/folders/tb/0fjx9wf93m7fhv4vtfcsq1br0000gn/T/herdr-clipboard-images-501/client-1.png",
+        ),
+        temp_dir,
+    ));
+    assert!(!is_macos_temporary_items_path(
+        std::path::Path::new("/Users/w/Desktop/Screenshot.png"),
+        temp_dir,
+    ));
 }
 
 #[cfg(unix)]
@@ -376,7 +433,11 @@ fn remote_image_file_drop_bridge_reads_bracketed_absolute_image_path() {
     let file = TempImageFile::new("PNG", b"image-bytes");
     let input = format!("\x1b[200~{}\x1b[201~", file.path.display());
 
-    let image = read_image_file_from_terminal_drop(input.as_bytes(), true).unwrap();
+    let image = read_image_file_from_terminal_drop(
+        input.as_bytes(),
+        TerminalDropImageBridge::AllLocalFiles,
+    )
+    .unwrap();
 
     assert_eq!(image.extension, "png");
     assert_eq!(image.bytes, b"image-bytes");
@@ -388,7 +449,11 @@ fn remote_image_file_drop_bridge_reads_plain_quoted_path_with_newline() {
     let file = TempImageFile::new("jpeg", b"jpeg-bytes");
     let input = format!("'{}'\n", file.path.display());
 
-    let image = read_image_file_from_terminal_drop(input.as_bytes(), true).unwrap();
+    let image = read_image_file_from_terminal_drop(
+        input.as_bytes(),
+        TerminalDropImageBridge::AllLocalFiles,
+    )
+    .unwrap();
 
     assert_eq!(image.extension, "jpg");
     assert_eq!(image.bytes, b"jpeg-bytes");
@@ -398,12 +463,55 @@ fn remote_image_file_drop_bridge_reads_plain_quoted_path_with_newline() {
 #[test]
 fn remote_image_file_drop_bridge_unescapes_spaces_in_paths() {
     let file = TempImageFile::with_name_fragment("space test", "png", b"image-bytes");
-    let escaped_path = file.path.display().to_string().replace(' ', "\\ ");
+    let escaped_path = format!("{} ", file.path.display().to_string().replace(' ', "\\ "));
 
-    let image = read_image_file_from_terminal_drop(escaped_path.as_bytes(), true).unwrap();
+    let image = read_image_file_from_terminal_drop(
+        escaped_path.as_bytes(),
+        TerminalDropImageBridge::AllLocalFiles,
+    )
+    .unwrap();
 
     assert_eq!(image.extension, "png");
     assert_eq!(image.bytes, b"image-bytes");
+}
+
+#[cfg(unix)]
+#[test]
+fn ephemeral_image_file_drop_bridge_reads_only_temporary_items() {
+    let regular = TempImageFile::new("png", b"regular-bytes");
+    assert!(read_image_file_from_terminal_drop(
+        regular.path.display().to_string().as_bytes(),
+        TerminalDropImageBridge::EphemeralOnly,
+    )
+    .is_none());
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch_root = std::env::temp_dir().join(format!(
+        "herdr-ephemeral-drop-test-{}-{nanos}",
+        std::process::id()
+    ));
+    let dir = scratch_root
+        .join("TemporaryItems")
+        .join("NSIRD_screencaptureui_herdr_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = dir.join("Screenshot 2026-12-23 at 2.42.04\u{202f}PM.png");
+    std::fs::write(&shot, b"shot-bytes").unwrap();
+    let escaped = format!("{} ", shot.display().to_string().replace(' ', "\\ "));
+
+    let image = read_image_file_from_terminal_drop_in_temp_dir(
+        escaped.as_bytes(),
+        TerminalDropImageBridge::EphemeralOnly,
+        &scratch_root,
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch_root);
+
+    let image = image.unwrap();
+    assert_eq!(image.extension, "png");
+    assert_eq!(image.bytes, b"shot-bytes");
 }
 
 #[cfg(unix)]
@@ -412,12 +520,23 @@ fn remote_image_file_drop_bridge_ignores_non_remote_and_non_image_input() {
     let file = TempImageFile::new("png", b"image-bytes");
     let path = file.path.display().to_string();
 
-    assert!(read_image_file_from_terminal_drop(path.as_bytes(), false).is_none());
-    assert!(read_image_file_from_terminal_drop(b"relative.png\n", true).is_none());
-    assert!(read_image_file_from_terminal_drop(b"/tmp/file.txt\n", true).is_none());
+    assert!(
+        read_image_file_from_terminal_drop(path.as_bytes(), TerminalDropImageBridge::Disabled)
+            .is_none()
+    );
+    assert!(read_image_file_from_terminal_drop(
+        b"relative.png\n",
+        TerminalDropImageBridge::AllLocalFiles,
+    )
+    .is_none());
+    assert!(read_image_file_from_terminal_drop(
+        b"/tmp/file.txt\n",
+        TerminalDropImageBridge::AllLocalFiles,
+    )
+    .is_none());
     assert!(read_image_file_from_terminal_drop(
         format!("{}\nextra", file.path.display()).as_bytes(),
-        true
+        TerminalDropImageBridge::AllLocalFiles,
     )
     .is_none());
 }
