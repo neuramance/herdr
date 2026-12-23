@@ -3073,3 +3073,91 @@ fn machine_sidebar_button_connects_disabled_and_disconnects_online_remote() {
     );
     assert!(state.take_machine_retries().is_empty());
 }
+
+#[test]
+fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
+    let mut config = Config::default();
+    config.ui.show_agent_status_on_tabs = true;
+    config.ui.show_terminal_title_on_tabs = true;
+    config.ui.show_endpoint_indicator_on_tabs = true;
+    config.ui.tab_padding = 0;
+    config.ui.new_tab_button = false;
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    let mut snap = snapshot();
+    snap.tabs = vec![
+        ClientShellTab {
+            tab_id: "tab_1".into(),
+            workspace_id: "ws_1".into(),
+            number: 1,
+            label: "1 local".into(),
+            custom_label: false,
+            focused: true,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+        ClientShellTab {
+            tab_id: "tab_2".into(),
+            workspace_id: "ws_1".into(),
+            number: 2,
+            label: "2 local".into(),
+            custom_label: false,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Working,
+        },
+    ];
+    state.set_snapshot(Box::new(snap.clone()));
+    state.set_pane_surface(surface());
+
+    let local_frame = state.compose(100, 28).expect("local frame");
+    let w = usize::from(local_frame.frame.width);
+    let tab1 = state.hits.tabs[0].0;
+    let tab2 = state.hits.tabs[1].0;
+    let teal = crate::protocol::color_to_u32(state.config.palette.teal);
+    let mauve = crate::protocol::color_to_u32(state.config.palette.mauve);
+
+    for tab_rect in [tab1, tab2] {
+        for y in tab_rect.y..tab_rect.bottom() {
+            let cell = &local_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
+            assert_eq!(cell.symbol, " ");
+            assert_eq!(cell.bg, teal);
+        }
+    }
+    let tab2_icon = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 1)];
+    assert_eq!(
+        tab2_icon.fg,
+        crate::protocol::color_to_u32(state.config.palette.yellow)
+    );
+
+    state.set_remote_client(true);
+    let remote_client_frame = state.compose(100, 28).expect("remote client frame");
+    for tab_rect in [tab1, tab2] {
+        for y in tab_rect.y..tab_rect.bottom() {
+            let cell =
+                &remote_client_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
+            assert_eq!(cell.symbol, " ");
+            assert_eq!(cell.bg, mauve);
+        }
+    }
+
+    state.set_remote_client(false);
+    let profile = remote_profile();
+    let remote_id = ClientEndpointId::Ssh(profile.id.clone());
+    state.set_endpoint_catalog(&[profile]);
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
+    state.set_endpoint_snapshot_for_generation(&remote_id, 2, Box::new(snap));
+    assert!(state.activate_endpoint_projection(&remote_id));
+    state.set_pane_surface(surface());
+    let federated_remote_frame = state.compose(100, 28).expect("federated remote frame");
+    let rtab1 = state.hits.tabs[0].0;
+    let rtab2 = state.hits.tabs[1].0;
+    for tab_rect in [rtab1, rtab2] {
+        for y in tab_rect.y..tab_rect.bottom() {
+            let cell =
+                &federated_remote_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
+            assert_eq!(cell.symbol, " ");
+            assert_eq!(cell.bg, mauve);
+        }
+    }
+}

@@ -146,6 +146,7 @@ impl ClientShellConfig {
             hide_tab_bar_when_single_tab: config.ui.hide_tab_bar_when_single_tab,
             show_agent_status_on_tabs: config.ui.show_agent_status_on_tabs,
             show_terminal_title_on_tabs: config.ui.show_terminal_title_on_tabs,
+            show_endpoint_indicator_on_tabs: config.ui.show_endpoint_indicator_on_tabs,
             tab_padding: config.ui.tab_padding,
             new_tab_button: config.ui.new_tab_button,
             spaces: config.ui.sidebar.spaces.clone(),
@@ -378,6 +379,7 @@ impl ClientShellConfig {
                 self.hide_tab_bar_when_single_tab = ui.hide_tab_bar_when_single_tab;
                 self.show_agent_status_on_tabs = ui.show_agent_status_on_tabs;
                 self.show_terminal_title_on_tabs = ui.show_terminal_title_on_tabs;
+                self.show_endpoint_indicator_on_tabs = ui.show_endpoint_indicator_on_tabs;
                 self.tab_padding = ui.tab_padding;
                 self.new_tab_button = ui.new_tab_button;
                 self.spaces = ui.sidebar.spaces.clone();

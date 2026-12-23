@@ -9,6 +9,7 @@ pub(crate) fn render_tab_bar(
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    remote_session: bool,
     tab_scroll: &mut usize,
     reveal_focused_tab: &mut bool,
     tab_drag_insert_index: Option<usize>,
@@ -31,8 +32,10 @@ pub(crate) fn render_tab_bar(
             }
         })
         .collect::<Vec<_>>();
+    let indicator_width = u16::from(config.show_endpoint_indicator_on_tabs);
     let padding = config.tab_padding.saturating_mul(2);
-    let min_label_width = MIN_TAB_WIDTH.saturating_sub(padding);
+    let chrome_width = padding.saturating_add(indicator_width);
+    let min_label_width = MIN_TAB_WIDTH.saturating_sub(chrome_width);
     let label_widths = tabs
         .iter()
         .map(|tab| display_width(&tab_label(snapshot, tab, config)).max(min_label_width))
@@ -51,7 +54,7 @@ pub(crate) fn render_tab_bar(
     let desired_widths = tab_widths(
         &label_widths,
         &title_widths,
-        padding,
+        chrome_width,
         content.width.saturating_sub(new_tab_width),
     );
     let desired_total = desired_widths
@@ -138,9 +141,24 @@ pub(crate) fn render_tab_bar(
         } else {
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
-        let text_x = rect.x.saturating_add(config.tab_padding);
-        let text_width = rect.width.saturating_sub(config.tab_padding);
+        let text_x = rect
+            .x
+            .saturating_add(indicator_width)
+            .saturating_add(config.tab_padding);
+        let text_width = rect
+            .width
+            .saturating_sub(indicator_width)
+            .saturating_sub(config.tab_padding);
         buffer.set_style(rect, style);
+        if indicator_width > 0 && rect.width > 0 {
+            let indicator = Rect::new(rect.x, rect.y, 1, rect.height);
+            let indicator_color = if remote_session {
+                palette.mauve
+            } else {
+                palette.teal
+            };
+            buffer.set_style(indicator, Style::default().bg(indicator_color));
+        }
         put_text(buffer, text_x, rect.y, text_width, &name, style);
         if rect.height > 1 {
             let title = crate::ui::truncate_end(

@@ -984,6 +984,7 @@ pub struct UiConfig {
     pub hide_tab_bar_when_single_tab: bool,
     pub show_agent_status_on_tabs: bool,
     pub show_terminal_title_on_tabs: bool,
+    pub show_endpoint_indicator_on_tabs: bool,
     pub tab_padding: u16,
     pub new_tab_button: bool,
     /// Desktop tab row placement. Default: top.
@@ -1226,6 +1227,7 @@ impl Default for UiConfig {
             hide_tab_bar_when_single_tab: false,
             show_agent_status_on_tabs: false,
             show_terminal_title_on_tabs: false,
+            show_endpoint_indicator_on_tabs: false,
             tab_padding: 2,
             new_tab_button: true,
             tab_bar_position: TabBarPositionConfig::Top,

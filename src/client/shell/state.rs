@@ -23,6 +23,7 @@ pub(crate) struct ClientShellConfig {
     pub(super) hide_tab_bar_when_single_tab: bool,
     pub(super) show_agent_status_on_tabs: bool,
     pub(super) show_terminal_title_on_tabs: bool,
+    pub(super) show_endpoint_indicator_on_tabs: bool,
     pub(super) tab_padding: u16,
     pub(super) new_tab_button: bool,
     pub(super) spaces: SpacesSidebarConfig,
@@ -904,6 +905,7 @@ pub(crate) struct ClientShellState {
     pub(super) hits: ShellHitMap,
     pub(super) endpoints: Vec<ClientShellEndpoint>,
     pub(super) active_endpoint_id: ClientEndpointId,
+    pub(super) remote_client: bool,
     pub(super) collapsed_endpoints: HashSet<ClientEndpointId>,
     pub(super) mode: ClientShellMode,
     pub(super) navigate_workspace_id: Option<WorkspaceNavigationTarget>,
@@ -999,6 +1001,14 @@ pub(super) struct WorkspaceEntry {
 }
 
 impl ClientShellState {
+    pub(crate) fn set_remote_client(&mut self, remote: bool) {
+        self.remote_client = remote;
+    }
+
+    pub(super) fn active_session_is_remote(&self) -> bool {
+        self.remote_client || !self.active_endpoint_id.is_local()
+    }
+
     pub(crate) fn new(mut config: ClientShellConfig) -> Self {
         let preferences = config.preferences.clone();
         let local_config_diagnostic = config.startup_config_diagnostic.take();
@@ -1078,6 +1088,7 @@ impl ClientShellState {
             hits: ShellHitMap::default(),
             endpoints: vec![local_endpoint()],
             active_endpoint_id: ClientEndpointId::Local,
+            remote_client: false,
             collapsed_endpoints: HashSet::new(),
             mode: ClientShellMode::Terminal,
             navigate_workspace_id: None,
