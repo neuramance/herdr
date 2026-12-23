@@ -3020,3 +3020,56 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
         }] if activated == &endpoint_id && workspace_id == "ws_1"
     ));
 }
+
+#[test]
+fn machine_sidebar_button_connects_disabled_and_disconnects_online_remote() {
+    let (mut state, id) = state_with_remote();
+    state.set_endpoint_status(&id, ClientEndpointStatus::Disabled);
+    state.collapsed_endpoints.insert(id.clone());
+
+    let frame = state.compose(120, 40).expect("composed disabled remote");
+    let text = frame
+        .frame
+        .cells
+        .chunks(usize::from(frame.frame.width))
+        .map(|row| row.iter().map(|c| c.symbol.as_str()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("[connect]"),
+        "expected [connect] button in sidebar"
+    );
+
+    assert!(click_machine(&mut state, &id, true));
+    assert_eq!(
+        state.take_machine_connection_toggles(),
+        vec![(id.clone(), true)]
+    );
+    assert!(state.take_machine_retries().is_empty());
+    assert!(!state.collapsed_endpoints.contains(&id));
+    assert_eq!(
+        state.endpoint_status(&id),
+        Some(ClientEndpointStatus::Connecting)
+    );
+
+    state.set_endpoint_status(&id, ClientEndpointStatus::Online);
+    let online_frame = state.compose(120, 40).expect("composed online remote");
+    let online_text = online_frame
+        .frame
+        .cells
+        .chunks(usize::from(online_frame.frame.width))
+        .map(|row| row.iter().map(|c| c.symbol.as_str()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        online_text.contains("[disconnect] ●"),
+        "expected [disconnect] button on online remote"
+    );
+
+    assert!(click_machine(&mut state, &id, true));
+    assert_eq!(
+        state.take_machine_connection_toggles(),
+        vec![(id.clone(), false)]
+    );
+    assert!(state.take_machine_retries().is_empty());
+}

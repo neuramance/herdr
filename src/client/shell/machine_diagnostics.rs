@@ -10,6 +10,7 @@ pub(super) struct MachineDiagnostics {
     retry_requests: Vec<ClientEndpointId>,
     /// Requested retries whose failure should reopen the fresh diagnostic.
     retry_reports: HashSet<ClientEndpointId>,
+    toggle_requests: Vec<(ClientEndpointId, bool)>,
 }
 
 impl MachineDiagnostics {
@@ -25,7 +26,19 @@ impl MachineDiagnostics {
         palette: &Palette,
         style: Style,
     ) -> Style {
-        if self.hover.as_ref() == Some(&endpoint.endpoint_id) && machine_retryable(endpoint) {
+        let style = if !endpoint.endpoint_id.is_local() {
+            match endpoint.status {
+                ClientEndpointStatus::Disabled => Style::default()
+                    .fg(palette.text)
+                    .bg(palette.surface0)
+                    .add_modifier(Modifier::BOLD),
+                ClientEndpointStatus::Online => style.bg(palette.surface0),
+                _ => style,
+            }
+        } else {
+            style
+        };
+        if self.hover.as_ref() == Some(&endpoint.endpoint_id) && machine_badge_clickable(endpoint) {
             style
                 .bg(palette.active_row_bg)
                 .add_modifier(Modifier::REVERSED)
@@ -33,6 +46,10 @@ impl MachineDiagnostics {
             style
         }
     }
+}
+
+fn machine_badge_clickable(endpoint: &ClientShellEndpoint) -> bool {
+    !endpoint.endpoint_id.is_local()
 }
 
 /// Saved machines wait out a reconnect backoff whenever they are not online or disabled.
@@ -115,6 +132,44 @@ impl ClientShellState {
         std::mem::take(&mut self.machine_diagnostics.retry_requests)
     }
 
+    pub(crate) fn take_machine_connection_toggles(&mut self) -> Vec<(ClientEndpointId, bool)> {
+        std::mem::take(&mut self.machine_diagnostics.toggle_requests)
+    }
+
+    fn request_machine_connection(&mut self, id: &ClientEndpointId, connect: bool) -> bool {
+        let ClientEndpointId::Ssh(profile_id) = id else {
+            return false;
+        };
+        let Some(status) = self.endpoint_status(id) else {
+            return false;
+        };
+        if connect && status != ClientEndpointStatus::Disabled {
+            return false;
+        }
+        if !connect && status == ClientEndpointStatus::Disabled {
+            return false;
+        }
+        let code = machine_diagnostic_code(profile_id);
+        let unavailable = format!("machine-unavailable:{}:", id.storage_key());
+        if self.visible_endpoint_notice.as_ref().is_some_and(|notice| {
+            notice.key.code == code || notice.key.code.starts_with(&unavailable)
+        }) {
+            self.visible_endpoint_notice = None;
+        }
+        self.machine_diagnostics
+            .toggle_requests
+            .retain(|(existing, _)| existing != id);
+        self.machine_diagnostics
+            .toggle_requests
+            .push((id.clone(), connect));
+        if connect {
+            self.collapsed_endpoints.remove(id);
+            self.machine_diagnostics.retry_reports.insert(id.clone());
+            self.set_endpoint_status(id, ClientEndpointStatus::Connecting);
+        }
+        true
+    }
+
     /// Reports a failed connection attempt when the user asked for it.
     pub(crate) fn report_machine_retry(&mut self, id: &ClientEndpointId) -> bool {
         let requested = self.machine_diagnostics.retry_reports.remove(id);
@@ -146,7 +201,7 @@ impl ClientShellState {
             .find(|hit| contains(hit.status_badge, (mouse.column, mouse.row)))
             .filter(|hit| {
                 self.endpoints.iter().any(|endpoint| {
-                    endpoint.endpoint_id == hit.endpoint_id && machine_retryable(endpoint)
+                    endpoint.endpoint_id == hit.endpoint_id && machine_badge_clickable(endpoint)
                 })
             })
             .map(|hit| hit.endpoint_id.clone());
@@ -166,7 +221,11 @@ impl ClientShellState {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
-        outcome.repaint |= self.retry_machine(&id);
+        outcome.repaint |= match self.endpoint_status(&id) {
+            Some(ClientEndpointStatus::Disabled) => self.request_machine_connection(&id, true),
+            Some(ClientEndpointStatus::Online) => self.request_machine_connection(&id, false),
+            _ => self.retry_machine(&id),
+        };
         true
     }
 

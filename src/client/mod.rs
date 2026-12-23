@@ -663,6 +663,9 @@ async fn run_client_loop(
     let mut next_surface_serial = 1_u64;
     let mut pending_activation: Option<endpoint::PendingEndpointActivation> = None;
     let mut scheduled_activation = None;
+    let mut disk_profiles = endpoint_catalog.ssh.clone();
+    let mut session_endpoint_overrides: HashMap<endpoint::ProfileId, bool> = HashMap::new();
+    let mut pending_connect_activate: Option<endpoint::ClientEndpointId> = None;
     let mut pending_catalog: Option<Result<Vec<endpoint::SavedSshEndpoint>, String>> = None;
     if state.shell.is_some() && !is_remote_client && state.attach_escape.is_none() {
         catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
@@ -680,6 +683,25 @@ async fn run_client_loop(
     #[cfg(windows)]
     let mut stdin_open = true;
     while !should_quit.load(Ordering::Acquire) {
+        if let Some(shell) = state.shell.as_mut() {
+            let toggles = shell.take_machine_connection_toggles();
+            if !toggles.is_empty() {
+                for (endpoint_id, connect) in toggles {
+                    if let endpoint::ClientEndpointId::Ssh(profile_id) = endpoint_id.clone() {
+                        session_endpoint_overrides.insert(profile_id, connect);
+                        if connect {
+                            pending_connect_activate = Some(endpoint_id);
+                        } else if pending_connect_activate.as_ref() == Some(&endpoint_id) {
+                            pending_connect_activate = None;
+                        }
+                    }
+                }
+                pending_catalog = Some(Ok(effective_endpoint_profiles(
+                    &disk_profiles,
+                    &session_endpoint_overrides,
+                )));
+            }
+        }
         if pending_activation.is_none() {
             if let Some(reload) = pending_catalog.take() {
                 match reload {
@@ -780,6 +802,20 @@ async fn run_client_loop(
             for endpoint_id in shell.take_machine_retries() {
                 supervisors.retry_now(&endpoint_id, now);
             }
+            if pending_activation.is_none() && scheduled_activation.is_none() {
+                if let Some(target_id) = pending_connect_activate.as_ref() {
+                    if shell.endpoint_projection_available(target_id)
+                        && write_stream.connection(target_id).is_some()
+                    {
+                        let target_id = pending_connect_activate.take().unwrap();
+                        scheduled_activation = Some(ClientLoopEvent::ActivateEndpoint {
+                            endpoint_id: target_id,
+                            target: None,
+                            force: false,
+                        });
+                    }
+                }
+            }
         }
         if let Some(shell) = state.shell.as_ref() {
             supervisors.spawn_due(
@@ -847,7 +883,23 @@ async fn run_client_loop(
                     write_stream.resume_health(now);
                 }
             }
-            ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
+            ClientLoopEvent::EndpointCatalog(reload) => {
+                pending_catalog = Some(match reload {
+                    Ok(next_disk) => {
+                        reconcile_disk_profiles(
+                            &disk_profiles,
+                            &next_disk,
+                            &mut session_endpoint_overrides,
+                        );
+                        disk_profiles = next_disk;
+                        Ok(effective_endpoint_profiles(
+                            &disk_profiles,
+                            &session_endpoint_overrides,
+                        ))
+                    }
+                    Err(error) => Err(error),
+                });
+            }
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
                 let image_bridge_active = endpoint_accepts_local_images(
@@ -1363,6 +1415,14 @@ async fn run_client_loop(
                     if !supervisors.record_status(&endpoint_id, generation, status, now) {
                         continue;
                     }
+                    if matches!(
+                        status,
+                        endpoint::ClientEndpointStatus::Attention
+                            | endpoint::ClientEndpointStatus::Disabled
+                    ) && pending_connect_activate.as_ref() == Some(&endpoint_id)
+                    {
+                        pending_connect_activate = None;
+                    }
                     if status == endpoint::ClientEndpointStatus::Attention {
                         warn!(endpoint = %endpoint_id.storage_key(), generation, error = %message, "endpoint needs attention");
                     }
@@ -1427,6 +1487,9 @@ async fn run_client_loop(
                 target,
                 force,
             } => {
+                if pending_connect_activate.as_ref() != Some(&endpoint_id) {
+                    pending_connect_activate = None;
+                }
                 if !endpoint_catalog.select_endpoint(&endpoint_id) {
                     continue;
                 }
@@ -2385,6 +2448,35 @@ async fn run_client_loop(
     let _ = io::stdout().flush();
 
     Ok(())
+}
+
+fn effective_endpoint_profiles(
+    disk: &[endpoint::SavedSshEndpoint],
+    overrides: &HashMap<endpoint::ProfileId, bool>,
+) -> Vec<endpoint::SavedSshEndpoint> {
+    disk.iter()
+        .cloned()
+        .map(|mut profile| {
+            if let Some(&enabled) = overrides.get(&profile.id) {
+                profile.enabled = enabled;
+            }
+            profile
+        })
+        .collect()
+}
+
+fn reconcile_disk_profiles(
+    previous_disk: &[endpoint::SavedSshEndpoint],
+    next_disk: &[endpoint::SavedSshEndpoint],
+    overrides: &mut HashMap<endpoint::ProfileId, bool>,
+) {
+    overrides.retain(|id, _| {
+        let Some(next) = next_disk.iter().find(|profile| &profile.id == id) else {
+            return false;
+        };
+        let previous = previous_disk.iter().find(|profile| &profile.id == id);
+        previous.is_some_and(|prev| prev.enabled == next.enabled)
+    });
 }
 
 #[cfg(test)]

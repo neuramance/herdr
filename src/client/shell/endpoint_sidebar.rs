@@ -611,6 +611,14 @@ fn render_endpoint_row(
         "! error".to_owned()
     } else if endpoint.endpoint_id.is_local() {
         String::new()
+    } else if endpoint.status == ClientEndpointStatus::Disabled {
+        "[connect]".to_owned()
+    } else if endpoint.status == ClientEndpointStatus::Online {
+        if rect.width >= 20 {
+            format!("[disconnect] {glyph}")
+        } else {
+            format!("[×] {glyph}")
+        }
     } else if state.is_empty() {
         glyph.to_owned()
     } else {

@@ -1044,3 +1044,25 @@ fn terminal_control_scroll_command_maps_to_attach_scroll() {
     assert_eq!(direction, AttachScrollDirection::Up);
     assert_eq!(lines, 3);
 }
+
+#[test]
+fn session_endpoint_overrides_toggle_without_mutating_disk_and_yield_to_disk_changes() {
+    let mut profile = endpoint::SavedSshEndpoint::new("i9", "i9", "default").unwrap();
+    profile.enabled = false;
+    let disk = vec![profile.clone()];
+    let mut overrides = HashMap::new();
+    overrides.insert(profile.id.clone(), true);
+
+    let effective = effective_endpoint_profiles(&disk, &overrides);
+    assert!(effective[0].enabled);
+
+    let mut renamed = disk.clone();
+    renamed[0].label = "i9-dev".into();
+    reconcile_disk_profiles(&disk, &renamed, &mut overrides);
+    assert_eq!(overrides.get(&profile.id), Some(&true));
+
+    let mut enabled_on_disk = renamed.clone();
+    enabled_on_disk[0].enabled = true;
+    reconcile_disk_profiles(&renamed, &enabled_on_disk, &mut overrides);
+    assert!(overrides.is_empty());
+}
