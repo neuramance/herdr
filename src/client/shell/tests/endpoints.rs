@@ -3112,8 +3112,8 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
 
     let local_frame = state.compose(100, 28).expect("local frame");
     let w = usize::from(local_frame.frame.width);
-    let tab1 = state.hits.tabs[0].0;
-    let tab2 = state.hits.tabs[1].0;
+    let tab1 = state.hits.tabs[0].rect;
+    let tab2 = state.hits.tabs[1].rect;
     let local_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x66, 0x66, 0x66));
     let remote_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xea, 0xb3, 0x08));
 
@@ -3150,8 +3150,8 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
     assert!(state.activate_endpoint_projection(&remote_id));
     state.set_pane_surface(surface());
     let federated_remote_frame = state.compose(100, 28).expect("federated remote frame");
-    let rtab1 = state.hits.tabs[0].0;
-    let rtab2 = state.hits.tabs[1].0;
+    let rtab1 = state.hits.tabs[0].rect;
+    let rtab2 = state.hits.tabs[1].rect;
     for tab_rect in [rtab1, rtab2] {
         for y in tab_rect.y..tab_rect.bottom() {
             let cell =
@@ -3160,4 +3160,432 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
             assert_eq!(cell.bg, remote_color);
         }
     }
+}
+
+#[test]
+fn all_tabs_sidebar_toggle_switches_between_current_and_all_machines() {
+    let mut config = Config::default();
+    config.ui.show_agent_status_on_tabs = true;
+    config.ui.show_terminal_title_on_tabs = true;
+    config.ui.show_endpoint_indicator_on_tabs = true;
+    config.ui.tab_padding = 0;
+    config.ui.new_tab_button = false;
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    let mut local_snap = snapshot();
+    local_snap.workspaces.push(ClientShellWorkspace {
+        workspace_id: "ws_2".into(),
+        active_tab_id: "tab_local_ws2".into(),
+        new_workspace_cwd: "/tmp/local2".into(),
+        number: 2,
+        label: "local-2".into(),
+        custom_label: false,
+        focused: false,
+        branch: None,
+        git_ahead_behind: None,
+        tokens: Vec::new(),
+        worktree: None,
+        agent_status: AgentStatus::Idle,
+    });
+    local_snap.tabs = vec![
+        ClientShellTab {
+            tab_id: "tab_1".into(),
+            workspace_id: "ws_1".into(),
+            number: 1,
+            label: "loc1".into(),
+            custom_label: false,
+            focused: true,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+        ClientShellTab {
+            tab_id: "tab_1b".into(),
+            workspace_id: "ws_1".into(),
+            number: 2,
+            label: "loc1b".into(),
+            custom_label: false,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+        ClientShellTab {
+            tab_id: "tab_local_ws2".into(),
+            workspace_id: "ws_2".into(),
+            number: 1,
+            label: "loc2".into(),
+            custom_label: false,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+    ];
+    local_snap.agents = vec![ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        focused: true,
+        agent: Some("claude".into()),
+        display_agent: Some("claude".into()),
+        name: None,
+        title: None,
+        terminal_title: Some("local-title".into()),
+        terminal_title_stripped: Some("local-title".into()),
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+    }];
+
+    let mut remote_snap = snapshot();
+    remote_snap.boot_id = "remote-boot".into();
+    remote_snap.focused_tab_id = Some("tab_1".into());
+    remote_snap.tabs = vec![
+        ClientShellTab {
+            tab_id: "tab_1".into(),
+            workspace_id: "ws_1".into(),
+            number: 1,
+            label: "rem1".into(),
+            custom_label: false,
+            focused: true,
+            zoomed: false,
+            agent_status: AgentStatus::Working,
+        },
+        ClientShellTab {
+            tab_id: "tab_2".into(),
+            workspace_id: "ws_1".into(),
+            number: 2,
+            label: "rem2".into(),
+            custom_label: false,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+    ];
+    remote_snap.agents = vec![ClientShellAgent {
+        pane_id: "pane_r1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        focused: true,
+        agent: Some("codex".into()),
+        display_agent: Some("codex".into()),
+        name: None,
+        title: None,
+        terminal_title: Some("remote-title".into()),
+        terminal_title_stripped: Some("remote-title".into()),
+        agent_status: AgentStatus::Working,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+    }];
+
+    let profile = remote_profile();
+    let remote_id = ClientEndpointId::Ssh(profile.id.clone());
+    state.set_endpoint_catalog(&[profile]);
+    state.set_endpoint_snapshot(&ClientEndpointId::Local, Box::new(local_snap));
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
+    state.cache_endpoint_snapshot(&remote_id, Box::new(remote_snap));
+    state.set_pane_surface(surface());
+
+    let off_frame = state.compose(120, 28).expect("default off frame");
+    let off_row0: String = off_frame
+        .frame
+        .cells
+        .iter()
+        .take(usize::from(off_frame.frame.width))
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(off_row0.contains("[all tabs]"), "row0: {off_row0}");
+    assert_eq!(state.hits.tabs.len(), 2);
+    assert!(state.hits.tabs.iter().all(|hit| hit.endpoint_id.is_local()));
+    let toggle = state.hits.tab_bar_scope_toggle;
+    assert_eq!(toggle.width, 10);
+    assert_eq!(
+        off_frame.frame.cells[usize::from(toggle.x)].bg,
+        crate::protocol::color_to_u32(state.config.palette.surface0)
+    );
+
+    let hover_on =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(hover_on.repaint);
+    assert!(state.tab_bar_scope_toggle_hovered);
+    let hover_repeat =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(!hover_repeat.repaint);
+
+    let clicked =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(clicked.repaint);
+    assert!(state.tab_bar_all_machines);
+
+    let on_frame = state.compose(140, 28).expect("all tabs on frame");
+    let w = usize::from(on_frame.frame.width);
+    assert_eq!(
+        on_frame.frame.cells[usize::from(toggle.x)].bg,
+        crate::protocol::color_to_u32(state.config.palette.accent)
+    );
+    assert_eq!(state.hits.tabs.len(), 5);
+    assert_eq!(
+        state
+            .hits
+            .tabs
+            .iter()
+            .map(|hit| (&hit.endpoint_id, hit.tab_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (&ClientEndpointId::Local, "tab_1"),
+            (&ClientEndpointId::Local, "tab_1b"),
+            (&ClientEndpointId::Local, "tab_local_ws2"),
+            (&remote_id, "tab_1"),
+            (&remote_id, "tab_2"),
+        ]
+    );
+
+    let local_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x66, 0x66, 0x66));
+    let remote_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xea, 0xb3, 0x08));
+    let accent_bg = crate::protocol::color_to_u32(state.config.palette.accent);
+    let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
+    for (idx, hit) in state.hits.tabs.iter().enumerate() {
+        let indicator =
+            &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x)];
+        assert_eq!(
+            indicator.bg,
+            if hit.endpoint_id.is_local() {
+                local_color
+            } else {
+                remote_color
+            }
+        );
+        let body = &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x + 1)];
+        assert_eq!(body.bg, if idx == 0 { accent_bg } else { inactive_bg });
+    }
+    let row1: String = on_frame.frame.cells[w..w * 2]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(row1.contains("local-title"), "row1: {row1}");
+    assert!(row1.contains("remote-title"), "row1: {row1}");
+
+    let remote_hit = state.hits.tabs[3].rect;
+    let right_click =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: remote_hit.x + 1,
+            row: remote_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(state.overlay.is_none());
+    assert!(right_click.actions.is_empty());
+
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: remote_hit.x + 1,
+        row: remote_hit.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: remote_hit.x + 3,
+        row: remote_hit.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(state.chrome_drag.is_none());
+    let click_remote =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: remote_hit.x + 1,
+            row: remote_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(matches!(
+        click_remote.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Tab(tab_id)),
+        }] if endpoint_id == &remote_id && tab_id == "tab_1"
+    ));
+
+    let local_first = state.hits.tabs[0].rect;
+    let local_second = state.hits.tabs[1].rect;
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: local_first.x + 1,
+        row: local_first.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: local_second.right().saturating_sub(1),
+        row: local_second.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(matches!(
+        state.chrome_drag,
+        Some(ClientChromeDrag::Tab {
+            ref tab_id,
+            insert_index: Some(2),
+            ..
+        }) if tab_id == "tab_1"
+    ));
+    let drop_local =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: local_second.right().saturating_sub(1),
+            row: local_second.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(matches!(
+        drop_local.actions.as_slice(),
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::TabMove(params)
+                    if params.tab_id == "tab_1" && params.insert_index == 2
+            )
+    ));
+
+    let mut switch_outcome = ClientShellInput::default();
+    state.record_binding(
+        crate::input::KeybindMatch::Action(crate::input::KeybindAction::SwitchTab(3)),
+        &mut switch_outcome,
+    );
+    assert!(matches!(
+        switch_outcome.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Tab(tab_id)),
+        }] if endpoint_id == &remote_id && tab_id == "tab_1"
+    ));
+
+    let mut prev_outcome = ClientShellInput::default();
+    state.record_binding(
+        crate::input::KeybindMatch::Action(crate::input::KeybindAction::PreviousTab),
+        &mut prev_outcome,
+    );
+    assert!(matches!(
+        prev_outcome.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Tab(tab_id)),
+        }] if endpoint_id == &remote_id && tab_id == "tab_2"
+    ));
+
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Reconnecting);
+    let stale_frame = state.compose(140, 28).expect("stale remote frame");
+    assert_eq!(state.hits.tabs.len(), 5);
+    let stale_hit = state.hits.tabs[3].rect;
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: stale_hit.x + 1,
+        row: stale_hit.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    let stale_click =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: stale_hit.x + 1,
+            row: stale_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(stale_click.actions.is_empty());
+    assert_eq!(state.take_machine_retries(), vec![remote_id.clone()]);
+    drop(stale_frame);
+
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Disabled);
+    state.compose(140, 28).expect("disabled remote frame");
+    assert_eq!(state.hits.tabs.len(), 3);
+
+    state.sidebar_width = 18;
+    let narrow_frame = state.compose(120, 28).expect("narrow sidebar frame");
+    let narrow_row0: String = narrow_frame
+        .frame
+        .cells
+        .iter()
+        .take(18)
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(narrow_row0.contains(" machines"), "narrow: {narrow_row0}");
+    assert!(narrow_row0.contains("[all]"), "narrow: {narrow_row0}");
+    assert_eq!(state.hits.tab_bar_scope_toggle.width, 5);
+}
+
+#[test]
+fn all_tabs_toggle_persists_and_resizes_when_single_tab_bar_visibility_changes() {
+    let prefs_path =
+        std::env::temp_dir().join(format!("herdr-all-tabs-prefs-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&prefs_path);
+
+    let mut config = Config::default();
+    config.ui.hide_tab_bar_when_single_tab = true;
+    let shell_config =
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone());
+    let mut state = ClientShellState::new(shell_config);
+
+    let profile = remote_profile();
+    let remote_id = ClientEndpointId::Ssh(profile.id.clone());
+    state.set_endpoint_catalog(&[profile]);
+    state.set_endpoint_snapshot(&ClientEndpointId::Local, Box::new(snapshot()));
+    let mut remote_snap = snapshot();
+    remote_snap.boot_id = "remote-boot".into();
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
+    state.cache_endpoint_snapshot(&remote_id, Box::new(remote_snap));
+    state.set_pane_surface(surface());
+
+    assert_eq!(state.layout(120, 28).tab_bar.height, 0);
+    state.compose(120, 28).expect("hidden single tab bar");
+    assert!(state.hits.tabs.is_empty());
+    let toggle = state.hits.tab_bar_scope_toggle;
+    assert!(toggle.width > 0);
+
+    let enable =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(enable.repaint);
+    assert!(enable.resize);
+    assert!(state.tab_bar_all_machines);
+    assert_eq!(state.layout(120, 28).tab_bar.height, 1);
+
+    let restored = ClientShellState::new(
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),
+    );
+    assert!(restored.tab_bar_all_machines);
+
+    state.set_pane_surface(surface());
+    state.compose(120, 28).expect("visible all tabs bar");
+    assert_eq!(state.hits.tabs.len(), 2);
+    let disable =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: state.hits.tab_bar_scope_toggle.x,
+            row: state.hits.tab_bar_scope_toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(disable.repaint);
+    assert!(disable.resize);
+    assert!(!state.tab_bar_all_machines);
+    assert_eq!(state.layout(120, 28).tab_bar.height, 0);
+
+    let restored_off = ClientShellState::new(
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),
+    );
+    assert!(!restored_off.tab_bar_all_machines);
+    let _ = std::fs::remove_file(&prefs_path);
 }

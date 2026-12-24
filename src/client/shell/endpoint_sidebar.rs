@@ -263,6 +263,47 @@ pub(super) fn render_expanded(
             .fg(palette.overlay0)
             .add_modifier(Modifier::BOLD),
     );
+    if workspace_area.height > 0 && (config.mouse_capture || state.tab_bar_all_machines) {
+        let toggle_label = if workspace_area.width >= 20 {
+            Some("[all tabs]")
+        } else if workspace_area.width >= 15 {
+            Some("[all]")
+        } else {
+            None
+        };
+        if let Some(label) = toggle_label {
+            let width = display_width(label).min(workspace_area.width);
+            let rect = Rect::new(
+                workspace_area.right().saturating_sub(width),
+                workspace_area.y,
+                width,
+                1,
+            );
+            let base_style = if state.tab_bar_all_machines {
+                Style::default()
+                    .fg(palette.accent_foreground())
+                    .bg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.overlay1).bg(palette.surface0)
+            };
+            let style = if state.tab_bar_scope_toggle_hovered && config.mouse_capture {
+                if state.tab_bar_all_machines {
+                    base_style.add_modifier(Modifier::REVERSED)
+                } else {
+                    base_style
+                        .bg(palette.active_row_bg)
+                        .add_modifier(Modifier::REVERSED)
+                }
+            } else {
+                base_style
+            };
+            put_text(buffer, rect.x, rect.y, rect.width, label, style);
+            if config.mouse_capture {
+                hits.tab_bar_scope_toggle = rect;
+            }
+        }
+    }
 
     let empty_collapsed_groups = HashSet::new();
 

@@ -87,6 +87,7 @@ impl ClientShellState {
             agent_panel_sort: self
                 .agent_panel_sort_manual
                 .then_some(self.config.agent_panel_sort),
+            tab_bar_all_machines: self.tab_bar_all_machines.then_some(true),
             collapsed_groups,
             remote_collapsed_groups,
         };

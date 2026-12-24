@@ -37,13 +37,13 @@ fn tab_overflow_controls_scroll_the_client_owned_tab_bar() {
     }
     state.set_snapshot(Box::new(update));
     state.compose(80, 20).expect("focused overflow tab");
-    assert!(state.hits.tabs.iter().any(|(_, tab_id)| tab_id == "tab_8"));
+    assert!(state.hits.tabs.iter().any(|hit| hit.tab_id == "tab_8"));
 
     state.compose(300, 20).expect("tabs without overflow");
     assert_eq!(state.tab_scroll, 0);
     assert_eq!(state.hits.tabs.len(), 8);
     state.compose(80, 20).expect("focused tab after narrowing");
-    assert!(state.hits.tabs.iter().any(|(_, tab_id)| tab_id == "tab_8"));
+    assert!(state.hits.tabs.iter().any(|hit| hit.tab_id == "tab_8"));
 }
 
 #[test]
@@ -95,9 +95,9 @@ fn focused_last_overflow_tab_shows_its_full_label() {
             .hits
             .tabs
             .iter()
-            .find(|(_, id)| id == &tab_id)
+            .find(|hit| hit.tab_id == tab_id)
             .expect("focused tab")
-            .0;
+            .rect;
         let text = (rect.x..rect.right())
             .map(|x| {
                 frame.cells[(rect.y * frame.width + x) as usize]

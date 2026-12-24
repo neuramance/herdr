@@ -353,7 +353,7 @@ fn disabled_mouse_chrome_keeps_tab_wheel_but_removes_split_drag_hits() {
     state.set_pane_surface(pane_surface);
     state.compose(106, 20).expect("mouse-disabled shell");
     assert!(state.hits.pane_splits.is_empty());
-    let first_tab = state.hits.tabs[0].0;
+    let first_tab = state.hits.tabs[0].rect;
     let wheel = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: first_tab.x,
@@ -1042,8 +1042,8 @@ fn tab_click_waits_for_release_and_drag_reorders_by_stable_id() {
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.compose(106, 20).expect("three tabs");
-    let first = state.hits.tabs[0].0;
-    let third = state.hits.tabs[2].0;
+    let first = state.hits.tabs[0].rect;
+    let third = state.hits.tabs[2].rect;
 
     let down = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -1091,7 +1091,7 @@ fn tab_click_waits_for_release_and_drag_reorders_by_stable_id() {
     ));
 
     state.compose(106, 20).expect("tabs after drag");
-    let second = state.hits.tabs[1].0;
+    let second = state.hits.tabs[1].rect;
     state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: second.x + 1,
@@ -1126,8 +1126,8 @@ fn tab_drag_clears_its_drop_target_after_leaving_the_tab_row() {
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.compose(106, 20).expect("three tabs");
-    let first = state.hits.tabs[0].0;
-    let third = state.hits.tabs[2].0;
+    let first = state.hits.tabs[0].rect;
+    let third = state.hits.tabs[2].rect;
     state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: first.x + 1,
@@ -1169,7 +1169,7 @@ fn tab_wheel_switches_tabs_without_changing_overflow_scroll() {
     state.set_snapshot(Box::new(snapshot()));
     state.set_pane_surface(surface());
     state.compose(106, 20).expect("tab bar");
-    let tab = state.hits.tabs[0].0;
+    let tab = state.hits.tabs[0].rect;
 
     let outcome =
         state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
@@ -1188,7 +1188,7 @@ fn tab_wheel_switches_tabs_without_changing_overflow_scroll() {
     ));
     assert_eq!(state.tab_scroll, 0);
     state.compose(106, 20).expect("tab bar after wheel");
-    assert!(state.hits.tabs.iter().any(|(_, tab_id)| tab_id == "tab_1"));
+    assert!(state.hits.tabs.iter().any(|hit| hit.tab_id == "tab_1"));
 }
 
 #[test]
@@ -1197,7 +1197,7 @@ fn context_menu_keyboard_and_outside_click_are_client_owned() {
     state.set_snapshot(Box::new(snapshot()));
     state.set_pane_surface(surface());
     state.compose(106, 20).expect("composed frame");
-    let tab = state.hits.tabs[0].0;
+    let tab = state.hits.tabs[0].rect;
     state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Right),
         column: tab.x + 1,

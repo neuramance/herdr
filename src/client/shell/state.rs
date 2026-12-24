@@ -95,7 +95,8 @@ pub(super) struct ShellHitMap {
     pub(super) workspace_scrollbar: Rect,
     pub(super) workspace_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) workspace_max_scroll: usize,
-    pub(super) tabs: Vec<(Rect, String)>,
+    pub(super) tabs: Vec<TabHit>,
+    pub(super) tab_bar_scope_toggle: Rect,
     pub(super) panes: Vec<PaneHit>,
     pub(super) popup: Option<PaneHit>,
     pub(super) pane_splits: Vec<PaneSplitHit>,
@@ -185,7 +186,15 @@ pub(super) struct ClientWorkspacePress {
     pub(super) start_row: u16,
 }
 
+pub(super) struct TabHit {
+    pub(super) rect: Rect,
+    pub(super) endpoint_id: ClientEndpointId,
+    pub(super) workspace_id: String,
+    pub(super) tab_id: String,
+}
+
 pub(super) struct ClientTabPress {
+    pub(super) endpoint_id: ClientEndpointId,
     pub(super) tab_id: String,
     pub(super) workspace_id: String,
     pub(super) start_column: u16,
@@ -883,6 +892,8 @@ pub(crate) struct ClientShellState {
     pub(super) sidebar_section_split: f32,
     pub(super) sidebar_section_split_manual: bool,
     pub(super) agent_panel_sort_manual: bool,
+    pub(super) tab_bar_all_machines: bool,
+    pub(super) tab_bar_scope_toggle_hovered: bool,
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
     pub(super) workspace_press: Option<ClientWorkspacePress>,
@@ -1005,10 +1016,6 @@ impl ClientShellState {
         self.remote_client = remote;
     }
 
-    pub(super) fn active_session_is_remote(&self) -> bool {
-        self.remote_client || !self.active_endpoint_id.is_local()
-    }
-
     pub(crate) fn new(mut config: ClientShellConfig) -> Self {
         let preferences = config.preferences.clone();
         let local_config_diagnostic = config.startup_config_diagnostic.take();
@@ -1066,6 +1073,8 @@ impl ClientShellState {
             sidebar_section_split,
             sidebar_section_split_manual: preferences.sidebar_section_split.is_some(),
             agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
+            tab_bar_all_machines: preferences.tab_bar_all_machines.unwrap_or(false),
+            tab_bar_scope_toggle_hovered: false,
             last_sidebar_divider_click: None,
             chrome_drag: None,
             workspace_press: None,
@@ -1240,7 +1249,7 @@ impl ClientShellState {
             cols,
             rows,
             self.sidebar_collapsed,
-            self.focused_tab_count(),
+            self.visible_tab_count(),
             self.sidebar_width,
         )
     }

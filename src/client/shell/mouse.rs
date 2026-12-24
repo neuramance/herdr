@@ -450,6 +450,23 @@ impl ClientShellState {
         ((pointer + grab_offset - origin) as f32 / f32::from(length.max(1))).clamp(0.1, 0.9)
     }
 
+    fn toggle_tab_bar_all_machines(&mut self, outcome: &mut ClientShellInput) {
+        let previous_surface = self
+            .last_composed_size
+            .map(|(cols, rows)| self.surface_size(cols, rows));
+        self.tab_bar_all_machines = !self.tab_bar_all_machines;
+        self.reveal_focused_tab = true;
+        let next_surface = self
+            .last_composed_size
+            .map(|(cols, rows)| self.surface_size(cols, rows));
+        if previous_surface != next_surface {
+            self.invalidate_pane_surface();
+            outcome.resize = true;
+        }
+        self.persist_chrome_preferences(outcome);
+        outcome.repaint = true;
+    }
+
     fn tab_drop_index_at(&self, point: (u16, u16)) -> Option<usize> {
         let snapshot = self.snapshot.as_deref()?;
         let workspace_id = snapshot.focused_workspace_id.as_deref()?;
@@ -462,10 +479,13 @@ impl ClientShellState {
             .hits
             .tabs
             .iter()
-            .filter_map(|(rect, tab_id)| {
+            .filter(|hit| {
+                hit.endpoint_id == self.active_endpoint_id && hit.workspace_id == workspace_id
+            })
+            .filter_map(|hit| {
                 tabs.iter()
-                    .position(|tab| tab.tab_id == *tab_id)
-                    .map(|index| (index, *rect))
+                    .position(|tab| tab.tab_id == hit.tab_id)
+                    .map(|index| (index, hit.rect))
             })
             .collect::<Vec<_>>();
         let (first_index, first_rect) = *visible.first()?;
@@ -683,6 +703,18 @@ impl ClientShellState {
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Moved {
+            let scope_toggle_hovered = self.config.mouse_capture
+                && self.overlay.is_none()
+                && !self.popup_pending
+                && self.hits.popup.is_none()
+                && !super::contains(self.hits.notification_toast, point)
+                && super::contains(self.hits.tab_bar_scope_toggle, point);
+            if self.tab_bar_scope_toggle_hovered != scope_toggle_hovered {
+                self.tab_bar_scope_toggle_hovered = scope_toggle_hovered;
+                outcome.repaint = true;
+            }
+        }
         if self.mode == ClientShellMode::Navigate
             && self.workspace_preview_action_blocked()
             && self.overlay.is_none()
@@ -1242,7 +1274,12 @@ impl ClientShellState {
                     .column
                     .abs_diff(press.start_column)
                     .max(mouse.row.abs_diff(press.start_row));
-                if delta >= 1 {
+                let draggable = press.endpoint_id == self.active_endpoint_id
+                    && self.snapshot.as_deref().is_some_and(|snapshot| {
+                        snapshot.focused_workspace_id.as_deref()
+                            == Some(press.workspace_id.as_str())
+                    });
+                if delta >= 1 && draggable {
                     if let Some(insert_index) = self.tab_drop_index_at(point) {
                         self.chrome_drag = Some(ClientChromeDrag::Tab {
                             tab_id: press.tab_id.clone(),
@@ -1374,10 +1411,9 @@ impl ClientShellState {
                 return;
             }
             if let Some(press) = self.tab_press.take() {
-                self.push_endpoint_method(
-                    crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
-                        tab_id: press.tab_id,
-                    }),
+                self.focus_or_activate(
+                    press.endpoint_id,
+                    ClientEndpointFocusTarget::Tab(press.tab_id),
                     outcome,
                 );
                 return;
@@ -1847,8 +1883,11 @@ impl ClientShellState {
                     .hits
                     .tabs
                     .iter()
-                    .find(|(rect, _)| super::contains(*rect, point))
-                    .map(|(_, tab_id)| tab_id.clone());
+                    .find(|hit| {
+                        hit.endpoint_id == self.active_endpoint_id
+                            && super::contains(hit.rect, point)
+                    })
+                    .map(|hit| hit.tab_id.clone());
                 if let Some(tab_id) = tab_id {
                     self.open_tab_context_menu(tab_id, mouse.column, mouse.row);
                     outcome.repaint = true;
@@ -1870,7 +1909,7 @@ impl ClientShellState {
                     .hits
                     .tabs
                     .iter()
-                    .any(|(rect, _)| super::contains(*rect, point))
+                    .any(|hit| super::contains(hit.rect, point))
                     || super::contains(self.hits.tab_scroll_left, point)
                     || super::contains(self.hits.tab_scroll_right, point)
                     || super::contains(self.hits.new_tab, point) =>
@@ -1885,7 +1924,7 @@ impl ClientShellState {
                     .hits
                     .tabs
                     .iter()
-                    .any(|(rect, _)| super::contains(*rect, point))
+                    .any(|hit| super::contains(hit.rect, point))
                     || super::contains(self.hits.tab_scroll_left, point)
                     || super::contains(self.hits.tab_scroll_right, point)
                     || super::contains(self.hits.new_tab, point) =>
@@ -2038,6 +2077,10 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if super::contains(self.hits.tab_bar_scope_toggle, point) {
+                    self.toggle_tab_bar_all_machines(outcome);
+                    return;
+                }
                 if self.handle_endpoint_machine_click(point, outcome) {
                     return;
                 }
@@ -2068,19 +2111,7 @@ impl ClientShellState {
                     return;
                 }
                 if super::contains(self.hits.tab_scroll_right, point) {
-                    let tab_count = self
-                        .snapshot
-                        .as_deref()
-                        .and_then(|snapshot| {
-                            snapshot.focused_workspace_id.as_deref().map(|id| {
-                                snapshot
-                                    .tabs
-                                    .iter()
-                                    .filter(|tab| tab.workspace_id == id)
-                                    .count()
-                            })
-                        })
-                        .unwrap_or(0);
+                    let tab_count = self.visible_tab_count();
                     self.tab_scroll = self
                         .tab_scroll
                         .saturating_add(1)
@@ -2120,20 +2151,13 @@ impl ClientShellState {
                         self.hits
                             .tabs
                             .iter()
-                            .find(|(rect, _)| super::contains(*rect, point))
-                            .and_then(|(_, tab_id)| {
-                                let tab = self
-                                    .snapshot
-                                    .as_deref()?
-                                    .tabs
-                                    .iter()
-                                    .find(|tab| tab.tab_id == *tab_id)?;
-                                Some(ClientTabPress {
-                                    tab_id: tab.tab_id.clone(),
-                                    workspace_id: tab.workspace_id.clone(),
-                                    start_column: mouse.column,
-                                    start_row: mouse.row,
-                                })
+                            .find(|hit| super::contains(hit.rect, point))
+                            .map(|hit| ClientTabPress {
+                                endpoint_id: hit.endpoint_id.clone(),
+                                tab_id: hit.tab_id.clone(),
+                                workspace_id: hit.workspace_id.clone(),
+                                start_column: mouse.column,
+                                start_row: mouse.row,
                             })
                     })
                     .flatten();

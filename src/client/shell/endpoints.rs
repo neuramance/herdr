@@ -498,17 +498,20 @@ impl ClientShellState {
             .is_none_or(|methods| methods.contains(crate::api::api_method_name(method)))
     }
 
-    pub(super) fn focused_tab_count(&self) -> usize {
+    pub(super) fn showing_all_machine_tabs(&self) -> bool {
+        self.tab_bar_all_machines && self.endpoints.len() > 1
+    }
+
+    pub(super) fn visible_tab_count(&self) -> usize {
         let Some(snapshot) = self.snapshot.as_deref() else {
             return 0;
         };
-        snapshot
-            .tabs
-            .iter()
-            .filter(|tab| {
-                Some(tab.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref()
-            })
-            .count()
+        render::tab_bar_entry_count(
+            &self.endpoints,
+            &self.active_endpoint_id,
+            snapshot,
+            self.showing_all_machine_tabs(),
+        )
     }
 
     #[cfg(test)]

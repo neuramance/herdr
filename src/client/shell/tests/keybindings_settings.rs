@@ -324,9 +324,9 @@ fn inactive_auto_named_tab_label_does_not_stack_terminal_faint() {
         .hits
         .tabs
         .iter()
-        .find(|(_, tab_id)| tab_id == "tab_2")
+        .find(|hit| hit.tab_id == "tab_2")
         .expect("inactive tab hit")
-        .0;
+        .rect;
     let buffer = frame.to_ratatui_buffer().expect("tab bar buffer");
     let (x, y) = cell_symbol_position(&frame, rect, "beta");
     let cell = buffer.cell((x, y)).expect("inactive tab cell");

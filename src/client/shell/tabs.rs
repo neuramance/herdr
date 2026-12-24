@@ -17,29 +17,144 @@ const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
 const MIN_TAB_STRIP_WIDTH: u16 =
     MIN_TAB_WIDTH + NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2);
 
+struct TabBarEntry<'a> {
+    endpoint_id: &'a ClientEndpointId,
+    snapshot: &'a ClientShellSnapshot,
+    tab: &'a ClientShellTab,
+    focused: bool,
+    remote: bool,
+    stale: bool,
+}
+
+fn endpoint_snapshot<'a>(
+    endpoint: &'a ClientShellEndpoint,
+    active_endpoint_id: &ClientEndpointId,
+    active_snapshot: &'a ClientShellSnapshot,
+) -> Option<&'a ClientShellSnapshot> {
+    if endpoint.status == ClientEndpointStatus::Disabled {
+        return None;
+    }
+    if &endpoint.endpoint_id == active_endpoint_id {
+        Some(active_snapshot)
+    } else {
+        endpoint.snapshot.as_deref()
+    }
+}
+
+fn tab_bar_entries<'a>(
+    endpoints: &'a [ClientShellEndpoint],
+    active_endpoint_id: &'a ClientEndpointId,
+    active_snapshot: &'a ClientShellSnapshot,
+    remote_client: bool,
+    all_machines: bool,
+) -> Vec<TabBarEntry<'a>> {
+    if all_machines && endpoints.len() > 1 {
+        let mut entries = Vec::new();
+        for endpoint in endpoints {
+            let Some(ep_snapshot) =
+                endpoint_snapshot(endpoint, active_endpoint_id, active_snapshot)
+            else {
+                continue;
+            };
+            let is_active = &endpoint.endpoint_id == active_endpoint_id;
+            let remote = remote_client || !endpoint.endpoint_id.is_local();
+            let stale = endpoint.status != ClientEndpointStatus::Online;
+            for tab in &ep_snapshot.tabs {
+                entries.push(TabBarEntry {
+                    endpoint_id: &endpoint.endpoint_id,
+                    snapshot: ep_snapshot,
+                    tab,
+                    focused: is_active && tab.focused,
+                    remote,
+                    stale,
+                });
+            }
+        }
+        return entries;
+    }
+    let remote = remote_client || !active_endpoint_id.is_local();
+    active_snapshot
+        .tabs
+        .iter()
+        .filter(|tab| {
+            Some(tab.workspace_id.as_str()) == active_snapshot.focused_workspace_id.as_deref()
+        })
+        .map(|tab| TabBarEntry {
+            endpoint_id: active_endpoint_id,
+            snapshot: active_snapshot,
+            tab,
+            focused: tab.focused,
+            remote,
+            stale: false,
+        })
+        .collect()
+}
+
+pub(crate) fn tab_bar_entry_count(
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    active_snapshot: &ClientShellSnapshot,
+    all_machines: bool,
+) -> usize {
+    if all_machines && endpoints.len() > 1 {
+        return endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint_snapshot(endpoint, active_endpoint_id, active_snapshot))
+            .map(|ep_snapshot| ep_snapshot.tabs.len())
+            .sum();
+    }
+    active_snapshot
+        .tabs
+        .iter()
+        .filter(|tab| {
+            Some(tab.workspace_id.as_str()) == active_snapshot.focused_workspace_id.as_deref()
+        })
+        .count()
+}
+
+pub(crate) fn online_tab_targets(
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    active_snapshot: &ClientShellSnapshot,
+) -> Vec<(ClientEndpointId, String)> {
+    let mut targets = Vec::new();
+    for endpoint in endpoints {
+        if endpoint.status != ClientEndpointStatus::Online {
+            continue;
+        }
+        let Some(ep_snapshot) = endpoint_snapshot(endpoint, active_endpoint_id, active_snapshot)
+        else {
+            continue;
+        };
+        for tab in &ep_snapshot.tabs {
+            targets.push((endpoint.endpoint_id.clone(), tab.tab_id.clone()));
+        }
+    }
+    targets
+}
+
 pub(crate) fn render_tab_bar(
     buffer: &mut Buffer,
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
-    remote_session: bool,
-    tab_scroll: &mut usize,
-    reveal_focused_tab: &mut bool,
-    tab_drag_insert_index: Option<usize>,
+    state: &mut ShellRenderState<'_>,
     hits: &mut ShellHitMap,
 ) {
     let palette = &config.palette;
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
-    let tabs = snapshot
-        .tabs
+    let entries = tab_bar_entries(
+        state.endpoints,
+        state.active_endpoint_id,
+        snapshot,
+        state.remote_client,
+        state.tab_bar_all_machines,
+    );
+    let titles = entries
         .iter()
-        .filter(|tab| Some(tab.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref())
-        .collect::<Vec<_>>();
-    let titles = tabs
-        .iter()
-        .map(|tab| {
+        .map(|entry| {
             if area.height > 1 {
-                tab_title(snapshot, tab)
+                tab_title(entry.snapshot, entry.tab)
             } else {
                 ""
             }
@@ -49,9 +164,11 @@ pub(crate) fn render_tab_bar(
     let padding = config.tab_padding.saturating_mul(2);
     let chrome_width = padding.saturating_add(indicator_width);
     let min_label_width = MIN_TAB_WIDTH.saturating_sub(chrome_width);
-    let label_widths = tabs
+    let label_widths = entries
         .iter()
-        .map(|tab| display_width(&tab_label(snapshot, tab, config)).max(min_label_width))
+        .map(|entry| {
+            display_width(&tab_label(entry.snapshot, entry.tab, config)).max(min_label_width)
+        })
         .collect::<Vec<_>>();
     let title_widths = titles
         .iter()
@@ -74,7 +191,7 @@ pub(crate) fn render_tab_bar(
         .iter()
         .copied()
         .fold(0_u16, u16::saturating_add)
-        .saturating_add(tabs.len().saturating_sub(1).min(u16::MAX as usize) as u16)
+        .saturating_add(entries.len().saturating_sub(1).min(u16::MAX as usize) as u16)
         .saturating_add(new_tab_width);
     let overflow =
         desired_total > content.width && (!mouse_chrome || content.width >= MIN_TAB_STRIP_WIDTH);
@@ -90,17 +207,24 @@ pub(crate) fn render_tab_bar(
     let available = strip.saturating_sub(marker_width);
     let max_scroll = max_tab_scroll(&desired_widths, available);
     if !overflow {
-        *tab_scroll = 0;
-    } else if *reveal_focused_tab {
-        if let Some(focused) = tabs.iter().position(|tab| tab.focused) {
-            *tab_scroll = centered_tab_scroll(focused, &desired_widths, available).min(max_scroll);
+        *state.tab_scroll = 0;
+    } else if *state.reveal_focused_tab {
+        if let Some(focused) = entries.iter().position(|entry| entry.focused) {
+            *state.tab_scroll =
+                centered_tab_scroll(focused, &desired_widths, available).min(max_scroll);
+        } else {
+            *state.tab_scroll = (*state.tab_scroll).min(max_scroll);
         }
     } else {
-        *tab_scroll = (*tab_scroll).min(max_scroll);
+        *state.tab_scroll = (*state.tab_scroll).min(max_scroll);
     }
-    *reveal_focused_tab = false;
-    let scrolled_widths = &desired_widths[*tab_scroll..];
-    let left_marker = if *tab_scroll > 0 { marker_width } else { 0 };
+    *state.reveal_focused_tab = false;
+    let scrolled_widths = &desired_widths[*state.tab_scroll..];
+    let left_marker = if *state.tab_scroll > 0 {
+        marker_width
+    } else {
+        0
+    };
     let room = strip.saturating_sub(left_marker);
     let mut widths = visible_tab_widths(scrolled_widths, room);
     if marker_width > 0 && widths.len() < scrolled_widths.len() {
@@ -116,7 +240,7 @@ pub(crate) fn render_tab_bar(
             area.height,
         );
         let style = Style::default()
-            .fg(if *tab_scroll > 0 {
+            .fg(if *state.tab_scroll > 0 {
                 palette.overlay1
             } else {
                 palette.overlay0
@@ -137,23 +261,31 @@ pub(crate) fn render_tab_bar(
 
     let mut first_visible = None;
     let mut last_visible = None;
-    for ((index, tab), width) in tabs.iter().enumerate().skip(*tab_scroll).zip(widths) {
-        let name = tab_label(snapshot, tab, config);
+    for ((index, entry), width) in entries
+        .iter()
+        .enumerate()
+        .skip(*state.tab_scroll)
+        .zip(widths)
+    {
+        let name = tab_label(entry.snapshot, entry.tab, config);
         let rect = Rect::new(x, area.y, width, area.height);
-        let style = if tab.focused {
+        let mut style = if entry.focused {
             let base = Style::default()
                 .fg(palette.accent_foreground())
                 .bg(palette.accent);
-            if tab.custom_label {
+            if entry.tab.custom_label {
                 base.add_modifier(Modifier::BOLD)
             } else {
                 base
             }
-        } else if tab.custom_label {
+        } else if entry.tab.custom_label {
             Style::default().fg(palette.overlay1).bg(palette.surface0)
         } else {
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
+        if entry.stale && !entry.focused {
+            style = style.add_modifier(Modifier::DIM);
+        }
         let text_x = rect
             .x
             .saturating_add(indicator_width)
@@ -165,7 +297,7 @@ pub(crate) fn render_tab_bar(
         buffer.set_style(rect, style);
         if indicator_width > 0 && rect.width > 0 {
             let indicator = Rect::new(rect.x, rect.y, 1, rect.height);
-            let indicator_color = tab_endpoint_indicator_color(remote_session);
+            let indicator_color = tab_endpoint_indicator_color(entry.remote);
             buffer.set_style(indicator, Style::default().bg(indicator_color));
         }
         put_text(buffer, text_x, rect.y, text_width, &name, style);
@@ -185,21 +317,28 @@ pub(crate) fn render_tab_bar(
                     .add_modifier(Modifier::DIM),
             );
         }
-        if !tab.focused {
+        if !entry.focused {
             let icon = Rect::new(
                 text_x,
                 rect.y,
-                display_width(tab_status_icon(snapshot, tab, config)),
+                display_width(tab_status_icon(entry.snapshot, entry.tab, config)),
                 1,
             );
-            let color = if tab_has_background_activity(snapshot, tab) {
+            let color = if entry.stale {
+                palette.overlay0
+            } else if tab_has_background_activity(entry.snapshot, entry.tab) {
                 background_status_color(palette)
             } else {
-                status_color(tab.agent_status, palette)
+                status_color(entry.tab.agent_status, palette)
             };
             buffer.set_style(icon.intersection(rect), Style::default().fg(color));
         }
-        hits.tabs.push((rect, tab.tab_id.clone()));
+        hits.tabs.push(TabHit {
+            rect,
+            endpoint_id: entry.endpoint_id.clone(),
+            workspace_id: entry.tab.workspace_id.clone(),
+            tab_id: entry.tab.tab_id.clone(),
+        });
         first_visible.get_or_insert(index);
         last_visible = Some(index);
         x = x.saturating_add(width + 1);
@@ -214,7 +353,7 @@ pub(crate) fn render_tab_bar(
             TAB_SCROLL_BUTTON_WIDTH,
             area.height,
         );
-        let can_scroll_right = *tab_scroll < max_scroll;
+        let can_scroll_right = *state.tab_scroll < max_scroll;
         let style = Style::default()
             .fg(if can_scroll_right {
                 palette.overlay1
@@ -274,7 +413,7 @@ pub(crate) fn render_tab_bar(
             Style::default().fg(palette.overlay0),
         );
     }
-    if last_visible.is_some_and(|index| index + 1 < tabs.len()) {
+    if last_visible.is_some_and(|index| index + 1 < entries.len()) {
         let ellipsis_x = if hits.tab_scroll_right.width > 0 {
             hits.tab_scroll_right.x.saturating_sub(1)
         } else {
@@ -290,8 +429,22 @@ pub(crate) fn render_tab_bar(
         );
     }
 
-    if let Some(insert_index) = tab_drag_insert_index {
-        if let Some(indicator_x) = tab_drop_indicator_x(hits, &tabs, insert_index) {
+    if let (Some(insert_index), Some(focused_workspace_id)) = (
+        state.tab_drag_insert_index,
+        snapshot.focused_workspace_id.as_deref(),
+    ) {
+        let workspace_tabs = snapshot
+            .tabs
+            .iter()
+            .filter(|tab| tab.workspace_id == focused_workspace_id)
+            .collect::<Vec<_>>();
+        if let Some(indicator_x) = tab_drop_indicator_x(
+            hits,
+            state.active_endpoint_id,
+            focused_workspace_id,
+            &workspace_tabs,
+            insert_index,
+        ) {
             for y in area.y..area.bottom() {
                 put_text(
                     buffer,
@@ -377,16 +530,19 @@ fn render_tab_bar_status(
 
 fn tab_drop_indicator_x(
     hits: &ShellHitMap,
+    active_endpoint_id: &ClientEndpointId,
+    workspace_id: &str,
     tabs: &[&ClientShellTab],
     insert_index: usize,
 ) -> Option<u16> {
     let visible = hits
         .tabs
         .iter()
-        .filter_map(|(rect, tab_id)| {
+        .filter(|hit| hit.endpoint_id == *active_endpoint_id && hit.workspace_id == workspace_id)
+        .filter_map(|hit| {
             tabs.iter()
-                .position(|tab| tab.tab_id == *tab_id)
-                .map(|index| (index, *rect))
+                .position(|tab| tab.tab_id == hit.tab_id)
+                .map(|index| (index, hit.rect))
         })
         .collect::<Vec<_>>();
     let (first_index, first_rect) = *visible.first()?;

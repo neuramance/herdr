@@ -728,7 +728,8 @@ pub(super) fn install_client_shell_snapshot(
     apply_client_shell_input_source_changes(state, prefix_input_source);
     state.present_graphics(&graphics_cleanup);
     if let Some(resize) = resize {
-        endpoints.send_to(endpoint_id, &resize);
+        let active_id = endpoints.active_id().clone();
+        endpoints.send_to(&active_id, &resize);
     }
     if let Some(frame) = composed {
         if projection_pending {
