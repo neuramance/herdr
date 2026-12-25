@@ -1,10 +1,20 @@
 use super::*;
 
+const ACTIVE_TAB_BG_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(0x00, 0x00, 0x00);
 const LOCAL_TAB_HEADING_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(0xff, 0xff, 0xff);
 const REMOTE_TAB_HEADING_COLOR: ratatui::style::Color =
     ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a);
 const REMOTE_TAB_HEADING_LIGHT_BG_COLOR: ratatui::style::Color =
     ratatui::style::Color::Rgb(0x85, 0x4d, 0x0e);
+
+fn decimal_digit_count(mut n: usize) -> u16 {
+    let mut count = 1u16;
+    while n >= 10 {
+        n /= 10;
+        count += 1;
+    }
+    count
+}
 
 fn is_light_color(color: ratatui::style::Color) -> bool {
     match color {
@@ -28,39 +38,28 @@ fn tab_endpoint_styles(base: Style, focused: bool, remote: bool, enabled: bool) 
     if !enabled {
         return (base, base);
     }
-    let light_bg = base.bg.is_some_and(is_light_color);
     if focused {
-        if light_bg {
-            let bg = if remote {
-                REMOTE_TAB_HEADING_COLOR
-            } else {
-                base.bg.unwrap_or(LOCAL_TAB_HEADING_COLOR)
-            };
-            let focused_style = base.bg(bg);
-            (focused_style, focused_style)
-        } else {
-            let heading_fg = if remote {
-                REMOTE_TAB_HEADING_COLOR
-            } else {
-                LOCAL_TAB_HEADING_COLOR
-            };
-            (base, base.fg(heading_fg))
-        }
-    } else if light_bg {
-        let heading = if remote {
-            base.fg(REMOTE_TAB_HEADING_LIGHT_BG_COLOR)
-        } else {
-            base
-        };
-        (base, heading)
-    } else {
+        let body = base.bg(ACTIVE_TAB_BG_COLOR).fg(LOCAL_TAB_HEADING_COLOR);
         let heading_fg = if remote {
             REMOTE_TAB_HEADING_COLOR
         } else {
             LOCAL_TAB_HEADING_COLOR
         };
-        (base, base.fg(heading_fg))
+        return (body, body.fg(heading_fg));
     }
+    let light_bg = base.bg.is_some_and(is_light_color);
+    let heading = if light_bg {
+        if remote {
+            base.fg(REMOTE_TAB_HEADING_LIGHT_BG_COLOR)
+        } else {
+            base
+        }
+    } else if remote {
+        base.fg(REMOTE_TAB_HEADING_COLOR)
+    } else {
+        base.fg(LOCAL_TAB_HEADING_COLOR)
+    };
+    (base, heading)
 }
 
 const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
@@ -424,21 +423,31 @@ pub(crate) fn render_tab_bar(
                     .add_modifier(Modifier::DIM),
             );
         }
-        if !entry.focused {
-            let icon = Rect::new(
-                text_x,
-                rect.y,
-                display_width(tab_status_icon(entry.snapshot, entry.tab, config)),
-                1,
-            );
-            let color = if entry.stale {
-                palette.overlay0
-            } else if tab_has_background_activity(entry.snapshot, entry.tab) {
-                background_status_color(palette)
+        let icon_width = display_width(tab_status_icon(entry.snapshot, entry.tab, config));
+        if icon_width > 0 {
+            let icon_rect = Rect::new(text_x, rect.y, icon_width, 1).intersection(rect);
+            if entry.focused {
+                if config.show_endpoint_indicator_on_tabs {
+                    buffer.set_style(icon_rect, Style::default().fg(LOCAL_TAB_HEADING_COLOR));
+                }
             } else {
-                status_color(entry.tab.agent_status, palette)
-            };
-            buffer.set_style(icon.intersection(rect), Style::default().fg(color));
+                let color = if entry.stale {
+                    palette.overlay0
+                } else if tab_has_background_activity(entry.snapshot, entry.tab) {
+                    background_status_color(palette)
+                } else {
+                    status_color(entry.tab.agent_status, palette)
+                };
+                buffer.set_style(icon_rect, Style::default().fg(color));
+            }
+        }
+        if numbered && config.show_endpoint_indicator_on_tabs {
+            let slot_x = text_x
+                .saturating_add(icon_width)
+                .saturating_add(u16::from(icon_width > 0));
+            let slot_rect =
+                Rect::new(slot_x, rect.y, decimal_digit_count(index + 1), 1).intersection(rect);
+            buffer.set_style(slot_rect, Style::default().fg(LOCAL_TAB_HEADING_COLOR));
         }
         hits.tabs.push(TabHit {
             rect,
