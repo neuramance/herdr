@@ -1,15 +1,65 @@
 use super::*;
 
-const LOCAL_TAB_INDICATOR_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0x66, 0x66, 0x66);
-const REMOTE_TAB_INDICATOR_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0xea, 0xb3, 0x08);
+const LOCAL_TAB_HEADING_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(0xff, 0xff, 0xff);
+const REMOTE_TAB_HEADING_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a);
+const REMOTE_TAB_HEADING_LIGHT_BG_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0x85, 0x4d, 0x0e);
 
-fn tab_endpoint_indicator_color(remote_session: bool) -> ratatui::style::Color {
-    if remote_session {
-        REMOTE_TAB_INDICATOR_COLOR
+fn is_light_color(color: ratatui::style::Color) -> bool {
+    match color {
+        ratatui::style::Color::Rgb(r, g, b) => {
+            u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 >= 128_000
+        }
+        ratatui::style::Color::White
+        | ratatui::style::Color::Gray
+        | ratatui::style::Color::Yellow
+        | ratatui::style::Color::LightYellow
+        | ratatui::style::Color::LightGreen
+        | ratatui::style::Color::LightCyan
+        | ratatui::style::Color::LightMagenta
+        | ratatui::style::Color::LightRed
+        | ratatui::style::Color::LightBlue => true,
+        _ => false,
+    }
+}
+
+fn tab_endpoint_styles(base: Style, focused: bool, remote: bool, enabled: bool) -> (Style, Style) {
+    if !enabled {
+        return (base, base);
+    }
+    let light_bg = base.bg.is_some_and(is_light_color);
+    if focused {
+        if light_bg {
+            let bg = if remote {
+                REMOTE_TAB_HEADING_COLOR
+            } else {
+                base.bg.unwrap_or(LOCAL_TAB_HEADING_COLOR)
+            };
+            let focused_style = base.bg(bg);
+            (focused_style, focused_style)
+        } else {
+            let heading_fg = if remote {
+                REMOTE_TAB_HEADING_COLOR
+            } else {
+                LOCAL_TAB_HEADING_COLOR
+            };
+            (base, base.fg(heading_fg))
+        }
+    } else if light_bg {
+        let heading = if remote {
+            base.fg(REMOTE_TAB_HEADING_LIGHT_BG_COLOR)
+        } else {
+            base
+        };
+        (base, heading)
     } else {
-        LOCAL_TAB_INDICATOR_COLOR
+        let heading_fg = if remote {
+            REMOTE_TAB_HEADING_COLOR
+        } else {
+            LOCAL_TAB_HEADING_COLOR
+        };
+        (base, base.fg(heading_fg))
     }
 }
 
@@ -212,10 +262,8 @@ pub(crate) fn render_tab_bar(
             }
         })
         .collect::<Vec<_>>();
-    let indicator_width = u16::from(config.show_endpoint_indicator_on_tabs);
     let padding = config.tab_padding.saturating_mul(2);
-    let chrome_width = padding.saturating_add(indicator_width);
-    let min_label_width = MIN_TAB_WIDTH.saturating_sub(chrome_width);
+    let min_label_width = MIN_TAB_WIDTH.saturating_sub(padding);
     let labels = entries
         .iter()
         .enumerate()
@@ -248,7 +296,7 @@ pub(crate) fn render_tab_bar(
     let desired_widths = tab_widths(
         &label_widths,
         &title_widths,
-        chrome_width,
+        padding,
         content.width.saturating_sub(new_tab_width),
     );
     let desired_total = desired_widths
@@ -333,7 +381,7 @@ pub(crate) fn render_tab_bar(
     {
         let name = &labels[index];
         let rect = Rect::new(x, area.y, width, area.height);
-        let mut style = if entry.focused {
+        let mut base_style = if entry.focused {
             let base = Style::default()
                 .fg(palette.accent_foreground())
                 .bg(palette.accent);
@@ -348,23 +396,18 @@ pub(crate) fn render_tab_bar(
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
         if entry.stale && !entry.focused {
-            style = style.add_modifier(Modifier::DIM);
+            base_style = base_style.add_modifier(Modifier::DIM);
         }
-        let text_x = rect
-            .x
-            .saturating_add(indicator_width)
-            .saturating_add(config.tab_padding);
-        let text_width = rect
-            .width
-            .saturating_sub(indicator_width)
-            .saturating_sub(config.tab_padding);
-        buffer.set_style(rect, style);
-        if indicator_width > 0 && rect.width > 0 {
-            let indicator = Rect::new(rect.x, rect.y, 1, rect.height);
-            let indicator_color = tab_endpoint_indicator_color(entry.remote);
-            buffer.set_style(indicator, Style::default().bg(indicator_color));
-        }
-        put_text(buffer, text_x, rect.y, text_width, name, style);
+        let (body_style, heading_style) = tab_endpoint_styles(
+            base_style,
+            entry.focused,
+            entry.remote,
+            config.show_endpoint_indicator_on_tabs,
+        );
+        let text_x = rect.x.saturating_add(config.tab_padding);
+        let text_width = rect.width.saturating_sub(config.tab_padding);
+        buffer.set_style(rect, body_style);
+        put_text(buffer, text_x, rect.y, text_width, name, heading_style);
         if rect.height > 1 {
             let title = crate::ui::truncate_end(
                 titles[index],
@@ -376,7 +419,7 @@ pub(crate) fn render_tab_bar(
                 rect.y.saturating_add(1),
                 text_width,
                 &title,
-                style
+                body_style
                     .remove_modifier(Modifier::BOLD)
                     .add_modifier(Modifier::DIM),
             );

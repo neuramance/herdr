@@ -3075,7 +3075,7 @@ fn machine_sidebar_button_connects_disabled_and_disconnects_online_remote() {
 }
 
 #[test]
-fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
+fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     let mut config = Config::default();
     config.ui.show_agent_status_on_tabs = true;
     config.ui.show_terminal_title_on_tabs = true;
@@ -3114,32 +3114,37 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
     let w = usize::from(local_frame.frame.width);
     let tab1 = state.hits.tabs[0].rect;
     let tab2 = state.hits.tabs[1].rect;
-    let local_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x66, 0x66, 0x66));
-    let remote_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xea, 0xb3, 0x08));
+    let local_heading = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xff, 0xff, 0xff));
+    let remote_heading =
+        crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a));
+    let accent_bg = crate::protocol::color_to_u32(state.config.palette.accent);
+    let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
 
-    for tab_rect in [tab1, tab2] {
-        for y in tab_rect.y..tab_rect.bottom() {
-            let cell = &local_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
-            assert_eq!(cell.symbol, " ");
-            assert_eq!(cell.bg, local_color);
-        }
-    }
-    let tab2_icon = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 1)];
+    let tab1_first = &local_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x)];
+    assert_eq!(tab1_first.symbol, "○");
+    assert_eq!(tab1_first.bg, accent_bg);
+
+    let tab2_icon = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x)];
+    assert_eq!(tab2_icon.symbol, "●");
     assert_eq!(
         tab2_icon.fg,
         crate::protocol::color_to_u32(state.config.palette.yellow)
     );
+    assert_eq!(tab2_icon.bg, inactive_bg);
+    let tab2_text = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 2)];
+    assert_eq!(tab2_text.symbol, "2");
+    assert_eq!(tab2_text.fg, local_heading);
+    assert_eq!(tab2_text.bg, inactive_bg);
 
     state.set_remote_client(true);
     let remote_client_frame = state.compose(100, 28).expect("remote client frame");
-    for tab_rect in [tab1, tab2] {
-        for y in tab_rect.y..tab_rect.bottom() {
-            let cell =
-                &remote_client_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
-            assert_eq!(cell.symbol, " ");
-            assert_eq!(cell.bg, remote_color);
-        }
-    }
+    let r1_first = &remote_client_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x)];
+    assert_eq!(r1_first.symbol, "○");
+    assert_eq!(r1_first.bg, remote_heading);
+    let r2_text =
+        &remote_client_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 2)];
+    assert_eq!(r2_text.fg, remote_heading);
+    assert_eq!(r2_text.bg, inactive_bg);
 
     state.set_remote_client(false);
     let profile = remote_profile();
@@ -3152,14 +3157,33 @@ fn tab_bar_shows_1_col_endpoint_indicator_for_local_and_remote_sessions() {
     let federated_remote_frame = state.compose(100, 28).expect("federated remote frame");
     let rtab1 = state.hits.tabs[0].rect;
     let rtab2 = state.hits.tabs[1].rect;
-    for tab_rect in [rtab1, rtab2] {
-        for y in tab_rect.y..tab_rect.bottom() {
-            let cell =
-                &federated_remote_frame.frame.cells[usize::from(y) * w + usize::from(tab_rect.x)];
-            assert_eq!(cell.symbol, " ");
-            assert_eq!(cell.bg, remote_color);
-        }
-    }
+    let fr1_first =
+        &federated_remote_frame.frame.cells[usize::from(rtab1.y) * w + usize::from(rtab1.x)];
+    assert_eq!(fr1_first.bg, remote_heading);
+    let fr2_text =
+        &federated_remote_frame.frame.cells[usize::from(rtab2.y) * w + usize::from(rtab2.x + 2)];
+    assert_eq!(fr2_text.fg, remote_heading);
+    assert_eq!(fr2_text.bg, inactive_bg);
+
+    state.config.palette.accent = ratatui::style::Color::Rgb(0x00, 0x00, 0x00);
+    state.config.palette.panel_bg = ratatui::style::Color::Rgb(0xff, 0xff, 0xff);
+    state.config.palette.surface0 = ratatui::style::Color::Rgb(0xd4, 0xd4, 0xd4);
+    let light_theme_frame = state.compose(100, 28).expect("light theme remote frame");
+    let ltab1 = state.hits.tabs[0].rect;
+    let ltab2 = state.hits.tabs[1].rect;
+    let lr1_text =
+        &light_theme_frame.frame.cells[usize::from(ltab1.y) * w + usize::from(ltab1.x + 2)];
+    assert_eq!(
+        lr1_text.bg,
+        crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x00, 0x00, 0x00))
+    );
+    assert_eq!(lr1_text.fg, remote_heading);
+    let lr2_text =
+        &light_theme_frame.frame.cells[usize::from(ltab2.y) * w + usize::from(ltab2.x + 2)];
+    assert_eq!(
+        lr2_text.fg,
+        crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x85, 0x4d, 0x0e))
+    );
 }
 
 #[test]
@@ -3355,23 +3379,26 @@ fn all_tabs_sidebar_toggle_switches_between_current_and_all_machines() {
         ]
     );
 
-    let local_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x66, 0x66, 0x66));
-    let remote_color = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xea, 0xb3, 0x08));
+    let local_heading = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xff, 0xff, 0xff));
+    let remote_heading =
+        crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a));
     let accent_bg = crate::protocol::color_to_u32(state.config.palette.accent);
     let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
     for (idx, hit) in state.hits.tabs.iter().enumerate() {
-        let indicator =
-            &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x)];
-        assert_eq!(
-            indicator.bg,
-            if hit.endpoint_id.is_local() {
-                local_color
-            } else {
-                remote_color
-            }
-        );
-        let body = &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x + 1)];
-        assert_eq!(body.bg, if idx == 0 { accent_bg } else { inactive_bg });
+        let first = &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x)];
+        assert_eq!(first.bg, if idx == 0 { accent_bg } else { inactive_bg });
+        if idx > 0 {
+            let heading =
+                &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x + 2)];
+            assert_eq!(
+                heading.fg,
+                if hit.endpoint_id.is_local() {
+                    local_heading
+                } else {
+                    remote_heading
+                }
+            );
+        }
     }
     let row1: String = on_frame.frame.cells[w..w * 2]
         .iter()
