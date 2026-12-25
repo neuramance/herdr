@@ -21,6 +21,7 @@ struct TabBarEntry<'a> {
     endpoint_id: &'a ClientEndpointId,
     snapshot: &'a ClientShellSnapshot,
     tab: &'a ClientShellTab,
+    workspace_position: usize,
     focused: bool,
     remote: bool,
     stale: bool,
@@ -59,11 +60,24 @@ fn tab_bar_entries<'a>(
             let is_active = &endpoint.endpoint_id == active_endpoint_id;
             let remote = remote_client || !endpoint.endpoint_id.is_local();
             let stale = endpoint.status != ClientEndpointStatus::Online;
-            for tab in &ep_snapshot.tabs {
+            let mut prev_ws: Option<&str> = None;
+            let mut ws_pos = 0usize;
+            for (tab_idx, tab) in ep_snapshot.tabs.iter().enumerate() {
+                if prev_ws == Some(tab.workspace_id.as_str()) {
+                    ws_pos += 1;
+                } else {
+                    ws_pos = ep_snapshot.tabs[..tab_idx]
+                        .iter()
+                        .filter(|prior| prior.workspace_id == tab.workspace_id)
+                        .count()
+                        + 1;
+                    prev_ws = Some(tab.workspace_id.as_str());
+                }
                 entries.push(TabBarEntry {
                     endpoint_id: &endpoint.endpoint_id,
                     snapshot: ep_snapshot,
                     tab,
+                    workspace_position: ws_pos,
                     focused: is_active && tab.focused,
                     remote,
                     stale,
@@ -79,15 +93,51 @@ fn tab_bar_entries<'a>(
         .filter(|tab| {
             Some(tab.workspace_id.as_str()) == active_snapshot.focused_workspace_id.as_deref()
         })
-        .map(|tab| TabBarEntry {
+        .enumerate()
+        .map(|(index, tab)| TabBarEntry {
             endpoint_id: active_endpoint_id,
             snapshot: active_snapshot,
             tab,
+            workspace_position: index + 1,
             focused: tab.focused,
             remote,
             stale: false,
         })
         .collect()
+}
+
+pub(crate) fn tab_bar_target_at(
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    active_snapshot: &ClientShellSnapshot,
+    all_machines: bool,
+    mut index: usize,
+) -> Option<(ClientEndpointId, String)> {
+    if all_machines && endpoints.len() > 1 {
+        for endpoint in endpoints {
+            let Some(ep_snapshot) =
+                endpoint_snapshot(endpoint, active_endpoint_id, active_snapshot)
+            else {
+                continue;
+            };
+            if index < ep_snapshot.tabs.len() {
+                return Some((
+                    endpoint.endpoint_id.clone(),
+                    ep_snapshot.tabs[index].tab_id.clone(),
+                ));
+            }
+            index -= ep_snapshot.tabs.len();
+        }
+        return None;
+    }
+    active_snapshot
+        .tabs
+        .iter()
+        .filter(|tab| {
+            Some(tab.workspace_id.as_str()) == active_snapshot.focused_workspace_id.as_deref()
+        })
+        .nth(index)
+        .map(|tab| (active_endpoint_id.clone(), tab.tab_id.clone()))
 }
 
 pub(crate) fn tab_bar_entry_count(
@@ -143,12 +193,14 @@ pub(crate) fn render_tab_bar(
 ) {
     let palette = &config.palette;
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
+    let all_machines = state.tab_bar_all_machines && state.endpoints.len() > 1;
+    let numbered = config.show_tab_numbers_on_tabs || all_machines;
     let entries = tab_bar_entries(
         state.endpoints,
         state.active_endpoint_id,
         snapshot,
         state.remote_client,
-        state.tab_bar_all_machines,
+        all_machines,
     );
     let titles = entries
         .iter()
@@ -164,11 +216,23 @@ pub(crate) fn render_tab_bar(
     let padding = config.tab_padding.saturating_mul(2);
     let chrome_width = padding.saturating_add(indicator_width);
     let min_label_width = MIN_TAB_WIDTH.saturating_sub(chrome_width);
-    let label_widths = entries
+    let labels = entries
         .iter()
-        .map(|entry| {
-            display_width(&tab_label(entry.snapshot, entry.tab, config)).max(min_label_width)
+        .enumerate()
+        .map(|(index, entry)| {
+            tab_label(
+                entry.snapshot,
+                entry.tab,
+                index + 1,
+                entry.workspace_position,
+                numbered,
+                config,
+            )
         })
+        .collect::<Vec<_>>();
+    let label_widths = labels
+        .iter()
+        .map(|label| display_width(label).max(min_label_width))
         .collect::<Vec<_>>();
     let title_widths = titles
         .iter()
@@ -267,7 +331,7 @@ pub(crate) fn render_tab_bar(
         .skip(*state.tab_scroll)
         .zip(widths)
     {
-        let name = tab_label(entry.snapshot, entry.tab, config);
+        let name = &labels[index];
         let rect = Rect::new(x, area.y, width, area.height);
         let mut style = if entry.focused {
             let base = Style::default()
@@ -300,7 +364,7 @@ pub(crate) fn render_tab_bar(
             let indicator_color = tab_endpoint_indicator_color(entry.remote);
             buffer.set_style(indicator, Style::default().bg(indicator_color));
         }
-        put_text(buffer, text_x, rect.y, text_width, &name, style);
+        put_text(buffer, text_x, rect.y, text_width, name, style);
         if rect.height > 1 {
             let title = crate::ui::truncate_end(
                 titles[index],
@@ -697,20 +761,56 @@ fn tab_status_icon<'a>(
     }
 }
 
+fn strip_position_prefix(label: &str, position: usize) -> Option<&str> {
+    let mut digits = [0u8; 20];
+    let mut n = position;
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let prefix = std::str::from_utf8(&digits[start..]).ok()?;
+    let rest = label.strip_prefix(prefix)?.strip_prefix(' ')?;
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn tab_base_name(label: &str, custom_label: bool, workspace_position: usize) -> &str {
+    if !custom_label && !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()) {
+        return "";
+    }
+    strip_position_prefix(label, workspace_position).unwrap_or(label)
+}
+
 fn tab_label(
     snapshot: &ClientShellSnapshot,
     tab: &ClientShellTab,
+    slot: usize,
+    workspace_position: usize,
+    numbered: bool,
     config: &ClientShellConfig,
 ) -> String {
     let icon = tab_status_icon(snapshot, tab, config);
     let separator = if icon.is_empty() { "" } else { " " };
     let zoom = if tab.zoomed { " Z" } else { "" };
-    format!("{icon}{separator}{}{zoom}", tab.label)
+    if numbered {
+        let base = tab_base_name(&tab.label, tab.custom_label, workspace_position);
+        if base.is_empty() {
+            format!("{icon}{separator}{slot}{zoom}")
+        } else {
+            format!("{icon}{separator}{slot} {base}{zoom}")
+        }
+    } else {
+        format!("{icon}{separator}{}{zoom}", tab.label)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::max_tab_scroll;
+    use super::{max_tab_scroll, tab_base_name};
 
     #[test]
     fn trailing_scroll_limit_accounts_for_full_widths_and_separators() {
@@ -728,6 +828,29 @@ mod tests {
                 max_tab_scroll(widths, available),
                 expected,
                 "widths={widths:?}, available={available}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_base_name_strips_auto_numbers_and_workspace_position_prefixes_only() {
+        for (label, custom, ws_pos, expected) in [
+            ("1", false, 1, ""),
+            ("12", false, 12, ""),
+            ("1", true, 1, "1"),
+            ("1 quant-swing", true, 1, "quant-swing"),
+            ("2 herdr", true, 2, "herdr"),
+            ("10 extra", true, 10, "extra"),
+            ("quant-swing", true, 1, "quant-swing"),
+            ("2026 notes", true, 1, "2026 notes"),
+            ("1st-project", true, 1, "1st-project"),
+            ("10 quant-swing", true, 1, "10 quant-swing"),
+            ("1 ", true, 1, "1 "),
+        ] {
+            assert_eq!(
+                tab_base_name(label, custom, ws_pos),
+                expected,
+                "label={label:?}, custom={custom}, ws_pos={ws_pos}"
             );
         }
     }

@@ -121,41 +121,55 @@ impl ClientShellState {
             let Some(active_snapshot) = self.snapshot.as_deref() else {
                 return true;
             };
-            let tabs = render::online_tab_targets(
-                &self.endpoints,
-                &self.active_endpoint_id,
-                active_snapshot,
-            );
-            if tabs.is_empty() {
-                return true;
-            }
-            let next = match action {
+            match action {
                 KeybindAction::SwitchTab(index) => {
-                    if index >= tabs.len() {
-                        return true;
+                    if let Some((endpoint_id, tab_id)) = render::tab_bar_target_at(
+                        &self.endpoints,
+                        &self.active_endpoint_id,
+                        active_snapshot,
+                        true,
+                        index,
+                    ) {
+                        self.focus_or_activate(
+                            endpoint_id,
+                            ClientEndpointFocusTarget::Tab(tab_id),
+                            outcome,
+                        );
                     }
-                    index
+                    return true;
                 }
                 KeybindAction::PreviousTab | KeybindAction::NextTab => {
+                    let tabs = render::online_tab_targets(
+                        &self.endpoints,
+                        &self.active_endpoint_id,
+                        active_snapshot,
+                    );
+                    if tabs.is_empty() {
+                        return true;
+                    }
                     let focused_tab = active_snapshot.focused_tab_id.as_deref();
                     let current = tabs.iter().position(|(endpoint_id, tab_id)| {
                         endpoint_id == &self.active_endpoint_id
                             && Some(tab_id.as_str()) == focused_tab
                     });
-                    match (current, action) {
+                    let next = match (current, action) {
                         (Some(index), KeybindAction::PreviousTab) => {
                             (index + tabs.len() - 1) % tabs.len()
                         }
                         (Some(index), KeybindAction::NextTab) => (index + 1) % tabs.len(),
                         (None, KeybindAction::PreviousTab) => tabs.len() - 1,
                         _ => 0,
-                    }
+                    };
+                    let (endpoint_id, tab_id) = tabs[next].clone();
+                    self.focus_or_activate(
+                        endpoint_id,
+                        ClientEndpointFocusTarget::Tab(tab_id),
+                        outcome,
+                    );
+                    return true;
                 }
                 _ => unreachable!("endpoint tab navigation"),
-            };
-            let (endpoint_id, tab_id) = tabs[next].clone();
-            self.focus_or_activate(endpoint_id, ClientEndpointFocusTarget::Tab(tab_id), outcome);
-            return true;
+            }
         }
         if matches!(
             action,

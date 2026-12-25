@@ -13,6 +13,7 @@ pub(super) use overlays::{render_client_overlay, render_context_menu, render_glo
 pub(super) use sidebar::{render_collapsed_sidebar, render_sidebar, workspace_entries};
 pub(super) use tabs::{
     online_tab_targets, render_tab_bar, tab_bar_entry_count, tab_bar_status_width,
+    tab_bar_target_at,
 };
 
 pub(in crate::client::shell) fn render_sidebar_background(

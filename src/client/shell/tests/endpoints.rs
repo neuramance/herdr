@@ -3589,3 +3589,226 @@ fn all_tabs_toggle_persists_and_resizes_when_single_tab_bar_visibility_changes()
     assert!(!restored_off.tab_bar_all_machines);
     let _ = std::fs::remove_file(&prefs_path);
 }
+
+#[test]
+fn all_tabs_numbers_tabs_uniquely_and_aligns_backtick_switch_tab_with_stale_endpoints() {
+    let mut config = Config::default();
+    config.keys.prefix = crate::config::BindingConfig::one("backtick");
+    config.ui.show_agent_status_on_tabs = true;
+    config.ui.show_endpoint_indicator_on_tabs = true;
+    config.ui.show_tab_numbers_on_tabs = true;
+    config.ui.tab_padding = 0;
+    config.ui.new_tab_button = false;
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+
+    let mut local_snap = snapshot();
+    local_snap.workspaces.push(ClientShellWorkspace {
+        workspace_id: "ws_2".into(),
+        active_tab_id: "tab_local_ws2".into(),
+        new_workspace_cwd: "/tmp/local2".into(),
+        number: 2,
+        label: "local-2".into(),
+        custom_label: false,
+        focused: false,
+        branch: None,
+        git_ahead_behind: None,
+        tokens: Vec::new(),
+        worktree: None,
+        agent_status: AgentStatus::Idle,
+    });
+    local_snap.tabs = vec![
+        ClientShellTab {
+            tab_id: "tab_1".into(),
+            workspace_id: "ws_1".into(),
+            number: 1,
+            label: "1 dotfiles".into(),
+            custom_label: true,
+            focused: true,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+        ClientShellTab {
+            tab_id: "tab_2".into(),
+            workspace_id: "ws_1".into(),
+            number: 2,
+            label: "w".into(),
+            custom_label: true,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+        ClientShellTab {
+            tab_id: "tab_local_ws2".into(),
+            workspace_id: "ws_2".into(),
+            number: 1,
+            label: "1".into(),
+            custom_label: false,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+    ];
+
+    let mut stale_snap = snapshot();
+    stale_snap.boot_id = "stale-boot".into();
+    stale_snap.tabs = vec![ClientShellTab {
+        tab_id: "tab_stale".into(),
+        workspace_id: "ws_1".into(),
+        number: 1,
+        label: "1 box".into(),
+        custom_label: true,
+        focused: true,
+        zoomed: false,
+        agent_status: AgentStatus::Idle,
+    }];
+
+    let mut remote_snap = snapshot();
+    remote_snap.boot_id = "remote-boot".into();
+    remote_snap.focused_tab_id = Some("tab_1".into());
+    remote_snap.tabs = vec![
+        ClientShellTab {
+            tab_id: "tab_1".into(),
+            workspace_id: "ws_1".into(),
+            number: 1,
+            label: "1 quant-swing".into(),
+            custom_label: true,
+            focused: true,
+            zoomed: false,
+            agent_status: AgentStatus::Working,
+        },
+        ClientShellTab {
+            tab_id: "tab_2".into(),
+            workspace_id: "ws_1".into(),
+            number: 2,
+            label: "herdr".into(),
+            custom_label: true,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+        ClientShellTab {
+            tab_id: "tab_3".into(),
+            workspace_id: "ws_1".into(),
+            number: 3,
+            label: "2026 notes".into(),
+            custom_label: true,
+            focused: false,
+            zoomed: false,
+            agent_status: AgentStatus::Idle,
+        },
+    ];
+
+    let stale_profile = SavedSshEndpoint {
+        id: ProfileId::parse("fedcba9876543210fedcba9876543210").unwrap(),
+        label: "box".into(),
+        target: "dev@box.example".into(),
+        session: "default".into(),
+        enabled: true,
+    };
+    let remote_profile = remote_profile();
+    let stale_id = ClientEndpointId::Ssh(stale_profile.id.clone());
+    let remote_id = ClientEndpointId::Ssh(remote_profile.id.clone());
+
+    state.set_endpoint_catalog(&[stale_profile, remote_profile]);
+    state.set_endpoint_snapshot(&ClientEndpointId::Local, Box::new(local_snap));
+    state.set_endpoint_status(&stale_id, ClientEndpointStatus::Reconnecting);
+    state.cache_endpoint_snapshot(&stale_id, Box::new(stale_snap));
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
+    state.cache_endpoint_snapshot(&remote_id, Box::new(remote_snap));
+    state.set_pane_surface(surface());
+
+    let off_frame = state
+        .compose(160, 28)
+        .expect("single-workspace numbered frame");
+    let off_row0: String = off_frame
+        .frame
+        .cells
+        .iter()
+        .take(usize::from(off_frame.frame.width))
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(off_row0.contains("1 dotfiles"), "off_row0: {off_row0}");
+    assert!(off_row0.contains("2 w"), "off_row0: {off_row0}");
+    assert!(!off_row0.contains("1 1 dotfiles"), "off_row0: {off_row0}");
+    assert!(
+        !state.indexed_navigation_target_exists(&crate::input::KeybindMatch::Action(
+            crate::input::KeybindAction::SwitchTab(2),
+        ))
+    );
+
+    state.tab_bar_all_machines = true;
+    let on_frame = state.compose(200, 28).expect("all-tabs numbered frame");
+    let on_row0: String = on_frame
+        .frame
+        .cells
+        .iter()
+        .take(usize::from(on_frame.frame.width))
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    for expected in [
+        "1 dotfiles",
+        "2 w",
+        "○ 3",
+        "4 box",
+        "5 quant-swing",
+        "6 herdr",
+        "7 2026 notes",
+    ] {
+        assert!(
+            on_row0.contains(expected),
+            "expected {expected:?} in on_row0: {on_row0}"
+        );
+    }
+    assert!(!on_row0.contains("1 quant-swing"), "on_row0: {on_row0}");
+    assert!(!on_row0.contains("5 1 quant-swing"), "on_row0: {on_row0}");
+    assert!(!on_row0.contains("1 box"), "on_row0: {on_row0}");
+
+    assert!(
+        state.indexed_navigation_target_exists(&crate::input::KeybindMatch::Action(
+            crate::input::KeybindAction::SwitchTab(6),
+        ))
+    );
+    assert!(
+        !state.indexed_navigation_target_exists(&crate::input::KeybindMatch::Action(
+            crate::input::KeybindAction::SwitchTab(7),
+        ))
+    );
+
+    let press_backtick_digit = |state: &mut ClientShellState, digit: char| {
+        state.handle_raw_events(vec![
+            RawInputEvent::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('`'), KeyModifiers::NONE).into(),
+            ),
+            RawInputEvent::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE).into(),
+            ),
+        ])
+    };
+
+    let stale_switch = press_backtick_digit(&mut state, '4');
+    assert!(stale_switch.actions.is_empty());
+    assert_eq!(state.take_machine_retries(), vec![stale_id.clone()]);
+
+    let remote_first = press_backtick_digit(&mut state, '5');
+    assert!(matches!(
+        remote_first.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Tab(tab_id)),
+        }] if endpoint_id == &remote_id && tab_id == "tab_1"
+    ));
+
+    let remote_third = press_backtick_digit(&mut state, '7');
+    assert!(matches!(
+        remote_third.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Tab(tab_id)),
+        }] if endpoint_id == &remote_id && tab_id == "tab_3"
+    ));
+
+    state.reveal_focused_tab = false;
+    assert!(state.activate_endpoint_projection(&remote_id));
+    assert!(state.reveal_focused_tab);
+}
