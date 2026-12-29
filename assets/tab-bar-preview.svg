@@ -1,0 +1,99 @@
+<svg role="img" aria-label="neuramance/herdr two-row multi-machine tab bar and sidebar preview" xmlns="http://www.w3.org/2000/svg" width="960" height="296" viewBox="0 0 960 296">
+  <rect width="960" height="296" fill="#050506"/>
+  <rect x="0.5" y="0.5" width="959" height="295" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1"/>
+
+  <rect x="1" y="1" width="248" height="254" fill="#111111"/>
+  <line x1="249.5" y1="1" x2="249.5" y2="255" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+
+  <text x="16" y="26" fill="#777777" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="0.8">SPACES</text>
+  <rect x="150" y="12" width="86" height="20" rx="2" fill="#ffffff"/>
+  <text x="193" y="26" text-anchor="middle" fill="#050506" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">[all tabs]</text>
+
+  <text x="16" y="56" fill="#888888" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">▾ local</text>
+  <rect x="10" y="64" width="228" height="24" rx="2" fill="#1f1f22"/>
+  <text x="24" y="80" fill="#a6e3a1" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">✓</text>
+  <text x="39" y="80" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="600">herdr</text>
+  <text x="24" y="102" fill="#89b4fa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">◎</text>
+  <text x="39" y="102" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">site</text>
+
+  <text x="16" y="138" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">▾ i9</text>
+  <rect x="128" y="124" width="108" height="20" rx="2" fill="#232326"/>
+  <text x="182" y="138" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">
+    <tspan fill="#cccccc">[disconnect]</tspan>
+    <tspan fill="#a6e3a1" dx="4">●</tspan>
+  </text>
+  <text x="24" y="162" fill="#ff6a3d" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">?</text>
+  <text x="39" y="162" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">quant</text>
+  <text x="24" y="184" fill="#ff8e00" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">◐</text>
+  <text x="39" y="184" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">api</text>
+
+  <text x="16" y="218" fill="#777777" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">▸ m4</text>
+  <rect x="158" y="204" width="78" height="20" rx="2" fill="#2a2a2e"/>
+  <text x="197" y="218" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">[connect]</text>
+
+  <rect x="250" y="1" width="709" height="48" fill="#111111"/>
+  <line x1="250" y1="49.5" x2="959" y2="49.5" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+
+  <rect x="250" y="1" width="174" height="48" fill="#000000"/>
+  <text x="258" y="21" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">✓ 1 herdr</text>
+  <text x="258" y="40" fill="#888888" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">audit fork config</text>
+
+  <rect x="428" y="1" width="172" height="48" fill="#242428"/>
+  <text x="436" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#89b4fa">◎</tspan>
+    <tspan fill="#ffffff" dx="5">2 site</tspan>
+  </text>
+  <text x="436" y="40" fill="#8a8a92" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">next dev · bg task</text>
+
+  <rect x="604" y="1" width="174" height="48" fill="#242428"/>
+  <text x="612" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#ff6a3d" font-weight="700">?</tspan>
+    <tspan fill="#ffffff" dx="5">3</tspan>
+    <tspan fill="#fef08a" dx="5">quant</tspan>
+  </text>
+  <text x="612" y="40" fill="#8a8a92" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">approve migration?</text>
+
+  <rect x="782" y="1" width="177" height="48" fill="#242428"/>
+  <text x="790" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#ff8e00">◐</tspan>
+    <tspan fill="#ffffff" dx="5">4</tspan>
+    <tspan fill="#fef08a" dx="5">api</tspan>
+  </text>
+  <text x="790" y="40" fill="#8a8a92" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">cargo nextest run</text>
+
+  <rect x="250" y="50" width="709" height="205" fill="#08080a"/>
+  <text x="274" y="82" fill="#666666" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">~/code/herdr · master</text>
+  <text x="274" y="110" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600">❯ herdr --default-config</text>
+
+  <text x="274" y="138" fill="#777777" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">active tab</text>
+  <text x="386" y="138" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">#000000 background · white text &amp; slot ID</text>
+
+  <text x="274" y="160" fill="#777777" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">endpoints</text>
+  <text x="386" y="160" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">white local heading · #fef08a remote SSH heading</text>
+
+  <text x="274" y="182" fill="#777777" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">row 2</text>
+  <text x="386" y="182" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">live stripped OSC 0/2 title of top-priority agent</text>
+
+  <text x="274" y="204" fill="#777777" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">navigation</text>
+  <text x="386" y="204" fill="#cccccc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">prefix+1..9 &amp; prev/next jump across machines</text>
+
+  <text x="274" y="232" fill="#666666" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">tab_padding = 0 · new_tab_button = false · blocked_status_icon = "?"</text>
+
+  <line x1="1" y1="255.5" x2="959" y2="255.5" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+  <rect x="1" y="256" width="958" height="39" fill="#050506"/>
+  <text x="18" y="280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">
+    <tspan fill="#ffffff">■ active #000</tspan>
+    <tspan fill="#555555" dx="12">·</tspan>
+    <tspan fill="#ffffff" dx="12">local</tspan>
+    <tspan fill="#555555" dx="12">·</tspan>
+    <tspan fill="#fef08a" dx="12">remote SSH</tspan>
+    <tspan fill="#555555" dx="12">·</tspan>
+    <tspan fill="#ff6a3d" dx="12">? blocked</tspan>
+    <tspan fill="#555555" dx="12">·</tspan>
+    <tspan fill="#89b4fa" dx="12">◎ idle + bg tasks</tspan>
+    <tspan fill="#555555" dx="12">·</tspan>
+    <tspan fill="#ff8e00" dx="12">◐ working</tspan>
+    <tspan fill="#555555" dx="12">·</tspan>
+    <tspan fill="#aaaaaa" dx="12">1..N cross-machine slots</tspan>
+  </text>
+</svg>

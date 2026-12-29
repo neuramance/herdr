@@ -809,17 +809,15 @@ async fn run_client_loop(
                 supervisors.retry_now(&endpoint_id, now);
             }
             if pending_activation.is_none() && scheduled_activation.is_none() {
-                if let Some(target_id) = pending_connect_activate.as_ref() {
-                    if shell.endpoint_projection_available(target_id)
+                if let Some(target_id) = pending_connect_activate.take_if(|target_id| {
+                    shell.endpoint_projection_available(target_id)
                         && write_stream.connection(target_id).is_some()
-                    {
-                        let target_id = pending_connect_activate.take().unwrap();
-                        scheduled_activation = Some(ClientLoopEvent::ActivateEndpoint {
-                            endpoint_id: target_id,
-                            target: None,
-                            force: false,
-                        });
-                    }
+                }) {
+                    scheduled_activation = Some(ClientLoopEvent::ActivateEndpoint {
+                        endpoint_id: target_id,
+                        target: None,
+                        force: false,
+                    });
                 }
             }
         }

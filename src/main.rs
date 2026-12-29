@@ -323,6 +323,14 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # of the tab's agent that most needs attention.
 # show_terminal_title_on_tabs = false
 
+# Distinguish local and remote tabs by heading color (white local, yellow remote)
+# and draw the active tab with a black background and white text and slot IDs.
+# show_endpoint_indicator_on_tabs = false
+
+# Prefix each tab with its 1-based tab bar slot number aligned with switch_tab.
+# Automatically enabled while the cross-machine [all tabs] view is active.
+# show_tab_numbers_on_tabs = false
+
 # Blank columns on each side of a tab label. A tab stays at least 8 columns wide.
 # tab_padding = 2
 
@@ -734,7 +742,7 @@ fn main() -> io::Result<()> {
         println!("Config: {}", config::config_path().display());
         println!("Logs:   {}", logging::help_log_paths_summary());
         println!("Env:    HERDR_CONFIG_PATH overrides config file path");
-        println!("Home:   https://herdr.dev");
+        println!("Home:   https://github.com/neuramance/herdr (upstream: https://herdr.dev)");
         println!();
         println!("{}", cli::AGENT_HELP_FOOTER);
         return Ok(());

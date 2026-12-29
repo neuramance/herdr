@@ -1009,13 +1009,25 @@
           "key": "ui.show_agent_status_on_tabs",
           "type": "boolean",
           "default": "false",
-          "description": "Draw each tab's agent status before its label, in the status color on unfocused tabs."
+          "description": "Draw each tab's agent status before its label, in the status color on unfocused tabs (or blue ◎ when an idle agent has background tasks)."
         },
         {
           "key": "ui.show_terminal_title_on_tabs",
           "type": "boolean",
           "default": "false",
           "description": "Make the tab row two rows high and draw under each label the terminal title of the tab's agent that most needs attention."
+        },
+        {
+          "key": "ui.show_endpoint_indicator_on_tabs",
+          "type": "boolean",
+          "default": "false",
+          "description": "Distinguish local and remote tabs via heading color (white for local, yellow for remote on dark backgrounds) and draw the active tab with a black background and white text and slot IDs."
+        },
+        {
+          "key": "ui.show_tab_numbers_on_tabs",
+          "type": "boolean",
+          "default": "false",
+          "description": "Prefix each tab with its unique 1-based tab bar slot number aligned with switch_tab navigation. Automatically enabled when the cross-machine [all tabs] view is active."
         },
         {
           "key": "ui.tab_padding",

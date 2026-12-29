@@ -82,8 +82,8 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   meta = {
-    description = "Terminal workspace manager for AI coding agents";
-    homepage = "https://herdr.dev";
+    description = "Terminal workspace manager for AI coding agents (neuramance fork)";
+    homepage = "https://github.com/neuramance/herdr";
     license = lib.licenses.asl20;
     mainProgram = "herdr";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
