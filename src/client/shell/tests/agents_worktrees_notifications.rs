@@ -1756,6 +1756,17 @@ fn tab_bar_shows_background_activity_icon_only_when_idle() {
                 icon_cell.fg,
                 crate::protocol::color_to_u32(state.config.palette.blue)
             );
+            let ws_rect = state.hits.workspaces[0].rect;
+            let ws_row = &frame.cells[usize::from(ws_rect.y) * usize::from(frame.width)
+                ..usize::from(ws_rect.y) * usize::from(frame.width) + usize::from(ws_rect.right())];
+            let ws_icon = ws_row
+                .iter()
+                .find(|cell| cell.symbol == "◎")
+                .expect("workspace background activity icon cell");
+            assert_eq!(
+                ws_icon.fg,
+                crate::protocol::color_to_u32(state.config.palette.blue)
+            );
         }
     }
 

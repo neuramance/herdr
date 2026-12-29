@@ -249,6 +249,18 @@ fn tab_has_background_activity(snapshot: &ClientShellSnapshot, tab: &ClientShell
             .any(|agent| agent.tab_id == tab.tab_id && agent_has_background_activity(agent))
 }
 
+fn workspace_has_background_activity(
+    snapshot: &ClientShellSnapshot,
+    workspace_id: &str,
+    status: crate::api::schema::AgentStatus,
+) -> bool {
+    status == crate::api::schema::AgentStatus::Idle
+        && snapshot
+            .agents
+            .iter()
+            .any(|agent| agent.workspace_id == workspace_id && agent_has_background_activity(agent))
+}
+
 fn background_status_color(palette: &Palette) -> ratatui::style::Color {
     palette.blue
 }

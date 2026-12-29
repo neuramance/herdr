@@ -172,15 +172,27 @@ pub(super) fn render_collapsed(
                     })
                     .add_modifier(dim),
             );
+            let bg_activity = !stale
+                && workspace_has_background_activity(
+                    snapshot,
+                    &workspace.workspace_id,
+                    workspace.agent_status,
+                );
             put_text(
                 buffer,
                 rect.x.saturating_add(number_width),
                 rect.y,
                 rect.width.saturating_sub(number_width),
-                config.status_icon(workspace.agent_status),
+                if bg_activity {
+                    crate::terminal::BACKGROUND_ACTIVITY_ICON
+                } else {
+                    config.status_icon(workspace.agent_status)
+                },
                 Style::default()
                     .fg(if stale {
                         palette.overlay0
+                    } else if bg_activity {
+                        background_status_color(palette)
                     } else {
                         status_color(workspace.agent_status, palette)
                     })
@@ -509,11 +521,21 @@ pub(super) fn render_expanded(
                 let selected = state.selected_workspace_id.is_some_and(|target| {
                     target.matches(&endpoint.endpoint_id, &workspace.workspace_id)
                 });
+                let bg_activity =
+                    workspace_has_background_activity(snapshot, &workspace.workspace_id, status);
+                let (icon, icon_color) = if bg_activity {
+                    (
+                        crate::terminal::BACKGROUND_ACTIVITY_ICON,
+                        background_status_color(palette),
+                    )
+                } else {
+                    (config.status_icon(status), status_color(status, palette))
+                };
                 super::sidebar::render_workspace_rows(
                     buffer,
                     nested,
-                    status,
-                    config.status_icon(status),
+                    icon,
+                    icon_color,
                     entry,
                     tokens,
                     endpoint_active && workspace.focused,
@@ -646,6 +668,9 @@ fn render_endpoint_row(
     } else {
         state
     };
+    let online_disconnect = !auth.required_for(endpoint)
+        && !endpoint.endpoint_id.is_local()
+        && endpoint.status == ClientEndpointStatus::Online;
     let signal = if auth.required_for(endpoint) {
         "! auth".to_owned()
     } else if endpoint.status == ClientEndpointStatus::Attention {
@@ -654,7 +679,7 @@ fn render_endpoint_row(
         String::new()
     } else if endpoint.status == ClientEndpointStatus::Disabled {
         "[connect]".to_owned()
-    } else if endpoint.status == ClientEndpointStatus::Online {
+    } else if online_disconnect {
         if rect.width >= 20 {
             format!("[disconnect] {glyph}")
         } else {
@@ -677,22 +702,49 @@ fn render_endpoint_row(
                 if matches!(endpoint.status, ClientEndpointStatus::Disabled) {
                     palette.overlay0
                 } else {
-                    palette.text
+                    palette.subtext0
                 },
             )
             .add_modifier(Modifier::BOLD),
     );
-    put_right_text(
-        buffer,
-        rect,
-        rect.y,
-        &signal,
-        auth.badge_style(endpoint, palette, Style::default().fg(color)),
-    );
-    Rect::new(
+    let badge_rect = Rect::new(
         rect.right().saturating_sub(signal_width),
         rect.y,
         signal_width,
         1,
-    )
+    );
+    if online_disconnect {
+        let label_style =
+            auth.badge_style(endpoint, palette, Style::default().fg(palette.subtext0));
+        let glyph_style = auth.badge_style(endpoint, palette, Style::default().fg(color));
+        let glyph_width = display_width(glyph).min(signal_width);
+        let prefix_width = signal_width.saturating_sub(glyph_width);
+        put_text(
+            buffer,
+            badge_rect.x,
+            badge_rect.y,
+            signal_width,
+            &signal,
+            label_style,
+        );
+        if glyph_width > 0 {
+            put_text(
+                buffer,
+                badge_rect.x.saturating_add(prefix_width),
+                badge_rect.y,
+                glyph_width,
+                glyph,
+                glyph_style,
+            );
+        }
+    } else {
+        put_right_text(
+            buffer,
+            rect,
+            rect.y,
+            &signal,
+            auth.badge_style(endpoint, palette, Style::default().fg(color)),
+        );
+    }
+    badge_rect
 }

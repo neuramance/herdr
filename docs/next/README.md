@@ -47,7 +47,7 @@ All customizations preserve upstream wire protocol and endpoint codec compatibil
 ### Hardened agent detection & live-handoff titles
 
 - **Antigravity (`agy`) OSC status & background-activity tracking** — uses OSC 0/2 title signals (`◐` blocked, braille spinner working, `✳`/`◎` idle) alongside updated permission, multi-choice/write-in question, trust, and running subagent-panel screen fallbacks; restricts OSC 9 progress capture to `OSC 9;4` so generic notifications cannot clobber blocked state; drops the false-positive `ReviewAvailable` (`OSC 9;4;4;100`) blocked rule so finished sessions do not stick in blocked state.
-- **Distinct idle background-activity icon (`◎`)** — keeps finished `agy` sessions resolving cleanly to Done/Idle when background tasks or servers remain alive while tracking the bounded `◎` title marker (zero wire-protocol or frozen-codec changes) to draw a blue `◎` icon (and `"background"` sidebar state text) on tabs and agent rows.
+- **Distinct idle background-activity icon (`◎`)** — keeps finished `agy` sessions resolving cleanly to Done/Idle when background tasks or servers remain alive while tracking the bounded `◎` title marker (zero wire-protocol or frozen-codec changes) to draw a blue `◎` icon (and `"background"` sidebar state text) across tabs, Spaces, and Agents views.
 - **Antigravity hook hardening** — skips subagent (`rootConversationId != conversationId`) and repeat (`invocationNum > 0`) invocations in `antigravity_cli` session hooks (`.sh` and `.ps1`).
 - **Claude Code background subagents** — stays `working` while the Claude agents panel lists active background subagents (including subagents waiting on shells), so `agent wait` returns only after they finish; background shells alone do not keep it `working`.
 - **Live-handoff terminal titles** — seeds and flushes pane terminal titles across live handoffs so tab and sidebar titles persist uninterrupted across binary reloads.
@@ -70,9 +70,34 @@ All new options live under `[ui]` in `~/.config/herdr/config.toml` (also printed
 | `ui.new_tab_button` | `bool` | `true` | Show the trailing `+` button on the tab row; set `false` to reclaim width. |
 | `ui.blocked_status_icon` | `string` | unset | Override the blocked status glyph across tabs, sidebar, and mobile (1 column wide). |
 
-Example compact high-contrast setup:
+Example setup matching the preview above (monochrome dark palette + two-row multi-machine tab bar):
 
 ```toml
+[theme]
+name = "catppuccin"
+auto_switch = true
+
+[theme.custom.dark]
+panel_bg = "#111111"
+sidebar_bg = "#111111"
+active_row_bg = "#1f1f22"
+selection_bg = "#2a2a2e"
+surface0 = "#242428"
+surface1 = "#2a2a2e"
+surface_dim = "#262629"
+accent = "#ffffff"
+text = "#ffffff"
+subtext0 = "#cccccc"
+overlay1 = "#a0a0a8"
+overlay0 = "#777777"
+mauve = "#888888"
+red = "#ff6a3d"
+yellow = "#ff8e00"
+teal = "#a6e3a1"
+green = "#a6e3a1"
+blue = "#89b4fa"
+peach = "#ff8e00"
+
 [ui]
 status_indicators = "symbols"
 blocked_status_icon = "?"
@@ -80,8 +105,13 @@ show_agent_status_on_tabs = true
 show_terminal_title_on_tabs = true
 show_endpoint_indicator_on_tabs = true
 show_tab_numbers_on_tabs = true
-tab_padding = 0
+tab_padding = 1
 new_tab_button = false
+pane_outer_borders = false
+pane_gaps = false
+
+[ui.sidebar.spaces]
+rows = [["state_icon", "workspace"]]
 ```
 
 ## Install & build

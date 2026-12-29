@@ -93,13 +93,23 @@ pub(crate) fn render_collapsed_sidebar(
             number_style,
         );
         let status = workspace.agent_status;
+        let bg_activity =
+            workspace_has_background_activity(snapshot, &workspace.workspace_id, status);
         put_text(
             buffer,
             rect.x.saturating_add(2),
             rect.y,
             rect.width.saturating_sub(2),
-            config.status_icon(status),
-            Style::default().fg(status_color(status, palette)),
+            if bg_activity {
+                crate::terminal::BACKGROUND_ACTIVITY_ICON
+            } else {
+                config.status_icon(status)
+            },
+            Style::default().fg(if bg_activity {
+                background_status_color(palette)
+            } else {
+                status_color(status, palette)
+            }),
         );
         hits.workspaces.push(WorkspaceHit {
             rect,
@@ -160,13 +170,22 @@ pub(crate) fn render_collapsed_sidebar(
                 palette.overlay0
             }),
         );
+        let bg_activity = agent_has_background_activity(agent);
         put_text(
             buffer,
             rect.x.saturating_add(2),
             rect.y,
             rect.width.saturating_sub(2),
-            config.status_icon(agent.agent_status),
-            Style::default().fg(status_color(agent.agent_status, palette)),
+            if bg_activity {
+                crate::terminal::BACKGROUND_ACTIVITY_ICON
+            } else {
+                config.status_icon(agent.agent_status)
+            },
+            Style::default().fg(if bg_activity {
+                background_status_color(palette)
+            } else {
+                status_color(agent.agent_status, palette)
+            }),
         );
         hits.agents.push((rect, pane_id));
     }
@@ -321,11 +340,21 @@ pub(crate) fn render_sidebar(
         } else if workspace.focused {
             buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
         }
+        let bg_activity =
+            workspace_has_background_activity(snapshot, &workspace.workspace_id, status);
+        let (icon, icon_color) = if bg_activity {
+            (
+                crate::terminal::BACKGROUND_ACTIVITY_ICON,
+                background_status_color(palette),
+            )
+        } else {
+            (config.status_icon(status), status_color(status, palette))
+        };
         render_workspace_rows(
             buffer,
             rect,
-            status,
-            config.status_icon(status),
+            icon,
+            icon_color,
             entry,
             rows,
             workspace.focused,
@@ -692,8 +721,8 @@ pub(in crate::client::shell) fn workspace_rows(
 pub(in crate::client::shell) fn render_workspace_rows(
     buffer: &mut Buffer,
     area: Rect,
-    status: crate::api::schema::AgentStatus,
     icon: &str,
+    icon_color: ratatui::style::Color,
     entry: &WorkspaceEntry,
     rows: Vec<Vec<crate::ui::ResolvedToken>>,
     focused: bool,
@@ -752,8 +781,8 @@ pub(in crate::client::shell) fn render_workspace_rows(
         });
         let spans = crate::ui::resolved_token_spans(
             row,
-            (icon, Style::default().fg(status_color(status, palette))),
-            Style::default().fg(status_color(status, palette)),
+            (icon, Style::default().fg(icon_color)),
+            Style::default().fg(icon_color),
             workspace_style,
             secondary_style,
             Style::default().fg(palette.overlay1),

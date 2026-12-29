@@ -3065,6 +3065,26 @@ fn machine_sidebar_button_connects_disabled_and_disconnects_online_remote() {
         online_text.contains("[disconnect] ●"),
         "expected [disconnect] button on online remote"
     );
+    let badge = state
+        .hits
+        .machines
+        .iter()
+        .find(|hit| hit.endpoint_id == id)
+        .expect("online machine hit")
+        .status_badge;
+    let w = usize::from(online_frame.frame.width);
+    let disconnect_cell =
+        &online_frame.frame.cells[usize::from(badge.y) * w + usize::from(badge.x)];
+    let dot_cell = &online_frame.frame.cells
+        [usize::from(badge.y) * w + usize::from(badge.right().saturating_sub(1))];
+    assert_eq!(
+        disconnect_cell.fg,
+        crate::protocol::color_to_u32(state.config.palette.subtext0)
+    );
+    assert_eq!(
+        dot_cell.fg,
+        crate::protocol::color_to_u32(state.config.palette.green)
+    );
 
     assert!(click_machine(&mut state, &id, true));
     assert_eq!(
@@ -3117,6 +3137,8 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     let tab2 = state.hits.tabs[1].rect;
     let black = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x00, 0x00, 0x00));
     let white = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xff, 0xff, 0xff));
+    let active_sub = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x88, 0x88, 0x88));
+    let inactive_sub = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x8a, 0x8a, 0x92));
     let light_yellow = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a));
     let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
 
@@ -3134,7 +3156,7 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     assert_eq!(tab1_name.bg, black);
     let tab1_sub = &local_frame.frame.cells[usize::from(tab1.y + 1) * w + usize::from(tab1.x)];
     assert_eq!(tab1_sub.bg, black);
-    assert_eq!(tab1_sub.fg, white);
+    assert_eq!(tab1_sub.fg, active_sub);
 
     let tab2_icon = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x)];
     assert_eq!(tab2_icon.symbol, "●");
@@ -3150,6 +3172,9 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     assert_eq!(tab2_name.symbol, "s");
     assert_eq!(tab2_name.fg, white);
     assert_eq!(tab2_name.bg, inactive_bg);
+    let tab2_sub = &local_frame.frame.cells[usize::from(tab2.y + 1) * w + usize::from(tab2.x)];
+    assert_eq!(tab2_sub.bg, inactive_bg);
+    assert_eq!(tab2_sub.fg, inactive_sub);
 
     state.set_remote_client(true);
     let remote_client_frame = state.compose(100, 28).expect("remote client frame");
@@ -3169,7 +3194,7 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     let r1_sub =
         &remote_client_frame.frame.cells[usize::from(tab1.y + 1) * w + usize::from(tab1.x)];
     assert_eq!(r1_sub.bg, black);
-    assert_eq!(r1_sub.fg, white);
+    assert_eq!(r1_sub.fg, active_sub);
 
     let r2_num =
         &remote_client_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 2)];

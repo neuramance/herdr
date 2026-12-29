@@ -6,6 +6,12 @@ const REMOTE_TAB_HEADING_COLOR: ratatui::style::Color =
     ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a);
 const REMOTE_TAB_HEADING_LIGHT_BG_COLOR: ratatui::style::Color =
     ratatui::style::Color::Rgb(0x85, 0x4d, 0x0e);
+const ACTIVE_TAB_SUBTITLE_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0x88, 0x88, 0x88);
+const INACTIVE_TAB_SUBTITLE_DARK_BG_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0x8a, 0x8a, 0x92);
+const INACTIVE_TAB_SUBTITLE_LIGHT_BG_COLOR: ratatui::style::Color =
+    ratatui::style::Color::Rgb(0x52, 0x52, 0x5b);
 
 fn decimal_digit_count(mut n: usize) -> u16 {
     let mut count = 1u16;
@@ -45,7 +51,7 @@ fn tab_endpoint_styles(base: Style, focused: bool, remote: bool, enabled: bool) 
         } else {
             LOCAL_TAB_HEADING_COLOR
         };
-        return (body, body.fg(heading_fg));
+        return (body, body.fg(heading_fg).add_modifier(Modifier::BOLD));
     }
     let light_bg = base.bg.is_some_and(is_light_color);
     let heading = if light_bg {
@@ -60,6 +66,27 @@ fn tab_endpoint_styles(base: Style, focused: bool, remote: bool, enabled: bool) 
         base.fg(LOCAL_TAB_HEADING_COLOR)
     };
     (base, heading)
+}
+
+fn tab_subtitle_style(body_style: Style, focused: bool, stale: bool, enabled: bool) -> Style {
+    if !enabled {
+        return body_style
+            .remove_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::DIM);
+    }
+    let fg = if focused {
+        ACTIVE_TAB_SUBTITLE_COLOR
+    } else if body_style.bg.is_some_and(is_light_color) {
+        INACTIVE_TAB_SUBTITLE_LIGHT_BG_COLOR
+    } else {
+        INACTIVE_TAB_SUBTITLE_DARK_BG_COLOR
+    };
+    let style = body_style.fg(fg).remove_modifier(Modifier::BOLD);
+    if stale && !focused {
+        style.add_modifier(Modifier::DIM)
+    } else {
+        style.remove_modifier(Modifier::DIM)
+    }
 }
 
 const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
@@ -408,20 +435,19 @@ pub(crate) fn render_tab_bar(
         buffer.set_style(rect, body_style);
         put_text(buffer, text_x, rect.y, text_width, name, heading_style);
         if rect.height > 1 {
+            let subtitle_style = tab_subtitle_style(
+                body_style,
+                entry.focused,
+                entry.stale,
+                config.show_endpoint_indicator_on_tabs,
+            );
+            let row2 = Rect::new(rect.x, rect.y.saturating_add(1), rect.width, 1);
+            buffer.set_style(row2, subtitle_style);
             let title = crate::ui::truncate_end(
                 titles[index],
                 usize::from(text_width.saturating_sub(config.tab_padding)),
             );
-            put_text(
-                buffer,
-                text_x,
-                rect.y.saturating_add(1),
-                text_width,
-                &title,
-                body_style
-                    .remove_modifier(Modifier::BOLD)
-                    .add_modifier(Modifier::DIM),
-            );
+            put_text(buffer, text_x, row2.y, text_width, &title, subtitle_style);
         }
         let icon_width = display_width(tab_status_icon(entry.snapshot, entry.tab, config));
         if icon_width > 0 {

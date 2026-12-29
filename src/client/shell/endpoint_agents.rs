@@ -16,15 +16,22 @@ pub(super) fn render_collapsed(
             buffer.set_style(rect, Style::default().bg(config.palette.active_row_bg));
         }
         let initial = row.machine_label.chars().next().unwrap_or('?');
+        let icon = if !row.stale && row.agent.background_activity {
+            crate::terminal::BACKGROUND_ACTIVITY_ICON
+        } else {
+            config.status_icon(row.agent.status)
+        };
         put_text(
             buffer,
             rect.x,
             rect.y,
             rect.width,
-            &format!("{initial}{}", config.status_icon(row.agent.status)),
+            &format!("{initial}{icon}"),
             Style::default()
                 .fg(if row.stale {
                     config.palette.overlay0
+                } else if row.agent.background_activity {
+                    background_status_color(&config.palette)
                 } else {
                     status_color(row.agent.status, &config.palette)
                 })
