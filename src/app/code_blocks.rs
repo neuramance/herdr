@@ -10,6 +10,7 @@ const MAX_BLOCK_BYTES: usize = 32 * 1024;
 const MAX_COLD_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 512 * 1024;
 const MAX_SESSION_ID_LEN: usize = 256;
+const MAX_CODEX_DAY_DIRS: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TranscriptLookupKey {
@@ -58,7 +59,9 @@ impl CodeBlockTranscriptCache {
             session_id: session_id.to_owned(),
         };
         let path = match self.resolved_paths.get(&key) {
-            Some(cached) if cached.is_file() => cached.clone(),
+            Some(cached) if cached.is_file() && !should_upgrade_compact_agy(agent, cached) => {
+                cached.clone()
+            }
             _ => {
                 let Some(found) = resolve_transcript_path(home, agent, session_id, cwd) else {
                     return Vec::new();
@@ -262,13 +265,26 @@ fn encode_claude_project_slug(cwd: &Path) -> String {
         .collect()
 }
 
+fn should_upgrade_compact_agy(agent: &str, cached: &Path) -> bool {
+    matches!(agent, "agy" | "antigravity" | "antigravity_cli")
+        && cached.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+        && cached
+            .parent()
+            .is_some_and(|dir| dir.join("transcript_full.jsonl").is_file())
+}
+
 fn find_codex_session_file(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
     let suffix = format!("-{session_id}.jsonl");
     let exact = format!("{session_id}.jsonl");
+    let mut visited_days = 0usize;
     let mut years = sorted_subdirs_desc(sessions_root);
     for year in years.drain(..) {
         for month in sorted_subdirs_desc(&year) {
             for day in sorted_subdirs_desc(&month) {
+                visited_days += 1;
+                if visited_days > MAX_CODEX_DAY_DIRS {
+                    return None;
+                }
                 let Ok(files) = std::fs::read_dir(&day) else {
                     continue;
                 };
@@ -370,7 +386,7 @@ fn extract_assistant_markdown(agent: &str, json_line: &str) -> Vec<String> {
 
 pub(crate) fn extract_fenced_code_blocks(markdown: &str) -> Vec<String> {
     let mut blocks = Vec::new();
-    let mut open_fence: Option<(char, usize)> = None;
+    let mut open_fence: Option<(char, usize, usize)> = None;
     let mut current = String::new();
 
     for raw_line in markdown.split('\n') {
@@ -378,7 +394,7 @@ pub(crate) fn extract_fenced_code_blocks(markdown: &str) -> Vec<String> {
         let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = &line[leading_spaces..];
 
-        if let Some((fence_char, fence_len)) = open_fence {
+        if let Some((fence_char, fence_len, fence_indent)) = open_fence {
             if leading_spaces <= 3 && is_closing_fence(trimmed, fence_char, fence_len) {
                 let text = current.trim_end_matches(['\n', '\r']).to_owned();
                 if !text.trim().is_empty() {
@@ -391,10 +407,15 @@ pub(crate) fn extract_fenced_code_blocks(markdown: &str) -> Vec<String> {
             if !current.is_empty() {
                 current.push('\n');
             }
-            current.push_str(line);
+            let strip = line
+                .bytes()
+                .take(fence_indent)
+                .take_while(|&b| b == b' ')
+                .count();
+            current.push_str(&line[strip..]);
         } else if leading_spaces <= 3 {
-            if let Some(fence) = parse_opening_fence(trimmed) {
-                open_fence = Some(fence);
+            if let Some((fence_char, fence_len)) = parse_opening_fence(trimmed) {
+                open_fence = Some((fence_char, fence_len, leading_spaces));
                 current.clear();
             }
         }
@@ -530,6 +551,34 @@ mod tests {
         assert!(cache
             .blocks_for_session_in_home(home, "agy", "../escape", None)
             .is_empty());
+
+        let upgrade_logs =
+            home.join(".gemini/antigravity-cli/brain/sess-upgrade/.system_generated/logs");
+        std::fs::create_dir_all(&upgrade_logs).expect("upgrade dir");
+        std::fs::write(
+            upgrade_logs.join("transcript.jsonl"),
+            "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"```bash\\necho compact\\n```\"}\n",
+        )
+        .expect("write compact");
+        assert_eq!(
+            cache.blocks_for_session_in_home(home, "agy", "sess-upgrade", None),
+            vec!["echo compact"]
+        );
+        std::fs::write(
+            upgrade_logs.join("transcript_full.jsonl"),
+            "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"```bash\\necho full-untruncated\\n```\"}\n",
+        )
+        .expect("write full");
+        assert_eq!(
+            cache.blocks_for_session_in_home(home, "agy", "sess-upgrade", None),
+            vec!["echo full-untruncated"]
+        );
+
+        let list_md = "1. Run:\n   ```bash\n   sudo apt update\n     && sudo apt upgrade\n   ```\n";
+        assert_eq!(
+            extract_fenced_code_blocks(list_md),
+            vec!["sudo apt update\n  && sudo apt upgrade"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -687,6 +687,7 @@ pub(super) enum PendingEndpointKind {
     PaneCodeBlocks {
         pane_id: String,
         revision: Option<u64>,
+        agent_state: (crate::api::schema::AgentStatus, u64),
     },
     PaneLinkActivate {
         pane_id: String,

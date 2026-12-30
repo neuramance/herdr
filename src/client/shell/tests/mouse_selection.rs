@@ -1663,3 +1663,178 @@ fn code_block_copy_pills_skip_rpc_when_server_does_not_advertise_method() {
     assert!(tick.actions.is_empty());
     assert!(state.visible_endpoint_notice.is_none());
 }
+
+#[test]
+fn code_block_refresh_runs_immediately_when_agent_turn_settles() {
+    let lines = [
+        "  Run:                                                      ",
+        "                                                            ",
+        "  sudo apt update                                           ",
+    ];
+    let mut state = line_selection_state(true, &lines, true, true);
+    state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
+    let mut working = state.snapshot.as_deref().unwrap().clone();
+    working.agents[0].agent_status = crate::api::schema::AgentStatus::Working;
+    working.agents[0].state_change_seq = 1;
+    state.set_snapshot(Box::new(working.clone()));
+
+    let mut tick = ClientShellInput::default();
+    state.tick_code_blocks(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        &mut tick,
+    );
+    let [ClientShellAction::Endpoint { request, .. }] = &tick.actions[..] else {
+        panic!("expected initial pane.code_blocks request");
+    };
+    state.handle_endpoint_result(
+        "boot-1",
+        &request.id,
+        Ok(crate::api::schema::ResponseResult::PaneCodeBlocks {
+            pane_id: "pane_1".into(),
+            blocks: Vec::new(),
+        }),
+    );
+
+    let mut idle = working;
+    idle.agents[0].agent_status = crate::api::schema::AgentStatus::Idle;
+    idle.agents[0].state_change_seq = 2;
+    state.set_snapshot(Box::new(idle));
+
+    let mut settled_tick = ClientShellInput::default();
+    state.tick_code_blocks(std::time::Instant::now(), &mut settled_tick);
+    assert!(matches!(
+        &settled_tick.actions[..],
+        [ClientShellAction::Endpoint { request, .. }]
+            if matches!(&request.method, crate::api::schema::Method::PaneCodeBlocks(_))
+    ));
+}
+
+#[test]
+fn code_block_patch_keeps_small_edits_fast_and_falls_back_on_scroll_or_alt_screen_redraw() {
+    let lines = [
+        "  Run:                                                      ",
+        "                                                            ",
+        "  sudo apt update                                           ",
+        "                                                            ",
+        "                                                            ",
+        "  prompt>                                                   ",
+    ];
+    let mut state = line_selection_state(true, &lines, true, true);
+    state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
+    let mut tick = ClientShellInput::default();
+    state.tick_code_blocks(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        &mut tick,
+    );
+    let [ClientShellAction::Endpoint { request, .. }] = &tick.actions[..] else {
+        panic!("expected pane.code_blocks request");
+    };
+    state.handle_endpoint_result(
+        "boot-1",
+        &request.id,
+        Ok(crate::api::schema::ResponseResult::PaneCodeBlocks {
+            pane_id: "pane_1".into(),
+            blocks: vec!["sudo apt update".into()],
+        }),
+    );
+    state.compose(106, 20).expect("frame");
+    let surface_pane = state.pane_surface.as_ref().unwrap().panes[0].clone();
+
+    let make_patch = |row_ys: &[u16], scroll_offset: Option<u64>| {
+        let mut pane = surface_pane.clone();
+        pane.scroll = scroll_offset.map(|offset| crate::protocol::PaneSurfaceScrollMetrics {
+            offset_from_bottom: offset,
+            max_offset_from_bottom: 20,
+            viewport_rows: 6,
+        });
+        crate::protocol::PaneSurfacePatch {
+            boot_id: "boot-1".into(),
+            projection_revision: 1,
+            base_surface_revision: 1,
+            surface_revision: 2,
+            panes: vec![pane],
+            rows: row_ys
+                .iter()
+                .map(|&y| crate::protocol::PaneSurfacePatchRow {
+                    x: surface_pane.inner_rect.x,
+                    y: surface_pane.inner_rect.y + y,
+                    cells: vec![crate::protocol::CellData::from_ratatui_cell(
+                        &ratatui::buffer::Cell::default(),
+                    )],
+                })
+                .collect(),
+            cursor: None,
+        }
+    };
+
+    assert!(
+        !state.code_blocks_blocks_patch(&make_patch(&[5], None)),
+        "1-row prompt edit away from pills should stay on the fast patch path"
+    );
+    assert!(
+        state.code_blocks_blocks_patch(&make_patch(&[1], None)),
+        "editing a row occupied by a copy pill must fall back to full compose"
+    );
+    assert!(
+        state.code_blocks_blocks_patch(&make_patch(&[5], Some(2))),
+        "changing scroll offset must fall back to full compose"
+    );
+    state.hits.copy_buttons.clear();
+    assert!(
+        state.code_blocks_blocks_patch(&make_patch(&[0, 1, 2, 3], None)),
+        "multi-row alt-screen scroll must fall back even when no pill was previously visible"
+    );
+}
+
+#[test]
+fn code_block_copy_badge_only_marks_the_clicked_pill_for_duplicate_blocks() {
+    let lines = [
+        "  First:                                                    ",
+        "                                                            ",
+        "  sudo apt update                                           ",
+        "                                                            ",
+        "  Second:                                                   ",
+        "                                                            ",
+        "  sudo apt update                                           ",
+    ];
+    let mut state = line_selection_state(true, &lines, true, true);
+    state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
+    let mut tick = ClientShellInput::default();
+    state.tick_code_blocks(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        &mut tick,
+    );
+    let [ClientShellAction::Endpoint { request, .. }] = &tick.actions[..] else {
+        panic!("expected pane.code_blocks request");
+    };
+    state.handle_endpoint_result(
+        "boot-1",
+        &request.id,
+        Ok(crate::api::schema::ResponseResult::PaneCodeBlocks {
+            pane_id: "pane_1".into(),
+            blocks: vec!["sudo apt update".into(), "sudo apt update".into()],
+        }),
+    );
+    state.compose(106, 20).expect("initial frame");
+    assert_eq!(state.hits.copy_buttons.len(), 2);
+    let first = state.hits.copy_buttons[0].clone();
+    let second = state.hits.copy_buttons[1].clone();
+
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: first.rect.x + 1,
+        row: first.rect.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    let frame = state.compose(106, 20).expect("copied frame");
+    let read_label = |rect: Rect| -> String {
+        (0..6u16)
+            .map(|dx| {
+                let idx = usize::from(rect.y) * usize::from(frame.width) + usize::from(rect.x + dx);
+                frame.cells[idx].symbol.as_str()
+            })
+            .collect()
+    };
+    assert_eq!(read_label(first.rect), "[✓ ok]");
+    assert_eq!(read_label(second.rect), "[copy]");
+}

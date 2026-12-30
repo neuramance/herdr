@@ -539,8 +539,13 @@ impl ClientShellState {
         if let PendingEndpointKind::PaneLinkResolve { target } = pending.kind {
             return self.complete_link_hover(target, result);
         }
-        if let PendingEndpointKind::PaneCodeBlocks { pane_id, revision } = pending.kind {
-            return self.complete_code_blocks(pane_id, revision, result);
+        if let PendingEndpointKind::PaneCodeBlocks {
+            pane_id,
+            revision,
+            agent_state,
+        } = pending.kind
+        {
+            return self.complete_code_blocks(pane_id, revision, agent_state, result);
         }
         if result.is_ok() {
             let timeout_key = ClientEndpointNoticeKey {

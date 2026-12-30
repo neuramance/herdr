@@ -13,15 +13,28 @@ pub(super) struct CopyButtonHit {
     pub(super) text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AnchorCacheKey {
+    pane_id: String,
+    surface_revision: u64,
+    inner_rect: Rect,
+    scroll_offset: Option<usize>,
+    blocks_generation: u64,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ClientCodeBlocksState {
     pane_id: Option<String>,
     fetched_revision: Option<u64>,
+    fetched_agent_state: Option<(crate::api::schema::AgentStatus, u64)>,
     in_flight: bool,
     refresh_deadline: Option<std::time::Instant>,
     blocks: Vec<String>,
+    blocks_generation: u64,
+    anchor_cache_key: Option<AnchorCacheKey>,
+    anchored_cache: Vec<AnchoredBlock>,
     pub(super) hovered_button: Option<usize>,
-    copied_text: Option<String>,
+    copied_pill: Option<(Rect, String)>,
     copied_deadline: Option<std::time::Instant>,
 }
 
@@ -29,11 +42,15 @@ impl ClientCodeBlocksState {
     pub(super) fn reset(&mut self) {
         self.pane_id = None;
         self.fetched_revision = None;
+        self.fetched_agent_state = None;
         self.in_flight = false;
         self.refresh_deadline = None;
         self.blocks.clear();
+        self.blocks_generation = self.blocks_generation.saturating_add(1);
+        self.anchor_cache_key = None;
+        self.anchored_cache.clear();
         self.hovered_button = None;
-        self.copied_text = None;
+        self.copied_pill = None;
         self.copied_deadline = None;
     }
 
@@ -55,17 +72,27 @@ struct AnchoredBlock {
 }
 
 impl ClientShellState {
+    fn focused_agent_state(&self, pane_id: &str) -> Option<(crate::api::schema::AgentStatus, u64)> {
+        self.snapshot.as_deref().and_then(|snapshot| {
+            snapshot
+                .agents
+                .iter()
+                .find(|agent| agent.pane_id == pane_id)
+                .map(|agent| (agent.agent_status, agent.state_change_seq))
+        })
+    }
+
     pub(super) fn schedule_code_blocks_refresh(&mut self, immediate: bool) {
         let Some(pane_id) = self.focused_pane_id() else {
             self.code_blocks.reset();
             return;
         };
-        if !self.pane_has_agent(&pane_id) {
+        let Some(agent_state) = self.focused_agent_state(&pane_id) else {
             if self.code_blocks.pane_id.is_some() {
                 self.code_blocks.reset();
             }
             return;
-        }
+        };
         let revision = self.pane_surface.as_ref().and_then(|surface| {
             surface
                 .panes
@@ -77,15 +104,32 @@ impl ClientShellState {
         if pane_changed {
             self.code_blocks.pane_id = Some(pane_id);
             self.code_blocks.fetched_revision = None;
+            self.code_blocks.fetched_agent_state = None;
             self.code_blocks.in_flight = false;
             self.code_blocks.blocks.clear();
+            self.code_blocks.blocks_generation =
+                self.code_blocks.blocks_generation.saturating_add(1);
+            self.code_blocks.anchor_cache_key = None;
+            self.code_blocks.anchored_cache.clear();
             self.code_blocks.hovered_button = None;
         }
-        if !pane_changed && revision.is_some() && self.code_blocks.fetched_revision == revision {
+        let agent_state_changed = self.code_blocks.fetched_agent_state != Some(agent_state);
+        if !pane_changed
+            && !agent_state_changed
+            && revision.is_some()
+            && self.code_blocks.fetched_revision == revision
+        {
             return;
         }
         let now = std::time::Instant::now();
-        self.code_blocks.refresh_deadline = Some(if immediate || pane_changed {
+        let settled_turn = agent_state_changed
+            && matches!(
+                agent_state.0,
+                crate::api::schema::AgentStatus::Idle
+                    | crate::api::schema::AgentStatus::Done
+                    | crate::api::schema::AgentStatus::Blocked
+            );
+        self.code_blocks.refresh_deadline = Some(if immediate || pane_changed || settled_turn {
             now
         } else {
             now + CODE_BLOCKS_DEBOUNCE
@@ -102,7 +146,7 @@ impl ClientShellState {
             .copied_deadline
             .is_some_and(|deadline| now >= deadline)
         {
-            self.code_blocks.copied_text = None;
+            self.code_blocks.copied_pill = None;
             self.code_blocks.copied_deadline = None;
             outcome.repaint = true;
         }
@@ -116,8 +160,10 @@ impl ClientShellState {
         let Some(pane_id) = self.focused_pane_id() else {
             return;
         };
-        if !self.pane_has_agent(&pane_id)
-            || !self.endpoint_is_online(&self.active_endpoint_id)
+        let Some(agent_state) = self.focused_agent_state(&pane_id) else {
+            return;
+        };
+        if !self.endpoint_is_online(&self.active_endpoint_id)
             || !self.active_endpoint_supports_method("pane.code_blocks")
         {
             return;
@@ -130,6 +176,7 @@ impl ClientShellState {
                 .map(|pane| pane.content_revision)
         });
         if self.code_blocks.pane_id.as_deref() == Some(pane_id.as_str())
+            && self.code_blocks.fetched_agent_state == Some(agent_state)
             && revision.is_some()
             && self.code_blocks.fetched_revision == revision
         {
@@ -141,7 +188,11 @@ impl ClientShellState {
             crate::api::schema::Method::PaneCodeBlocks(crate::api::schema::PaneTarget {
                 pane_id: pane_id.clone(),
             }),
-            PendingEndpointKind::PaneCodeBlocks { pane_id, revision },
+            PendingEndpointKind::PaneCodeBlocks {
+                pane_id,
+                revision,
+                agent_state,
+            },
             outcome,
         ) {
             self.code_blocks.in_flight = false;
@@ -160,21 +211,27 @@ impl ClientShellState {
         &mut self,
         pane_id: String,
         revision: Option<u64>,
+        agent_state: (crate::api::schema::AgentStatus, u64),
         result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
     ) -> (bool, Vec<ClientShellAction>) {
-        self.code_blocks.in_flight = false;
         if self.code_blocks.pane_id.as_deref() != Some(pane_id.as_str()) {
             return (false, Vec::new());
         }
+        self.code_blocks.in_flight = false;
         match result {
             Ok(crate::api::schema::ResponseResult::PaneCodeBlocks {
                 pane_id: returned_id,
                 blocks,
             }) if returned_id == pane_id => {
                 self.code_blocks.fetched_revision = revision;
+                self.code_blocks.fetched_agent_state = Some(agent_state);
                 let changed = self.code_blocks.blocks != blocks;
                 self.code_blocks.blocks = blocks;
                 if changed {
+                    self.code_blocks.blocks_generation =
+                        self.code_blocks.blocks_generation.saturating_add(1);
+                    self.code_blocks.anchor_cache_key = None;
+                    self.code_blocks.anchored_cache.clear();
                     self.code_blocks.hovered_button = None;
                 }
                 (changed, Vec::new())
@@ -193,6 +250,7 @@ impl ClientShellState {
             || self.overlay.is_some()
             || self.popup_pending
             || self.hits.popup.is_some()
+            || super::contains(self.hits.notification_toast, point)
         {
             return false;
         }
@@ -205,7 +263,7 @@ impl ClientShellState {
         else {
             return false;
         };
-        self.code_blocks.copied_text = Some(hit.text.clone());
+        self.code_blocks.copied_pill = Some((hit.rect, hit.text.clone()));
         self.code_blocks.copied_deadline = Some(std::time::Instant::now() + COPIED_BADGE_DURATION);
         outcome
             .actions
@@ -243,7 +301,7 @@ impl ClientShellState {
         &self,
         patch: &crate::protocol::PaneSurfacePatch,
     ) -> bool {
-        if self.hits.copy_buttons.is_empty() {
+        if self.code_blocks.blocks.is_empty() {
             return false;
         }
         let Some(pane_id) = self.code_blocks.pane_id.as_deref() else {
@@ -259,8 +317,11 @@ impl ClientShellState {
         let next_scroll = patched_pane
             .scroll
             .map(|s| usize::try_from(s.offset_from_bottom).unwrap_or(usize::MAX));
-        if prev_scroll != next_scroll {
+        if prev_scroll != next_scroll || patch.rows.len() > 3 {
             return true;
+        }
+        if self.hits.copy_buttons.is_empty() {
+            return false;
         }
         let Some(surface) = self.pane_surface.as_ref() else {
             return true;
@@ -278,6 +339,59 @@ impl ClientShellState {
         })
     }
 
+    pub(super) fn prepare_code_block_anchors(&mut self, pane_surface_origin: (u16, u16)) {
+        if !self.config.mouse_capture
+            || self.mode != ClientShellMode::Terminal
+            || self.overlay.is_some()
+            || self.code_blocks.blocks.is_empty()
+        {
+            return;
+        }
+        let Some(pane_id) = self.code_blocks.pane_id.clone() else {
+            return;
+        };
+        if self.focused_pane_id().as_deref() != Some(pane_id.as_str()) {
+            return;
+        }
+        let Some(surface) = self.pane_surface.as_ref() else {
+            return;
+        };
+        let Some(pane) = surface.panes.iter().find(|pane| pane.pane_id == pane_id) else {
+            return;
+        };
+        let inner_rect = Rect::new(
+            pane_surface_origin.0.saturating_add(pane.inner_rect.x),
+            pane_surface_origin.1.saturating_add(pane.inner_rect.y),
+            pane.inner_rect.width,
+            pane.inner_rect.height,
+        );
+        let key = AnchorCacheKey {
+            pane_id: pane_id.clone(),
+            surface_revision: surface.surface_revision,
+            inner_rect,
+            scroll_offset: pane
+                .scroll
+                .map(|s| usize::try_from(s.offset_from_bottom).unwrap_or(usize::MAX)),
+            blocks_generation: self.code_blocks.blocks_generation,
+        };
+        if self.code_blocks.anchor_cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        if inner_rect.width < COPY_PILL_WIDTH + 4 || inner_rect.height < 2 {
+            self.code_blocks.anchored_cache.clear();
+            self.code_blocks.anchor_cache_key = Some(key);
+            return;
+        }
+        let anchored = self
+            .visible_pane_rows(&pane_id)
+            .map(|(_, rows)| {
+                anchor_visible_code_blocks(&rows, &self.code_blocks.blocks, inner_rect.width)
+            })
+            .unwrap_or_default();
+        self.code_blocks.anchored_cache = anchored;
+        self.code_blocks.anchor_cache_key = Some(key);
+    }
+
     pub(super) fn render_code_block_copy_buttons(
         &self,
         frame: &mut FrameData,
@@ -288,6 +402,7 @@ impl ClientShellState {
             || self.mode != ClientShellMode::Terminal
             || self.overlay.is_some()
             || self.code_blocks.blocks.is_empty()
+            || self.code_blocks.anchored_cache.is_empty()
         {
             return buttons;
         }
@@ -300,23 +415,12 @@ impl ClientShellState {
         let Some(hit) = self.hits.panes.iter().find(|hit| &hit.pane_id == pane_id) else {
             return buttons;
         };
-        if hit.inner_rect.width < COPY_PILL_WIDTH + 4 || hit.inner_rect.height < 2 {
-            return buttons;
-        }
-        let Some((_, rows)) = self.visible_pane_rows(pane_id) else {
-            return buttons;
-        };
-        let anchored =
-            anchor_visible_code_blocks(&rows, &self.code_blocks.blocks, hit.inner_rect.width);
-        if anchored.is_empty() {
-            return buttons;
-        }
 
         let palette = &self.config.palette;
         let frame_w = usize::from(frame.width);
         let frame_h = usize::from(frame.height);
 
-        for (idx, button) in anchored.into_iter().enumerate() {
+        for (idx, button) in self.code_blocks.anchored_cache.iter().enumerate() {
             let screen_x = hit.inner_rect.x.saturating_add(button.pill_col);
             let screen_y = hit.inner_rect.y.saturating_add(button.pill_row);
             if usize::from(screen_y) >= frame_h
@@ -327,7 +431,13 @@ impl ClientShellState {
             let rect = Rect::new(screen_x, screen_y, COPY_PILL_WIDTH, 1);
             occlusion.cover(rect);
 
-            let is_copied = self.code_blocks.copied_text.as_deref() == Some(button.text.as_str());
+            let is_copied =
+                self.code_blocks
+                    .copied_pill
+                    .as_ref()
+                    .is_some_and(|(copied_rect, copied_text)| {
+                        *copied_rect == rect && copied_text == &button.text
+                    });
             let is_hovered = self.code_blocks.hovered_button == Some(idx);
             let (label, fg, bg) = if is_copied {
                 (COPIED_PILL_LABEL, palette.green, palette.surface0)
@@ -356,7 +466,7 @@ impl ClientShellState {
             buttons.push(CopyButtonHit {
                 pane_id: pane_id.clone(),
                 rect,
-                text: button.text,
+                text: button.text.clone(),
             });
         }
         buttons
