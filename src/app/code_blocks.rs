@@ -7,7 +7,7 @@ use std::time::SystemTime;
 const MAX_CACHED_TRANSCRIPTS: usize = 32;
 const MAX_BLOCKS_PER_PANE: usize = 24;
 const MAX_BLOCK_BYTES: usize = 32 * 1024;
-const MAX_COLD_TAIL_BYTES: u64 = 1024 * 1024;
+const MAX_COLD_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 512 * 1024;
 const MAX_SESSION_ID_LEN: usize = 256;
 
