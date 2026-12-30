@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -352,16 +350,12 @@ pub(super) fn agent_row(
         .or(agent.name.as_deref())
         .or(agent.agent.as_deref())
         .or(agent.title.as_deref());
-    let labels = agent
+    let background_activity = agent_has_background_activity(agent);
+    let status_key = status_text(agent.agent_status);
+    let state_text = agent
         .state_labels
         .iter()
-        .cloned()
-        .collect::<HashMap<_, _>>();
-    let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
-    let background_activity = agent_has_background_activity(agent);
-    let state_text = labels
-        .get(status_text(agent.agent_status))
-        .map(String::as_str)
+        .find_map(|(k, v)| (k == status_key).then_some(v.as_str()))
         .unwrap_or_else(|| {
             if background_activity {
                 "background"
@@ -387,7 +381,7 @@ pub(super) fn agent_row(
             terminal_title: agent.terminal_title.as_deref(),
             terminal_title_stripped: agent.terminal_title_stripped.as_deref(),
             canonical_agent,
-            tokens: &tokens,
+            tokens: &agent.tokens,
         },
         state_text,
     );
@@ -436,17 +430,27 @@ pub(super) fn render_agent_row(
         },
         status_style,
     );
-    let rows = if row.rows.is_empty() {
-        vec![vec![crate::ui::ResolvedToken {
-            kind: crate::ui::ResolvedTokenKind::StateIcon,
-            style: Default::default(),
-        }]]
+    let fallback_row = [crate::ui::ResolvedToken {
+        kind: crate::ui::ResolvedTokenKind::StateIcon,
+        style: Default::default(),
+    }];
+    let row_count = if row.rows.is_empty() {
+        1
     } else {
-        row.rows.clone()
+        row.rows.len()
     };
-    for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
-        let indent = if index == 0 { 1 } else { 3 };
-        let mut spans = vec![ratatui::text::Span::raw(" ".repeat(indent))];
+    for index in 0..row_count.min(rect.height as usize) {
+        let tokens: &[crate::ui::ResolvedToken] = if row.rows.is_empty() {
+            &fallback_row
+        } else {
+            &row.rows[index]
+        };
+        let (indent_str, indent) = if index == 0 {
+            (" ", 1u16)
+        } else {
+            ("   ", 3u16)
+        };
+        let mut spans = vec![ratatui::text::Span::raw(indent_str)];
         spans.extend(crate::ui::resolved_token_spans(
             tokens,
             icon,
@@ -455,7 +459,7 @@ pub(super) fn render_agent_row(
             secondary,
             secondary,
             palette,
-            rect.width.saturating_sub(indent as u16) as usize,
+            rect.width.saturating_sub(indent) as usize,
         ));
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),

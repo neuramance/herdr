@@ -93,7 +93,7 @@ impl ClientShellState {
             collapsed_groups,
             remote_collapsed_groups,
         };
-        if let Err(error) = preferences::store(path, preferences) {
+        if let Err(error) = preferences::store_background(path, preferences) {
             self.set_endpoint_error(error);
             outcome.repaint = true;
         }

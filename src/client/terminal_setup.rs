@@ -67,7 +67,9 @@ pub(super) fn setup_terminal_with_capabilities(
         #[cfg(windows)]
         restore_windows_input_mode: Arc::new(WindowsInputModeRestore::default()),
     };
-    crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
+    if !hot_reload_resume {
+        crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
+    }
     let host_color_scheme_reports =
         should_enable_host_color_scheme_reports(enable_client_protocols);
     #[cfg(windows)]
@@ -85,6 +87,25 @@ pub(super) fn setup_terminal_with_capabilities(
     let (host_probe, buffered_host_input) = if enable_client_protocols {
         terminal_guard.reset_keyboard_enhancements = true;
         push_keyboard_enhancement_flags()?;
+        #[cfg(unix)]
+        let (probe, buffered_input) = if hot_reload_resume {
+            if let Some((escape_disambiguation, sgr_pixel_mouse)) =
+                super::hot_reload::cached_host_capabilities()
+            {
+                (
+                    HostTerminalProbe {
+                        escape_disambiguation,
+                        sgr_pixel_mouse,
+                    },
+                    Vec::new(),
+                )
+            } else {
+                query_host_capabilities(true)
+            }
+        } else {
+            query_host_capabilities(true)
+        };
+        #[cfg(not(unix))]
         let (probe, buffered_input) = query_host_capabilities(true);
         set_mouse_capture(mouse_capture, false)?;
         execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;

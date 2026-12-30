@@ -89,6 +89,105 @@ pub(super) fn store(path: &Path, preferences: ClientChromePreferences) -> Result
     })
 }
 
+#[cfg(not(test))]
+struct AsyncPrefWriter {
+    pending: std::sync::Mutex<Option<(PathBuf, ClientChromePreferences)>>,
+    condvar: std::sync::Condvar,
+    idle: std::sync::Condvar,
+    in_flight: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(not(test))]
+static PREF_WRITER: std::sync::OnceLock<std::sync::Arc<AsyncPrefWriter>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(test))]
+fn async_pref_writer() -> &'static std::sync::Arc<AsyncPrefWriter> {
+    PREF_WRITER.get_or_init(|| {
+        let writer = std::sync::Arc::new(AsyncPrefWriter {
+            pending: std::sync::Mutex::new(None),
+            condvar: std::sync::Condvar::new(),
+            idle: std::sync::Condvar::new(),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+        });
+        let worker_state = std::sync::Arc::clone(&writer);
+        let _ = std::thread::Builder::new()
+            .name("nerdr-prefs".into())
+            .spawn(move || {
+                let mut guard = worker_state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while guard.is_none() {
+                        guard = worker_state
+                            .condvar
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    let (path, prefs) = guard.take().expect("checked pending preferences");
+                    worker_state.in_flight.store(true, Ordering::Release);
+                    drop(guard);
+                    if let Err(err) = store(&path, prefs) {
+                        tracing::warn!(err = %err, "failed to persist client chrome preferences");
+                    }
+                    guard = worker_state
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        worker_state.in_flight.store(false, Ordering::Release);
+                        worker_state.idle.notify_all();
+                    }
+                }
+            });
+        writer
+    })
+}
+
+pub(super) fn store_background(
+    path: &Path,
+    preferences: ClientChromePreferences,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        store(path, preferences)
+    }
+    #[cfg(not(test))]
+    {
+        let writer = async_pref_writer();
+        let mut guard = writer.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((path.to_path_buf(), preferences));
+        writer.condvar.notify_one();
+        Ok(())
+    }
+}
+
+pub(crate) fn flush_pending() {
+    #[cfg(not(test))]
+    {
+        let Some(writer) = PREF_WRITER.get() else {
+            return;
+        };
+        let mut guard = writer.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while guard.is_some() || writer.in_flight.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, result) = writer
+                .idle
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if result.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

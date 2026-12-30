@@ -61,8 +61,8 @@ pub(crate) fn i9_sidebar_section_height(
         } else {
             0
         }
-    } else if total_height >= 13 {
-        6
+    } else if total_height >= 14 {
+        7
     } else if total_height >= 8 {
         2
     } else {
@@ -93,19 +93,19 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
         sidebar_section_heights(remaining_height, split_ratio)
     };
     let workspace_area = Rect::new(content.x, content.y, content.width, workspace_height);
-    let i9_area = Rect::new(
+    let detail_area = Rect::new(
         content.x,
         content.y + workspace_height,
         content.width,
-        i9_height,
-    );
-    let detail_area = Rect::new(
-        content.x,
-        content.y + workspace_height + i9_height,
-        content.width,
         detail_height,
     );
-    (workspace_area, i9_area, detail_area)
+    let i9_area = Rect::new(
+        content.x,
+        content.y + workspace_height + detail_height,
+        content.width,
+        i9_height,
+    );
+    (workspace_area, detail_area, i9_area)
 }
 
 pub(crate) fn agent_panel_entries_from(
@@ -174,20 +174,19 @@ pub(crate) fn resolved_token_spans(
         })
         .collect::<Vec<_>>();
     let minimum_width = |active: &[bool]| {
-        let indices = active
-            .iter()
-            .enumerate()
-            .filter_map(|(index, active)| active.then_some(index))
-            .collect::<Vec<_>>();
-        let content = indices
-            .iter()
-            .map(|index| fixed_widths[*index] + usize::from(flexible_widths[*index] > 0))
-            .sum::<usize>();
-        let separators = indices
-            .windows(2)
-            .map(|pair| display_width(tokens::separator(&resolved[pair[0]], &resolved[pair[1]])))
-            .sum::<usize>();
-        content + separators
+        let mut total = 0usize;
+        let mut prev: Option<usize> = None;
+        for (index, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            if let Some(prev_idx) = prev {
+                total += display_width(tokens::separator(&resolved[prev_idx], &resolved[index]));
+            }
+            total += fixed_widths[index] + usize::from(flexible_widths[index] > 0);
+            prev = Some(index);
+        }
+        total
     };
     let mut active = resolved.iter().map(|_| true).collect::<Vec<_>>();
     if minimum_width(&active) > max_width {

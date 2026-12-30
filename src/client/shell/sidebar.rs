@@ -238,7 +238,7 @@ pub(crate) fn render_sidebar(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, i9_area, detail_area) = crate::ui::expanded_sidebar_sections_with_i9(
+    let (workspace_area, detail_area, i9_area) = crate::ui::expanded_sidebar_sections_with_i9(
         area,
         state.sidebar_section_split,
         state.agents_section_collapsed,
@@ -271,23 +271,22 @@ pub(crate) fn render_sidebar(
             .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
     );
     hits.workspace_body = body;
-    let row_heights = entries
+    let mut prepared = entries
         .iter()
         .map(|entry| {
-            snapshot
-                .workspaces
-                .get(entry.index)
-                .map(|workspace| {
-                    workspace_rows(
-                        workspace,
-                        displayed_workspace_status(snapshot, workspace, state.collapsed_groups),
-                        entry.indented,
-                        &config.spaces,
-                    )
-                    .len()
-                    .max(1)
-                    .min(u16::MAX as usize) as u16
-                })
+            snapshot.workspaces.get(entry.index).map(|workspace| {
+                let status =
+                    displayed_workspace_status(snapshot, workspace, state.collapsed_groups);
+                let rows = workspace_rows(workspace, status, entry.indented, &config.spaces);
+                (status, rows)
+            })
+        })
+        .collect::<Vec<_>>();
+    let row_heights = prepared
+        .iter()
+        .map(|item| {
+            item.as_ref()
+                .map(|(_, rows)| rows.len().max(1).min(u16::MAX as usize) as u16)
                 .unwrap_or(1)
         })
         .collect::<Vec<_>>();
@@ -338,8 +337,9 @@ pub(crate) fn render_sidebar(
         let Some(workspace) = snapshot.workspaces.get(entry.index) else {
             continue;
         };
-        let status = displayed_workspace_status(snapshot, workspace, state.collapsed_groups);
-        let rows = workspace_rows(workspace, status, entry.indented, &config.spaces);
+        let Some((status, rows)) = prepared[entry_position].take() else {
+            continue;
+        };
         let row_height = (rows.len().max(1).min(u16::MAX as usize) as u16).min(body.height);
         if y.saturating_add(row_height) > body.bottom() {
             break;
@@ -475,15 +475,6 @@ pub(crate) fn render_sidebar(
         }
     }
 
-    super::super::i9_metrics::render_i9_metrics_section(
-        buffer,
-        i9_area,
-        state.i9_metrics,
-        config,
-        state.i9_metrics_collapsed,
-        state.i9_metrics_toggle_hovered,
-        hits,
-    );
     super::render_agent_panel(
         buffer,
         detail_area,
@@ -492,6 +483,15 @@ pub(crate) fn render_sidebar(
         state.agents_section_collapsed,
         state.agents_section_toggle_hovered,
         state.agent_scroll,
+        hits,
+    );
+    super::super::i9_metrics::render_i9_metrics_section(
+        buffer,
+        i9_area,
+        state.i9_metrics,
+        config,
+        state.i9_metrics_collapsed,
+        state.i9_metrics_toggle_hovered,
         hits,
     );
 
@@ -731,7 +731,6 @@ pub(in crate::client::shell) fn workspace_rows(
     } else {
         &workspace.label
     };
-    let token_values = workspace.tokens.iter().cloned().collect::<HashMap<_, _>>();
     crate::ui::sidebar_space_rows(
         config,
         crate::ui::SpaceTokenContext {
@@ -739,7 +738,7 @@ pub(in crate::client::shell) fn workspace_rows(
             branch: workspace.branch.as_deref(),
             state_text: status_text(status),
             ahead_behind: workspace.git_ahead_behind,
-            tokens: &token_values,
+            tokens: &workspace.tokens,
             suppress_git_details: indented,
         },
     )

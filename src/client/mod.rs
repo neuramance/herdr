@@ -45,9 +45,7 @@ mod transport;
 #[cfg(test)]
 use clipboard_forwarding::decode_clipboard_payload;
 use clipboard_forwarding::forward_clipboard;
-#[cfg(test)]
-use config_reload::reload_local_client_config;
-use config_reload::{apply_reload, init_logging};
+use config_reload::{apply_reload, init_logging, reload_local_client_config};
 use events::ClientLoopEvent;
 use loop_config::ClientLoopConfig;
 use shell_runtime::*;
@@ -63,6 +61,8 @@ pub use terminal_sessions::{run_terminal_session_control, run_terminal_session_o
 
 #[cfg(not(windows))]
 use terminal_geometry::query_host_terminal_appearance;
+#[cfg(windows)]
+use terminal_geometry::resize_poll_loop;
 #[cfg(test)]
 use terminal_geometry::{
     cell_size_fallback, current_terminal_geometry_with, ioctl_cell_size, pack_cell_size,
@@ -71,10 +71,12 @@ use terminal_geometry::{
 };
 use terminal_geometry::{
     host_cell_size_query_required, initial_terminal_geometry, query_host_cell_size,
-    query_host_terminal_theme, resize_poll_loop,
+    query_host_terminal_theme,
 };
 #[cfg(unix)]
 use terminal_geometry::{reported_cell_size_from_events, store_reported_cell_size};
+#[cfg(unix)]
+use terminal_geometry::{spawn_unix_resize_watcher, UnixResizeWatcherConfig};
 use terminal_setup::{
     effective_mouse_capture, effective_sgr_pixel_mouse, set_mouse_capture,
     setup_direct_attach_terminal, setup_terminal, should_draw_host_cursor, TerminalGuard,
@@ -191,13 +193,12 @@ fn run_client_with_mode(
     init_logging();
 
     let loaded_config = crate::config::Config::load();
-    // Windows may not have virtual terminal processing enabled until the rendered
-    // client initializes the terminal, so defer the host mouse reset to
-    // `setup_terminal_with_capabilities` instead of emitting raw escapes early.
-    #[cfg(not(windows))]
-    crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let client_rendered_shell = attach_request.is_none();
     let hot_reload_resume = client_rendered_shell && hot_reload::is_hot_reload_resume();
+    #[cfg(not(windows))]
+    if !hot_reload_resume {
+        crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
+    }
     let socket_path = client_socket_path();
     let keybinding_source = client_shell_keybinding_source();
     let startup_config_diagnostic =
@@ -233,6 +234,7 @@ fn run_client_with_mode(
         pixel_geometry_enabled,
         pixel_geometry_fallback: kitty_graphics_enabled,
         mouse_capture_active: mouse_capture,
+        hot_reload_resume,
         host_escape_disambiguation_active: false,
         host_sgr_pixel_mouse: None,
         initial_host_input: Vec::new(),
@@ -392,14 +394,17 @@ fn run_client_with_mode(
     #[cfg(unix)]
     if matches!(result, Ok(ClientLoopExit::HotReload)) {
         should_quit.store(true, Ordering::Release);
+        shell::flush_pending_preferences();
         if let Some(exe) = startup_exe {
+            let esc = terminal_guard.host_escape_disambiguation_active();
+            let sgr = terminal_guard.host_sgr_pixel_mouse();
             let _ = terminal_guard.prepare_hot_reload();
-            rt.shutdown_timeout(Duration::from_millis(50));
+            rt.shutdown_background();
             crate::logging::shutdown("client");
             if let Some(registration) = pid_registration.as_mut() {
                 registration.disarm_for_exec();
             }
-            let err = hot_reload::exec_hot_reload(&exe, &startup_args);
+            let err = hot_reload::exec_hot_reload(&exe, &startup_args, esc, sgr);
             let _ = terminal_guard.restore_after_failed_hot_reload();
             let _ = writeln!(io::stderr(), "nerdr: hot reload failed: {err}");
             std::process::exit(1);
@@ -429,6 +434,7 @@ fn run_client_with_mode(
         std::process::exit(1);
     }
 
+    shell::flush_pending_preferences();
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("client");
     Ok(())
@@ -492,8 +498,12 @@ async fn run_client_loop(
     let is_remote_client = is_remote_client_process();
     let local_unavailable = initial.is_none();
 
+    let mut blit_encoder = render_ansi::BlitEncoder::new();
+    if config.hot_reload_resume {
+        blit_encoder.suppress_initial_clear();
+    }
     let mut state = ClientState {
-        blit_encoder: render_ansi::BlitEncoder::new(),
+        blit_encoder,
         image_files: image_files::FileTransport::from_environment(),
         mouse_capture_active: config.mouse_capture_active,
         endpoint_mouse_capture_requested: false,
@@ -579,10 +589,18 @@ async fn run_client_loop(
     #[cfg(unix)]
     let stdin_tx = event_tx.clone();
 
-    if let Some(shell) = state.shell.as_mut() {
-        shell.enable_i9_metrics();
-        shell::spawn_i9_metrics_reader(event_tx.clone(), should_quit.clone());
+    if !is_remote_client {
+        crate::sound::warmup(&state.sound_config);
     }
+
+    let i9_metrics_control = state.shell.as_mut().map(|shell| {
+        shell.enable_i9_metrics();
+        shell::spawn_i9_metrics_reader(
+            event_tx.clone(),
+            should_quit.clone(),
+            shell.i9_metrics_visible(),
+        )
+    });
 
     let mut endpoint_commands = endpoint_commands::EndpointCommands::default();
 
@@ -636,26 +654,48 @@ async fn run_client_loop(
         query_host_cell_size();
     }
 
-    // Spawn the resize poller thread.
-    let resize_quit = should_quit.clone();
-    let resize_tx = event_tx.clone();
-    let resize_cell_size = reported_cell_size.clone();
-    let pixel_geometry_enabled = state.pixel_geometry_enabled;
-    let pixel_geometry_fallback = config.pixel_geometry_fallback;
-    std::thread::spawn(move || {
-        resize_poll_loop(
-            resize_tx,
-            cols,
-            rows,
-            initial_cell_width_px,
-            initial_cell_height_px,
-            initial_pixel_geometry_exact,
-            pixel_geometry_enabled,
-            pixel_geometry_fallback,
-            &resize_cell_size,
-            &resize_quit,
-        );
-    });
+    #[cfg(unix)]
+    let resize_wake = Arc::new(tokio::sync::Notify::new());
+    #[cfg(unix)]
+    spawn_unix_resize_watcher(
+        event_tx.clone(),
+        UnixResizeWatcherConfig {
+            initial_size: (
+                cols,
+                rows,
+                initial_cell_width_px,
+                initial_cell_height_px,
+                initial_pixel_geometry_exact,
+            ),
+            pixel_geometry_enabled: state.pixel_geometry_enabled,
+            pixel_geometry_fallback: config.pixel_geometry_fallback,
+        },
+        reported_cell_size.clone(),
+        resize_wake.clone(),
+        should_quit.clone(),
+    );
+    #[cfg(windows)]
+    {
+        let resize_quit = should_quit.clone();
+        let resize_tx = event_tx.clone();
+        let resize_cell_size = reported_cell_size.clone();
+        let pixel_geometry_enabled = state.pixel_geometry_enabled;
+        let pixel_geometry_fallback = config.pixel_geometry_fallback;
+        std::thread::spawn(move || {
+            resize_poll_loop(
+                resize_tx,
+                cols,
+                rows,
+                initial_cell_width_px,
+                initial_cell_height_px,
+                initial_pixel_geometry_exact,
+                pixel_geometry_enabled,
+                pixel_geometry_fallback,
+                &resize_cell_size,
+                &resize_quit,
+            );
+        });
+    }
 
     let mut write_stream = if let Some((stream, handshake)) = initial {
         let max_frame_size = if state.kitty_graphics_enabled {
@@ -708,6 +748,7 @@ async fn run_client_loop(
     let mut next_surface_serial = 1_u64;
     let mut pending_activation: Option<endpoint::PendingEndpointActivation> = None;
     let mut scheduled_activation = None;
+    let mut deferred_event: Option<ClientLoopEvent> = None;
     let mut disk_profiles = endpoint_catalog.ssh.clone();
     let mut session_endpoint_overrides: HashMap<endpoint::ProfileId, bool> = HashMap::new();
     let mut pending_connect_activate: Option<endpoint::ClientEndpointId> = None;
@@ -847,8 +888,22 @@ async fn run_client_loop(
         }
         let now = std::time::Instant::now();
         while let Some(event) = power_monitor.try_recv() {
+            if matches!(event, crate::platform::HostPowerEvent::InteractiveResume) {
+                crate::sound::on_host_resume();
+                #[cfg(unix)]
+                resize_wake.notify_one();
+                if let Some(tx) = i9_metrics_control.as_ref() {
+                    tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
+                }
+            }
             if supervisors.host_power_event(event, now) {
                 write_stream.resume_health(now);
+            }
+        }
+        if let (Some(tx), Some(shell)) = (i9_metrics_control.as_ref(), state.shell.as_ref()) {
+            let visible = shell.i9_metrics_visible();
+            if tx.borrow().visible != visible {
+                tx.send_modify(|ctrl| ctrl.visible = visible);
             }
         }
         if let Some(shell) = state.shell.as_mut() {
@@ -885,14 +940,19 @@ async fn run_client_loop(
                 &supervisor_tx,
             );
         }
-        let timer_delay = state
+        let mut timer_delay = state
             .shell
             .as_ref()
-            .map_or(Duration::from_millis(100), |shell| {
+            .map_or(Duration::from_millis(1000), |shell| {
                 shell.timer_delay(std::time::Instant::now())
             });
+        if pending_activation.is_some() || !state.detached_process_children.is_empty() {
+            timer_delay = timer_delay.min(Duration::from_millis(100));
+        }
         let timer_deadline = client_timer.deadline(std::time::Instant::now(), timer_delay);
-        let immediate_event = scheduled_activation.take();
+        let immediate_event = scheduled_activation
+            .take()
+            .or_else(|| deferred_event.take());
         #[cfg(windows)]
         let event = if let Some(event) = immediate_event {
             event
@@ -940,33 +1000,70 @@ async fn run_client_loop(
 
         match event {
             ClientLoopEvent::HostPower(event) => {
+                if matches!(event, crate::platform::HostPowerEvent::InteractiveResume) {
+                    crate::sound::on_host_resume();
+                    #[cfg(unix)]
+                    resize_wake.notify_one();
+                    if let Some(tx) = i9_metrics_control.as_ref() {
+                        tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
+                    }
+                }
                 if supervisors.host_power_event(event, now) {
                     write_stream.resume_health(now);
                 }
             }
             ClientLoopEvent::I9Metrics(update) => {
-                let frame = state.shell.as_mut().and_then(|shell| {
-                    shell
-                        .apply_i9_metrics_update(update)
-                        .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
-                        .flatten()
-                });
-                if frame.is_some() {
-                    let outcome = shell::ClientShellInput {
-                        repaint: true,
-                        ..shell::ClientShellInput::default()
-                    };
-                    if finish_client_shell_input(
-                        &mut state,
-                        outcome,
-                        frame,
-                        &mut write_stream,
-                        &mut pending_activation,
-                        &mut endpoint_commands,
-                        &mut prefix_input_source,
-                        &mut scheduled_activation,
-                    )? {
-                        return Ok(ClientLoopExit::Quit);
+                let mut changed = state
+                    .shell
+                    .as_mut()
+                    .is_some_and(|shell| shell.apply_i9_metrics_update(update));
+                while let Ok(next) = event_rx.try_recv() {
+                    match next {
+                        ClientLoopEvent::I9Metrics(more) => {
+                            changed |= state
+                                .shell
+                                .as_mut()
+                                .is_some_and(|shell| shell.apply_i9_metrics_update(more));
+                        }
+                        other => {
+                            deferred_event = Some(other);
+                            break;
+                        }
+                    }
+                }
+                if changed {
+                    let patched = state
+                        .shell
+                        .as_mut()
+                        .and_then(|shell| {
+                            shell.compose_i9_metrics_patch(
+                                state.reported_size.0,
+                                state.reported_size.1,
+                            )
+                        })
+                        .is_some_and(|patch| state.present_surface_patch(patch).unwrap_or(false));
+                    if !patched {
+                        let frame = state.shell.as_mut().and_then(|shell| {
+                            shell.compose(state.reported_size.0, state.reported_size.1)
+                        });
+                        if frame.is_some() {
+                            let outcome = shell::ClientShellInput {
+                                repaint: true,
+                                ..shell::ClientShellInput::default()
+                            };
+                            if finish_client_shell_input(
+                                &mut state,
+                                outcome,
+                                frame,
+                                &mut write_stream,
+                                &mut pending_activation,
+                                &mut endpoint_commands,
+                                &mut prefix_input_source,
+                                &mut scheduled_activation,
+                            )? {
+                                return Ok(ClientLoopExit::Quit);
+                            }
+                        }
                     }
                 }
             }
@@ -1004,7 +1101,9 @@ async fn run_client_loop(
                     if will_query_host_cell_size {
                         if let Some((width_px, height_px)) = reported_cell_size_from_events(&events)
                         {
-                            store_reported_cell_size(&reported_cell_size, width_px, height_px);
+                            if store_reported_cell_size(&reported_cell_size, width_px, height_px) {
+                                resize_wake.notify_one();
+                            }
                         }
                     }
                     let image_target = state
@@ -1064,8 +1163,14 @@ async fn run_client_loop(
                         );
                     }
                     let (outcome, frame) = {
+                        let sound_config = &state.sound_config;
                         let shell = state.shell.as_mut().expect("checked shell mode");
-                        let outcome = shell.handle_raw_events(events);
+                        let mut outcome = shell.handle_raw_events(events);
+                        if let Some(sound) = outcome.ui_sound.take() {
+                            if sound_config.ui_enabled {
+                                crate::sound::play_ui_sound(sound, sound_config);
+                            }
+                        }
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
@@ -1145,7 +1250,9 @@ async fn run_client_loop(
                         query_host_terminal_theme();
                     }
                     if let Some((width_px, height_px)) = reported_cell_size_from_events(&events) {
-                        store_reported_cell_size(&reported_cell_size, width_px, height_px);
+                        if store_reported_cell_size(&reported_cell_size, width_px, height_px) {
+                            resize_wake.notify_one();
+                        }
                     }
                     data
                 };
@@ -1256,8 +1363,14 @@ async fn run_client_loop(
                 if state.shell.is_some() {
                     supervisors.user_activity(now);
                     let (outcome, frame) = {
+                        let sound_config = &state.sound_config;
                         let shell = state.shell.as_mut().expect("checked shell mode");
-                        let outcome = shell.handle_pixel_mouse(&data, geometry);
+                        let mut outcome = shell.handle_pixel_mouse(&data, geometry);
+                        if let Some(sound) = outcome.ui_sound.take() {
+                            if sound_config.ui_enabled {
+                                crate::sound::play_ui_sound(sound, sound_config);
+                            }
+                        }
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
@@ -1370,8 +1483,14 @@ async fn run_client_loop(
                         }
                     }
                     let (outcome, frame) = {
+                        let sound_config = &state.sound_config;
                         let shell = state.shell.as_mut().expect("checked shell mode");
-                        let outcome = shell.handle_client_events(&events);
+                        let mut outcome = shell.handle_client_events(&events);
+                        if let Some(sound) = outcome.ui_sound.take() {
+                            if sound_config.ui_enabled {
+                                crate::sound::play_ui_sound(sound, sound_config);
+                            }
+                        }
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
@@ -1980,19 +2099,13 @@ async fn run_client_loop(
                     }
                     ServerMessage::SemanticNotification(event) => {
                         if state.shell.is_some() {
-                            let (effects, frame) = {
+                            let (effects, repaint) = {
                                 let shell = state.shell.as_mut().expect("checked shell mode");
-                                let (effects, repaint) = shell.receive_notification(
+                                shell.receive_notification(
                                     &endpoint_id,
                                     event,
                                     std::time::Instant::now(),
-                                );
-                                let frame = repaint
-                                    .then(|| {
-                                        shell.compose(state.reported_size.0, state.reported_size.1)
-                                    })
-                                    .flatten();
-                                (effects, frame)
+                                )
                             };
                             handle_shell_notification_effects(
                                 effects,
@@ -2000,8 +2113,12 @@ async fn run_client_loop(
                                 #[cfg(windows)]
                                 &event_tx,
                             );
-                            if let Some(frame) = frame {
-                                state.present_frame(frame);
+                            if repaint {
+                                if let Some(frame) = state.shell.as_mut().and_then(|shell| {
+                                    shell.compose(state.reported_size.0, state.reported_size.1)
+                                }) {
+                                    state.present_frame(frame);
+                                }
                             }
                         }
                     }
@@ -2138,9 +2255,15 @@ async fn run_client_loop(
                             }
                         } else {
                             let (outcome, frame) = {
+                                let sound_config = &state.sound_config;
                                 let shell = state.shell.as_mut().expect("shell endpoint response");
                                 let mut outcome = shell.replay_mouse_events(replay_mouse);
                                 outcome.repaint |= repaint;
+                                if let Some(sound) = outcome.ui_sound.take() {
+                                    if sound_config.ui_enabled {
+                                        crate::sound::play_ui_sound(sound, sound_config);
+                                    }
+                                }
                                 let frame = outcome
                                     .repaint
                                     .then(|| {
@@ -2487,7 +2610,7 @@ async fn run_client_loop(
                             write_stream.accepts(&expired.endpoint_id, expired.generation)
                         })
                         .collect::<Vec<_>>();
-                    let (effects, outcome, frame) = {
+                    let (effects, outcome) = {
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let mut outcome = shell.tick_selection_autoscroll(now);
                         for expired in expired_endpoints {
@@ -2508,11 +2631,7 @@ async fn run_client_loop(
                             | shell.tick_copy_feedback(now)
                             | shell.tick_workspace_highlight(now)
                             | shell.tick_endpoint_error(now);
-                        let frame = outcome
-                            .repaint
-                            .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
-                            .flatten();
-                        (effects, outcome, frame)
+                        (effects, outcome)
                     };
                     handle_shell_notification_effects(
                         effects,
@@ -2520,6 +2639,14 @@ async fn run_client_loop(
                         #[cfg(windows)]
                         &event_tx,
                     );
+                    let frame = outcome
+                        .repaint
+                        .then(|| {
+                            state.shell.as_mut().and_then(|shell| {
+                                shell.compose(state.reported_size.0, state.reported_size.1)
+                            })
+                        })
+                        .flatten();
                     if finish_client_shell_input(
                         &mut state,
                         outcome,

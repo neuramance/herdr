@@ -119,14 +119,13 @@ impl io::Read for EndpointReader<'_> {
                 return Ok(0);
             }
             let remaining = match self.deadline {
-                Some(deadline) => {
-                    deadline
-                        .checked_duration_since(Instant::now())
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::TimedOut, "handshake response timed out")
-                        })?
-                }
-                None => Duration::from_millis(100),
+                Some(deadline) => deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "handshake response timed out")
+                    })?
+                    .min(Duration::from_millis(50)),
+                None => Duration::from_secs(2),
             };
             match crate::ipc::poll_local_stream_read_count(self.stream, buffer)? {
                 crate::ipc::LocalStreamReadCount::Data(count) => return Ok(count),

@@ -31,6 +31,7 @@ mod notification_policy;
 mod notifications;
 mod overlay_input;
 mod preferences;
+pub(super) use preferences::flush_pending as flush_pending_preferences;
 mod render;
 mod scroll;
 mod settings;

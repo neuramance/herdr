@@ -36,6 +36,8 @@ pub(crate) struct NativeEndpointTransport {
     queued_bytes: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
     error: Arc<Mutex<Option<io::Error>>>,
+    #[cfg(unix)]
+    shutdown_fd: Option<std::os::fd::OwnedFd>,
 }
 
 impl NativeEndpointTransport {
@@ -44,6 +46,12 @@ impl NativeEndpointTransport {
         lifetime: impl Send + 'static,
     ) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
+        #[cfg(unix)]
+        let shutdown_fd = {
+            use std::os::fd::AsFd as _;
+            let LocalStream::UdSocket(ref uds) = stream;
+            uds.as_fd().try_clone_to_owned().ok()
+        };
         let (sender, receiver) = mpsc::sync_channel::<WriterCommand>(MAX_QUEUED_BATCHES);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -83,6 +91,8 @@ impl NativeEndpointTransport {
             queued_bytes,
             stopped,
             error,
+            #[cfg(unix)]
+            shutdown_fd,
         })
     }
 
@@ -151,6 +161,13 @@ impl EndpointTransport for NativeEndpointTransport {
 
     fn disconnect(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(fd) = self.shutdown_fd.as_ref() {
+            use std::os::fd::AsRawFd as _;
+            unsafe {
+                libc::shutdown(fd.as_raw_fd(), libc::SHUT_RD);
+            }
+        }
     }
 
     fn flush(&mut self, deadline: Instant) -> io::Result<()> {
@@ -180,6 +197,13 @@ impl EndpointTransport for NativeEndpointTransport {
 impl Drop for NativeEndpointTransport {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(fd) = self.shutdown_fd.as_ref() {
+            use std::os::fd::AsRawFd as _;
+            unsafe {
+                libc::shutdown(fd.as_raw_fd(), libc::SHUT_RD);
+            }
+        }
     }
 }
 
@@ -476,6 +500,8 @@ mod tests {
                 queued_bytes: Arc::new(AtomicUsize::new(0)),
                 stopped: Arc::new(AtomicBool::new(false)),
                 error: Arc::new(Mutex::new(None)),
+                #[cfg(unix)]
+                shutdown_fd: None,
             },
             receiver,
         )

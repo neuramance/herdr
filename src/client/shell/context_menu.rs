@@ -191,7 +191,7 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         };
-        outcome.play_ui_sound = true;
+        outcome.ui_sound = Some(crate::sound::UiSound::Button);
         match menu.target {
             ClientContextMenuTarget::Workspace {
                 workspace_id,

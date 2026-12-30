@@ -54,6 +54,7 @@ pub(super) struct ClientCodeBlocksState {
     blocks_generation: u64,
     anchor_cache_key: Option<AnchorCacheKey>,
     anchored_cache: Vec<AnchoredBlock>,
+    visible_rows_scratch: Vec<String>,
     pub(super) hovered_button: Option<usize>,
     copied_pill: Option<(Rect, std::sync::Arc<str>)>,
     copied_deadline: Option<std::time::Instant>,
@@ -296,7 +297,7 @@ impl ClientShellState {
         outcome
             .actions
             .push(ClientShellAction::ClipboardWrite(hit.text.into_bytes()));
-        outcome.play_ui_sound = true;
+        outcome.ui_sound = Some(crate::sound::UiSound::Button);
         outcome.repaint = true;
         true
     }
@@ -411,31 +412,185 @@ impl ClientShellState {
             self.code_blocks.anchor_cache_key = Some(key);
             return;
         }
-        let anchored = self
-            .visible_pane_rows(&pane_id)
-            .map(|rows| {
-                anchor_visible_code_blocks(&rows, &self.code_blocks.blocks, inner_rect.width)
-            })
-            .unwrap_or_default();
+        let anchored = if self.fill_visible_pane_rows(&pane_id) {
+            anchor_visible_code_blocks(
+                &self.code_blocks.visible_rows_scratch,
+                &self.code_blocks.blocks,
+                inner_rect.width,
+            )
+        } else {
+            Vec::new()
+        };
         self.code_blocks.anchored_cache = anchored;
         self.code_blocks.anchor_cache_key = Some(key);
     }
 
-    fn visible_pane_rows(&self, pane_id: &str) -> Option<Vec<String>> {
-        let surface = self.pane_surface.as_ref()?;
-        let pane = surface.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+    pub(super) fn reconcile_code_blocks_in_patch(
+        &mut self,
+        area: Rect,
+        composed_rows: &mut Vec<crate::protocol::PaneSurfacePatchRow>,
+    ) {
+        let Some(pane_id) = self.code_blocks.pane_id.clone() else {
+            return;
+        };
+        if !self.config.mouse_capture
+            || self.mode != ClientShellMode::Terminal
+            || self.overlay.is_some()
+            || self.focused_pane_id().as_deref() != Some(pane_id.as_str())
+        {
+            return;
+        }
+        let Some(hit) = self
+            .hits
+            .panes
+            .iter()
+            .find(|hit| hit.pane_id == pane_id)
+            .cloned()
+        else {
+            return;
+        };
+        let mut dirty_ys: Vec<u16> = self
+            .hits
+            .copy_buttons
+            .iter()
+            .filter(|button| button.pane_id == pane_id)
+            .map(|button| button.rect.y)
+            .collect();
+
+        self.prepare_code_block_anchors((area.x, area.y));
+
+        let palette = &self.config.palette;
+        let mut next_buttons = Vec::with_capacity(self.code_blocks.anchored_cache.len());
+        let mut pill_overlays: Vec<(u16, u16, &'static str, u32, u32)> = Vec::new();
+        for (idx, button) in self.code_blocks.anchored_cache.iter().enumerate() {
+            let screen_x = hit.inner_rect.x.saturating_add(button.pill_col);
+            let screen_y = hit.inner_rect.y.saturating_add(button.pill_row);
+            if screen_y >= hit.inner_rect.bottom()
+                || screen_x.saturating_add(COPY_PILL_WIDTH) > hit.inner_rect.right()
+            {
+                continue;
+            }
+            let rect = Rect::new(screen_x, screen_y, COPY_PILL_WIDTH, 1);
+            let is_copied =
+                self.code_blocks
+                    .copied_pill
+                    .as_ref()
+                    .is_some_and(|(copied_rect, copied_text)| {
+                        *copied_rect == rect && copied_text == &button.text
+                    });
+            let is_hovered = self.code_blocks.hovered_button == Some(idx);
+            let (label, fg, bg) = if is_copied {
+                (COPIED_PILL_LABEL, palette.green, palette.surface0)
+            } else if is_hovered {
+                (COPY_PILL_LABEL, palette.text, palette.surface1)
+            } else {
+                (COPY_PILL_LABEL, palette.overlay0, palette.surface0)
+            };
+            dirty_ys.push(screen_y);
+            pill_overlays.push((
+                screen_y,
+                button.pill_col,
+                label,
+                crate::protocol::color_to_u32(fg),
+                crate::protocol::color_to_u32(bg),
+            ));
+            next_buttons.push(CopyButtonHit {
+                pane_id: pane_id.clone(),
+                rect,
+                text: button.text.to_string(),
+            });
+        }
+        self.hits.copy_buttons = next_buttons;
+        if dirty_ys.is_empty() {
+            return;
+        }
+        dirty_ys.sort_unstable();
+        dirty_ys.dedup();
+
+        let Some(surface) = self.pane_surface.as_ref() else {
+            return;
+        };
+        let Some(surface_pane) = surface.panes.iter().find(|pane| pane.pane_id == pane_id) else {
+            return;
+        };
+        let frame_w = usize::from(surface.frame.width);
+        let pane_w = usize::from(surface_pane.inner_rect.width);
+        let pane_x = usize::from(surface_pane.inner_rect.x);
+        if frame_w == 0 || pane_w == 0 {
+            return;
+        }
+
+        composed_rows.retain(|row| {
+            !(dirty_ys.binary_search(&row.y).is_ok()
+                && row.x < hit.inner_rect.right()
+                && row
+                    .x
+                    .saturating_add(row.cells.len().min(u16::MAX as usize) as u16)
+                    > hit.inner_rect.x)
+        });
+        for &screen_y in &dirty_ys {
+            let Some(vrow) = screen_y.checked_sub(hit.inner_rect.y) else {
+                continue;
+            };
+            if vrow >= surface_pane.inner_rect.height {
+                continue;
+            }
+            let src_y = usize::from(surface_pane.inner_rect.y.saturating_add(vrow));
+            let start = src_y.saturating_mul(frame_w).saturating_add(pane_x);
+            let end = start.saturating_add(pane_w);
+            let Some(src_slice) = surface.frame.cells.get(start..end) else {
+                continue;
+            };
+            let mut cells = src_slice.to_vec();
+            for &(pill_y, pill_col, label, fg_u32, bg_u32) in &pill_overlays {
+                if pill_y != screen_y {
+                    continue;
+                }
+                for (offset, ch) in label.chars().enumerate() {
+                    if let Some(cell) = cells.get_mut(usize::from(pill_col).saturating_add(offset))
+                    {
+                        cell.symbol.clear();
+                        cell.symbol.push(ch);
+                        cell.fg = fg_u32;
+                        cell.bg = bg_u32;
+                        cell.modifier = 0;
+                        cell.skip = false;
+                        cell.hyperlink = None;
+                    }
+                }
+            }
+            composed_rows.push(crate::protocol::PaneSurfacePatchRow {
+                x: hit.inner_rect.x,
+                y: screen_y,
+                cells,
+            });
+        }
+    }
+
+    fn fill_visible_pane_rows(&mut self, pane_id: &str) -> bool {
+        let Some(surface) = self.pane_surface.as_ref() else {
+            return false;
+        };
+        let Some(pane) = surface.panes.iter().find(|pane| pane.pane_id == pane_id) else {
+            return false;
+        };
         let width = usize::from(pane.inner_rect.width);
         let height = usize::from(pane.inner_rect.height);
         let frame_width = usize::from(surface.frame.width);
         if width == 0 || height == 0 || frame_width == 0 {
-            return None;
+            return false;
         }
-        let mut rows = Vec::with_capacity(height);
-        for vrow in 0..height {
+        let rows = &mut self.code_blocks.visible_rows_scratch;
+        if rows.len() < height {
+            rows.resize_with(height, || String::with_capacity(width));
+        } else {
+            rows.truncate(height);
+        }
+        for (vrow, line) in rows.iter_mut().enumerate() {
+            line.clear();
             let y = usize::from(pane.inner_rect.y).saturating_add(vrow);
             let row_offset = y.saturating_mul(frame_width);
             let start_col = usize::from(pane.inner_rect.x);
-            let mut line = String::with_capacity(width);
             for col in 0..width {
                 let idx = row_offset.saturating_add(start_col).saturating_add(col);
                 let Some(cell) = surface.frame.cells.get(idx) else {
@@ -450,9 +605,8 @@ impl ClientShellState {
                     line.push_str(&cell.symbol);
                 }
             }
-            rows.push(line);
         }
-        Some(rows)
+        true
     }
 
     pub(super) fn render_code_block_copy_buttons(

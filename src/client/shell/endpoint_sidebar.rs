@@ -262,7 +262,7 @@ pub(super) fn render_expanded(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, i9_area, detail_area) = crate::ui::expanded_sidebar_sections_with_i9(
+    let (workspace_area, detail_area, i9_area) = crate::ui::expanded_sidebar_sections_with_i9(
         area,
         state.sidebar_section_split,
         state.agents_section_collapsed,
@@ -363,37 +363,39 @@ pub(super) fn render_expanded(
             .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
     );
     hits.workspace_body = body;
-    let row_heights = rows
+    let mut prepared_rows = rows
         .iter()
         .map(|row| match row {
-            Row::Endpoint(_) => 1,
+            Row::Endpoint(_) => None,
             Row::Workspace { endpoint, entry } => {
                 let endpoint = &state.endpoints[*endpoint];
                 let collapsed_groups = collapsed_groups_for_endpoint(state, &endpoint.endpoint_id)
                     .unwrap_or(&empty_collapsed_groups);
-                endpoint
-                    .snapshot
-                    .as_deref()
-                    .and_then(|snapshot| {
-                        let workspace = snapshot.workspaces.get(entry.index)?;
-                        Some(
-                            super::sidebar::workspace_rows(
-                                workspace,
-                                super::sidebar::displayed_workspace_status(
-                                    snapshot,
-                                    workspace,
-                                    collapsed_groups,
-                                ),
-                                entry.indented,
-                                &config.spaces,
-                            )
-                            .len()
-                            .max(1)
-                            .min(u16::MAX as usize) as u16,
-                        )
-                    })
-                    .unwrap_or(1)
+                endpoint.snapshot.as_deref().and_then(|snapshot| {
+                    let workspace = snapshot.workspaces.get(entry.index)?;
+                    let status = super::sidebar::displayed_workspace_status(
+                        snapshot,
+                        workspace,
+                        collapsed_groups,
+                    );
+                    let tokens = super::sidebar::workspace_rows(
+                        workspace,
+                        status,
+                        entry.indented,
+                        &config.spaces,
+                    );
+                    Some((status, tokens))
+                })
             }
+        })
+        .collect::<Vec<_>>();
+    let row_heights = prepared_rows
+        .iter()
+        .map(|prepared| {
+            prepared
+                .as_ref()
+                .map(|(_, tokens)| tokens.len().max(1).min(u16::MAX as usize) as u16)
+                .unwrap_or(1)
         })
         .collect::<Vec<_>>();
     let gaps = rows
@@ -504,17 +506,9 @@ pub(super) fn render_expanded(
                 };
                 let collapsed_groups = collapsed_groups_for_endpoint(state, &endpoint.endpoint_id)
                     .unwrap_or(&empty_collapsed_groups);
-                let status = super::sidebar::displayed_workspace_status(
-                    snapshot,
-                    workspace,
-                    collapsed_groups,
-                );
-                let tokens = super::sidebar::workspace_rows(
-                    workspace,
-                    status,
-                    entry.indented,
-                    &config.spaces,
-                );
+                let Some((status, tokens)) = prepared_rows[row_index].take() else {
+                    continue;
+                };
                 let height = (tokens.len().max(1).min(u16::MAX as usize) as u16).min(body.height);
                 if y.saturating_add(height) > body.bottom() {
                     break;
@@ -631,15 +625,6 @@ pub(super) fn render_expanded(
             }),
         );
     }
-    super::i9_metrics::render_i9_metrics_section(
-        buffer,
-        i9_area,
-        state.i9_metrics,
-        config,
-        state.i9_metrics_collapsed,
-        state.i9_metrics_toggle_hovered,
-        hits,
-    );
     super::endpoint_agents::render_expanded(
         buffer,
         detail_area,
@@ -650,6 +635,15 @@ pub(super) fn render_expanded(
         state.agents_section_collapsed,
         state.agents_section_toggle_hovered,
         state.agent_scroll,
+        hits,
+    );
+    super::i9_metrics::render_i9_metrics_section(
+        buffer,
+        i9_area,
+        state.i9_metrics,
+        config,
+        state.i9_metrics_collapsed,
+        state.i9_metrics_toggle_hovered,
         hits,
     );
     hits.sidebar_toggle = Rect::new(

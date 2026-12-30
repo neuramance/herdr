@@ -282,7 +282,8 @@ pub(crate) struct ClientShellInput {
     pub resize: bool,
     pub query_host_appearance: bool,
     pub query_host_theme: bool,
-    pub play_ui_sound: bool,
+    pub reload_local_config: bool,
+    pub ui_sound: Option<crate::sound::UiSound>,
     pub requests: Vec<ClientMessage>,
     pub actions: Vec<ClientShellAction>,
 }
@@ -1184,6 +1185,10 @@ impl ClientShellState {
         self.i9_metrics.enable();
     }
 
+    pub(crate) fn i9_metrics_visible(&self) -> bool {
+        !self.sidebar_collapsed && !self.mobile_layout_active()
+    }
+
     pub(crate) fn apply_i9_metrics_update(&mut self, update: I9MetricsUpdate) -> bool {
         let change = self.i9_metrics.apply_with_change(update);
         if self.sidebar_collapsed || self.mobile_layout_active() {
@@ -1960,11 +1965,23 @@ impl ClientShellState {
     }
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
-        let default = std::time::Duration::from_millis(100);
+        let default = std::time::Duration::from_millis(1000);
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
+            .chain(self.selection_highlight_clear_deadline)
             .chain(self.code_blocks.next_deadline())
+            .chain(self.copy_feedback_deadline)
+            .chain(self.popup_pending_deadline)
+            .chain(self.endpoint_error_deadline)
+            .chain(
+                self.pending_workspace_highlight
+                    .as_ref()
+                    .map(|h| h.expires_at),
+            )
+            .chain(self.visible_notification.as_ref().map(|n| n.deadline))
+            .chain(self.visible_endpoint_notice.as_ref().map(|n| n.deadline))
+            .chain(self.pending_notifications.iter().map(|n| n.deadline).min())
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

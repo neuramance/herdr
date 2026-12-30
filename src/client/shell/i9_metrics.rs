@@ -1,5 +1,7 @@
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io;
+#[cfg(test)]
+use std::io::{BufRead, Read};
+use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -12,17 +14,21 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 use serde::Deserialize;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 
-use super::render::{display_width, put_right_text, put_text};
+use super::render::{display_width, put_text};
 use super::{ClientShellConfig, ShellHitMap};
 use crate::app::state::Palette;
 use crate::client::events::ClientLoopEvent;
 
 const PDASH_ADDR: ([u8; 4], u16) = ([127, 0, 0, 1], 3030);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SILENCE: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BACKOFF_SECS: u64 = 60;
+const HEALTHY_SESSION_MIN: Duration = Duration::from_secs(10);
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_HEADER_LINES: usize = 64;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -278,6 +284,7 @@ pub(crate) fn parse_sse_event(event: &str, data: &str) -> Option<I9MetricsUpdate
     }
 }
 
+#[cfg(test)]
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut String,
@@ -311,12 +318,14 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+#[cfg(test)]
 struct ChunkedReader<R> {
     inner: R,
     remaining: usize,
     done: bool,
 }
 
+#[cfg(test)]
 impl<R: BufRead> ChunkedReader<R> {
     fn new(inner: R) -> Self {
         Self {
@@ -385,6 +394,7 @@ impl<R: BufRead> ChunkedReader<R> {
     }
 }
 
+#[cfg(test)]
 impl<R: BufRead> Read for ChunkedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.done || buf.is_empty() {
@@ -416,95 +426,215 @@ impl<R: BufRead> Read for ChunkedReader<R> {
     }
 }
 
-struct DeadlineReader<'a> {
-    inner: TcpStream,
-    last_activity: Instant,
-    max_silence: Duration,
-    should_quit: &'a AtomicBool,
-    event_tx: &'a tokio::sync::mpsc::Sender<ClientLoopEvent>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::client) struct I9MetricsControl {
+    pub(in crate::client) visible: bool,
+    pub(in crate::client) wake_gen: u64,
 }
 
-impl Read for DeadlineReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.should_quit.load(Ordering::Relaxed) || self.event_tx.is_closed() {
-                return Ok(0);
-            }
-            match self.inner.read(buf) {
-                Ok(n) => {
-                    if n > 0 {
-                        self.last_activity = Instant::now();
-                    }
-                    return Ok(n);
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    if self.should_quit.load(Ordering::Relaxed) || self.event_tx.is_closed() {
-                        return Ok(0);
-                    }
-                    if self.last_activity.elapsed() >= self.max_silence {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "pdash stream silent",
-                        ));
-                    }
-                }
-                Err(err) => return Err(err),
-            }
+async fn read_bounded_line_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+    timeout: Duration,
+) -> io::Result<usize> {
+    out.clear();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut total = 0usize;
+    loop {
+        let available = tokio::time::timeout_at(deadline, reader.fill_buf())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash stream silent"))??;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if total + consume > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sse line exceeds maximum length",
+            ));
+        }
+        let slice = std::str::from_utf8(&available[..consume])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        out.push_str(slice);
+        reader.consume(consume);
+        total += consume;
+        if found_newline {
+            return Ok(total);
         }
     }
 }
 
-fn read_sse_stream<R: BufRead>(
+fn process_sse_line(
+    line: &str,
+    event_name: &mut String,
+    data_buf: &mut String,
+    data_overflow: &mut bool,
+    event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    received_event: &mut bool,
+) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        if !*data_overflow && !event_name.is_empty() && !data_buf.is_empty() {
+            if let Some(update) = parse_sse_event(event_name, data_buf) {
+                *received_event = true;
+                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                    event_tx.try_send(ClientLoopEvent::I9Metrics(update))
+                {
+                    return false;
+                }
+            }
+        }
+        event_name.clear();
+        data_buf.clear();
+        *data_overflow = false;
+        return true;
+    }
+    if let Some(value) = trimmed.strip_prefix("event:") {
+        event_name.clear();
+        event_name.push_str(value.trim());
+    } else if let Some(value) = trimmed.strip_prefix("data:") {
+        let payload = value.trim_start();
+        let needed = usize::from(!data_buf.is_empty()) + payload.len();
+        if data_buf.len().saturating_add(needed) > MAX_LINE_BYTES {
+            *data_overflow = true;
+        } else {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(payload);
+        }
+    }
+    true
+}
+
+async fn read_plain_sse_async<R: AsyncBufRead + Unpin>(
     mut reader: R,
     event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &AtomicBool,
+    received_event: &mut bool,
 ) -> io::Result<()> {
     let mut line = String::new();
     let mut event_name = String::new();
     let mut data_buf = String::new();
     let mut data_overflow = false;
     while !should_quit.load(Ordering::Relaxed) && !event_tx.is_closed() {
-        let read = read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)?;
+        let read =
+            read_bounded_line_async(&mut reader, &mut line, MAX_LINE_BYTES, MAX_SILENCE).await?;
         if read == 0 {
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            if !data_overflow && !event_name.is_empty() && !data_buf.is_empty() {
-                if let Some(update) = parse_sse_event(&event_name, &data_buf) {
-                    if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
-                        event_tx.try_send(ClientLoopEvent::I9Metrics(update))
-                    {
-                        break;
+        if !process_sse_line(
+            &line,
+            &mut event_name,
+            &mut data_buf,
+            &mut data_overflow,
+            event_tx,
+            received_event,
+        ) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn read_chunked_sse_async<R: AsyncBufRead + Unpin>(
+    mut reader: R,
+    event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    should_quit: &AtomicBool,
+    received_event: &mut bool,
+) -> io::Result<()> {
+    let mut size_line = String::new();
+    let mut pending = Vec::new();
+    let mut event_name = String::new();
+    let mut data_buf = String::new();
+    let mut data_overflow = false;
+    let mut scratch = vec![0u8; 4096];
+
+    while !should_quit.load(Ordering::Relaxed) && !event_tx.is_closed() {
+        let chunk_size = loop {
+            let read =
+                read_bounded_line_async(&mut reader, &mut size_line, MAX_LINE_BYTES, MAX_SILENCE)
+                    .await?;
+            if read == 0 {
+                return Ok(());
+            }
+            let trimmed = size_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let hex = trimmed.split(';').next().unwrap_or(trimmed).trim();
+            break usize::from_str_radix(hex, 16)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        };
+        if chunk_size == 0 {
+            break;
+        }
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            let max_len = remaining.min(scratch.len());
+            let read = tokio::time::timeout(MAX_SILENCE, reader.read(&mut scratch[..max_len]))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash chunk silent"))??;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof inside chunk body",
+                ));
+            }
+            remaining -= read;
+            for &byte in &scratch[..read] {
+                if pending.len() >= MAX_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sse line exceeds maximum length",
+                    ));
+                }
+                pending.push(byte);
+                if byte == b'\n' {
+                    let line = std::str::from_utf8(&pending)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    let keep_going = process_sse_line(
+                        line,
+                        &mut event_name,
+                        &mut data_buf,
+                        &mut data_overflow,
+                        event_tx,
+                        received_event,
+                    );
+                    pending.clear();
+                    if !keep_going {
+                        return Ok(());
                     }
                 }
             }
-            event_name.clear();
-            data_buf.clear();
-            data_overflow = false;
-            continue;
         }
-        if let Some(value) = trimmed.strip_prefix("event:") {
-            event_name.clear();
-            event_name.push_str(value.trim());
-        } else if let Some(value) = trimmed.strip_prefix("data:") {
-            let payload = value.trim_start();
-            let needed = usize::from(!data_buf.is_empty()) + payload.len();
-            if data_buf.len().saturating_add(needed) > MAX_LINE_BYTES {
-                data_overflow = true;
-            } else {
-                if !data_buf.is_empty() {
-                    data_buf.push('\n');
-                }
-                data_buf.push_str(payload);
+        let mut first = [0u8; 1];
+        tokio::time::timeout(MAX_SILENCE, reader.read_exact(&mut first))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash terminator silent"))??;
+        if first[0] == b'\r' {
+            let mut second = [0u8; 1];
+            tokio::time::timeout(MAX_SILENCE, reader.read_exact(&mut second))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "pdash terminator silent")
+                })??;
+            if second[0] != b'\n' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected LF after CR in chunk terminator",
+                ));
             }
+        } else if first[0] != b'\n' {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk terminator",
+            ));
         }
     }
     Ok(())
@@ -521,28 +651,33 @@ fn is_http_200(status_line: &str) -> bool {
     version.starts_with("HTTP/1.") && code == "200"
 }
 
-fn connect_and_stream(
+async fn connect_and_stream_async(
     event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &AtomicBool,
+    received_event: &mut bool,
 ) -> io::Result<()> {
     let addr = SocketAddr::from(PDASH_ADDR);
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(SOCKET_POLL_TIMEOUT))?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.write_all(
-        b"GET /api/live?channels=system,gpu HTTP/1.1\r\nHost: 127.0.0.1:3030\r\nAccept: text/event-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-    )?;
-    stream.flush()?;
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash connect timed out"))??;
+    let request = b"GET /api/live?channels=system,gpu HTTP/1.1\r\nHost: 127.0.0.1:3030\r\nAccept: text/event-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(request))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash write timed out"))??;
+    tokio::time::timeout(WRITE_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash flush timed out"))??;
 
-    let mut reader = BufReader::new(DeadlineReader {
-        inner: stream,
-        last_activity: Instant::now(),
-        max_silence: MAX_SILENCE,
-        should_quit,
-        event_tx,
-    });
+    let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    if read_bounded_line(&mut reader, &mut status_line, MAX_LINE_BYTES)? == 0
+    if read_bounded_line_async(
+        &mut reader,
+        &mut status_line,
+        MAX_LINE_BYTES,
+        HEADER_TIMEOUT,
+    )
+    .await?
+        == 0
         || !is_http_200(&status_line)
     {
         return Err(io::Error::other("pdash returned non-200 status"));
@@ -559,7 +694,9 @@ fn connect_and_stream(
                 "too many response headers",
             ));
         }
-        if read_bounded_line(&mut reader, &mut header, MAX_LINE_BYTES)? == 0 {
+        if read_bounded_line_async(&mut reader, &mut header, MAX_LINE_BYTES, HEADER_TIMEOUT).await?
+            == 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "eof in headers",
@@ -602,59 +739,78 @@ fn connect_and_stream(
     }
 
     if chunked {
-        read_sse_stream(
-            BufReader::new(ChunkedReader::new(reader)),
-            event_tx,
-            should_quit,
-        )
+        read_chunked_sse_async(reader, event_tx, should_quit, received_event).await
     } else {
-        read_sse_stream(reader, event_tx, should_quit)
+        read_plain_sse_async(reader, event_tx, should_quit, received_event).await
     }
-}
-
-fn sleep_until_cancel(
-    duration: Duration,
-    event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
-    should_quit: &AtomicBool,
-) -> bool {
-    let step = Duration::from_millis(250);
-    let mut remaining = duration;
-    while !remaining.is_zero() {
-        if should_quit.load(Ordering::Relaxed) || event_tx.is_closed() {
-            return false;
-        }
-        let nap = remaining.min(step);
-        std::thread::sleep(nap);
-        remaining = remaining.saturating_sub(nap);
-    }
-    !should_quit.load(Ordering::Relaxed) && !event_tx.is_closed()
 }
 
 pub(in crate::client) fn spawn_i9_metrics_reader(
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("i9-metrics".into())
-        .spawn(move || {
-            let mut backoff_secs = 1u64;
-            while !should_quit.load(Ordering::Relaxed) && !event_tx.is_closed() {
-                let started = Instant::now();
-                let _ = connect_and_stream(&event_tx, &should_quit);
-                if should_quit.load(Ordering::Relaxed) || event_tx.is_closed() {
+    initial_visible: bool,
+) -> tokio::sync::watch::Sender<I9MetricsControl> {
+    let (control_tx, mut control_rx) = tokio::sync::watch::channel(I9MetricsControl {
+        visible: initial_visible,
+        wake_gen: 0,
+    });
+    tokio::spawn(async move {
+        let mut backoff_secs = 1u64;
+        let mut sent_link_lost = false;
+        while !should_quit.load(Ordering::Relaxed) && !event_tx.is_closed() {
+            if !control_rx.borrow().visible {
+                if control_rx.changed().await.is_err() {
                     break;
                 }
-                let _ = event_tx.try_send(ClientLoopEvent::I9Metrics(I9MetricsUpdate::LinkLost));
-                if started.elapsed() >= Duration::from_secs(10) {
-                    backoff_secs = 1;
-                } else {
-                    backoff_secs = (backoff_secs * 2).min(5);
-                }
-                if !sleep_until_cancel(Duration::from_secs(backoff_secs), &event_tx, &should_quit) {
-                    break;
+                backoff_secs = 1;
+                continue;
+            }
+            let started = Instant::now();
+            let mut received_event = false;
+            let mut wake_requested = false;
+            tokio::select! {
+                _ = connect_and_stream_async(&event_tx, &should_quit, &mut received_event) => {}
+                changed = control_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    wake_requested = true;
                 }
             }
-        });
+            if should_quit.load(Ordering::Relaxed) || event_tx.is_closed() {
+                break;
+            }
+            if wake_requested {
+                if !control_rx.borrow().visible {
+                    continue;
+                }
+                backoff_secs = 1;
+                continue;
+            }
+            if received_event {
+                sent_link_lost = false;
+            }
+            if !sent_link_lost {
+                sent_link_lost = true;
+                let _ = event_tx.try_send(ClientLoopEvent::I9Metrics(I9MetricsUpdate::LinkLost));
+            }
+            if received_event && started.elapsed() >= HEALTHY_SESSION_MIN {
+                backoff_secs = 1;
+            } else {
+                backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                changed = control_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    backoff_secs = 1;
+                }
+            }
+        }
+    });
+    control_tx
 }
 
 fn ratio_of(used: f64, total: f64) -> Option<f64> {
@@ -953,17 +1109,20 @@ pub(super) fn render_i9_metrics_section(
         HeaderDot::Connecting => ("◐", palette.yellow),
         HeaderDot::Lost => ("·", palette.overlay0),
     };
-    let right_limit = if area.width >= 3 {
-        put_right_text(
+    let dot_inset = if area.height == 2 { 2u16 } else { 0u16 };
+    let right_limit = if area.width >= dot_inset + 3 {
+        let dot_x = area.right().saturating_sub(1 + dot_inset);
+        put_text(
             buffer,
-            area,
+            dot_x,
             header_y,
+            1,
             dot_glyph,
             Style::default().fg(dot_color),
         );
-        area.width.saturating_sub(2)
+        area.width.saturating_sub(2 + dot_inset)
     } else {
-        area.width
+        area.width.saturating_sub(dot_inset)
     };
     if config.mouse_capture || collapsed {
         let hovered = toggle_hovered && config.mouse_capture;

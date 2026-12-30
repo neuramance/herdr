@@ -227,7 +227,7 @@ impl ClientShellState {
             _ => self.retry_machine(&id),
         };
         if acted {
-            outcome.play_ui_sound = true;
+            outcome.ui_sound = Some(crate::sound::UiSound::Button);
             outcome.repaint = true;
         }
         true

@@ -175,6 +175,7 @@ impl ClientShellState {
             return false;
         }
         self.reload_client_config();
+        outcome.reload_local_config = true;
         self.push_endpoint_method_with_kind(
             crate::api::schema::Method::ServerReloadConfig(
                 crate::api::schema::EmptyParams::default(),

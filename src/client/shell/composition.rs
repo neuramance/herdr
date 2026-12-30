@@ -121,6 +121,41 @@ fn compose_frame_with_pane_surface(chrome: &Buffer, surface: &FrameData, area: R
     }
 }
 
+fn blit_buffer_rect_into_frame(frame: &mut FrameData, buffer: &Buffer, rect: Rect) {
+    let frame_w = usize::from(frame.width);
+    let frame_h = usize::from(frame.height);
+    let x0 = usize::from(rect.x).min(frame_w);
+    let x1 = usize::from(rect.x.saturating_add(rect.width)).min(frame_w);
+    let y0 = usize::from(rect.y).min(frame_h);
+    let y1 = usize::from(rect.y.saturating_add(rect.height)).min(frame_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let buf_x0 = usize::from(buffer.area.x);
+    let buf_y0 = usize::from(buffer.area.y);
+    let buf_w = usize::from(buffer.area.width);
+    for y in y0..y1 {
+        let Some(by) = y.checked_sub(buf_y0) else {
+            continue;
+        };
+        if by >= usize::from(buffer.area.height) {
+            break;
+        }
+        let dst_row = y * frame_w;
+        let src_row = by * buf_w;
+        for x in x0..x1 {
+            let Some(bx) = x.checked_sub(buf_x0) else {
+                continue;
+            };
+            if bx >= buf_w {
+                break;
+            }
+            frame.cells[dst_row + x] =
+                crate::protocol::CellData::from_ratatui_cell(&buffer.content[src_row + bx]);
+        }
+    }
+}
+
 fn restore_mode_bar(
     frame: &mut FrameData,
     bar: Option<Rect>,
@@ -274,6 +309,113 @@ impl ClientShellState {
             );
         }
         FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
+    }
+
+    pub(crate) fn compose_i9_metrics_patch(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Option<ClientComposedSurfacePatch> {
+        if self.last_composed_size != Some((cols, rows))
+            || self.mode != ClientShellMode::Terminal
+            || self.overlay.is_some()
+            || self.sidebar_collapsed
+            || self.mobile_layout_active()
+            || self.config_diagnostic.is_some()
+            || self.visible_endpoint_notice.is_some()
+            || self.visible_notification.is_some()
+            || self.copy_feedback.is_some()
+            || self.endpoint_error.is_some()
+            || self.snapshot.is_none()
+            || self.pending_pane_surface.is_some()
+            || self.compose_buffer.area != Rect::new(0, 0, cols, rows)
+            || self.endpoint_status(&self.active_endpoint_id) != Some(ClientEndpointStatus::Online)
+        {
+            return None;
+        }
+        let surface = self.pane_surface.as_ref()?;
+        if surface.popup.is_some() {
+            return None;
+        }
+        let layout = self.layout(cols, rows);
+        if layout.sidebar.is_empty() {
+            return None;
+        }
+        let (_, _, i9_area) = crate::ui::expanded_sidebar_sections_with_i9(
+            layout.sidebar,
+            self.sidebar_section_split,
+            self.agents_section_collapsed,
+            self.i9_metrics.enabled,
+            self.i9_metrics_collapsed,
+        );
+        let cursor = surface.frame.cursor.as_ref().and_then(|cursor| {
+            let copy_w = surface.frame.width.min(layout.pane_surface.width);
+            let copy_h = surface.frame.height.min(layout.pane_surface.height);
+            (cursor.x < copy_w && cursor.y < copy_h).then(|| crate::protocol::CursorState {
+                x: layout.pane_surface.x + cursor.x,
+                y: layout.pane_surface.y + cursor.y,
+                visible: cursor.visible,
+                shape: cursor.shape,
+            })
+        });
+        if i9_area.is_empty() {
+            return Some(ClientComposedSurfacePatch {
+                rows: Vec::new(),
+                cursor,
+            });
+        }
+        let palette = &self.config.palette;
+        let width_usize = usize::from(cols);
+        let bg_style = Style::default().fg(palette.text).bg(palette.sidebar_bg);
+        for y in i9_area.y..i9_area.bottom() {
+            let row_start = usize::from(y) * width_usize;
+            for x in i9_area.x..i9_area.right() {
+                let cell = &mut self.compose_buffer.content[row_start + usize::from(x)];
+                cell.reset();
+                cell.set_style(bg_style);
+            }
+        }
+        self.hits.i9_metrics_toggle = Rect::default();
+        super::i9_metrics::render_i9_metrics_section(
+            &mut self.compose_buffer,
+            i9_area,
+            &self.i9_metrics,
+            &self.config,
+            self.i9_metrics_collapsed,
+            self.i9_metrics_toggle_hovered,
+            &mut self.hits,
+        );
+        if self.hits.sidebar_toggle.width > 0
+            && self.hits.sidebar_toggle.height > 0
+            && self.hits.sidebar_toggle.intersects(i9_area)
+        {
+            render::put_text(
+                &mut self.compose_buffer,
+                self.hits.sidebar_toggle.x,
+                self.hits.sidebar_toggle.y,
+                self.hits.sidebar_toggle.width,
+                "«",
+                Style::default().fg(palette.overlay0),
+            );
+        }
+        let mut patch_rows = Vec::with_capacity(usize::from(i9_area.height));
+        for y in i9_area.y..i9_area.bottom() {
+            let start = usize::from(y) * width_usize + usize::from(i9_area.x);
+            let end = start + usize::from(i9_area.width);
+            let cells = self.compose_buffer.content[start..end]
+                .iter()
+                .map(crate::protocol::CellData::from_ratatui_cell)
+                .collect();
+            patch_rows.push(crate::protocol::PaneSurfacePatchRow {
+                x: i9_area.x,
+                y,
+                cells,
+            });
+        }
+        Some(ClientComposedSurfacePatch {
+            rows: patch_rows,
+            cursor,
+        })
     }
 
     pub(crate) fn compose(
@@ -715,7 +857,7 @@ impl ClientShellState {
                 crate::popup_size::resolve_popup_geometry(width, height, layout.pane_surface)
             {
                 occlusion.start_popup(geometry.outer);
-                let mut composed = frame.to_ratatui_buffer()?;
+                let mut popup_buf = Buffer::empty(geometry.outer);
                 let block = ratatui::widgets::Block::default()
                     .borders(ratatui::widgets::Borders::ALL)
                     .border_style(ratatui::style::Style::default().fg(self.config.palette.accent))
@@ -724,10 +866,11 @@ impl ClientShellState {
                 ratatui::widgets::Widget::render(
                     ratatui::widgets::Clear,
                     geometry.outer,
-                    &mut composed,
+                    &mut popup_buf,
                 );
-                ratatui::widgets::Widget::render(block, geometry.outer, &mut composed);
-                frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
+                ratatui::widgets::Widget::render(block, geometry.outer, &mut popup_buf);
+                blit_buffer_rect_into_frame(&mut frame, &popup_buf, geometry.outer);
+                frame.cursor = None;
                 blit_pane_surface(&mut frame, &popup.frame, geometry.inner);
                 self.hits.popup = Some(PaneHit {
                     rect: geometry.outer,

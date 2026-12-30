@@ -52,6 +52,29 @@ impl ResolvedToken {
     }
 }
 
+pub(crate) trait SidebarTokenLookup {
+    fn get_token(&self, key: &str) -> Option<&str>;
+}
+
+impl SidebarTokenLookup for std::collections::HashMap<String, String> {
+    fn get_token(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl SidebarTokenLookup for [(String, String)] {
+    fn get_token(&self, key: &str) -> Option<&str> {
+        self.iter()
+            .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    }
+}
+
+impl SidebarTokenLookup for Vec<(String, String)> {
+    fn get_token(&self, key: &str) -> Option<&str> {
+        self.as_slice().get_token(key)
+    }
+}
+
 pub(crate) struct AgentTokenContext<'a> {
     pub(crate) machine: Option<&'a str>,
     pub(crate) workspace: &'a str,
@@ -61,7 +84,7 @@ pub(crate) struct AgentTokenContext<'a> {
     pub(crate) terminal_title: Option<&'a str>,
     pub(crate) terminal_title_stripped: Option<&'a str>,
     pub(crate) canonical_agent: Option<crate::detect::Agent>,
-    pub(crate) tokens: &'a std::collections::HashMap<String, String>,
+    pub(crate) tokens: &'a dyn SidebarTokenLookup,
 }
 
 pub(crate) fn agent_rows(
@@ -105,9 +128,8 @@ pub(crate) fn agent_rows(
                             .map(|value| ResolvedTokenKind::TerminalTitle(value.to_string())),
                         AgentSidebarToken::Custom(name) => context
                             .tokens
-                            .get(name)
-                            .cloned()
-                            .map(ResolvedTokenKind::Custom),
+                            .get_token(name)
+                            .map(|value| ResolvedTokenKind::Custom(value.to_owned())),
                         AgentSidebarToken::Styled { .. } => None,
                     }?;
                     let style = kind
@@ -126,7 +148,7 @@ pub(crate) struct SpaceTokenContext<'a> {
     pub(crate) branch: Option<&'a str>,
     pub(crate) state_text: &'a str,
     pub(crate) ahead_behind: Option<(usize, usize)>,
-    pub(crate) tokens: &'a std::collections::HashMap<String, String>,
+    pub(crate) tokens: &'a dyn SidebarTokenLookup,
     pub(crate) suppress_git_details: bool,
 }
 
@@ -161,9 +183,8 @@ pub(crate) fn space_rows(
                         SpaceSidebarToken::GitStatus => None,
                         SpaceSidebarToken::Custom(name) => context
                             .tokens
-                            .get(name)
-                            .cloned()
-                            .map(ResolvedTokenKind::Custom),
+                            .get_token(name)
+                            .map(|value| ResolvedTokenKind::Custom(value.to_owned())),
                         SpaceSidebarToken::Styled { .. } => None,
                     }?;
                     let style = kind

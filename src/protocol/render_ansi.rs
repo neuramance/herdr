@@ -62,11 +62,16 @@ pub(crate) struct BlitEncoder {
     last_visible_cursor: Option<(u16, u16)>,
     last_cursor_shape: u8,
     suppress_visible_cursor: bool,
+    suppress_initial_clear: bool,
 }
 
 impl BlitEncoder {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn suppress_initial_clear(&mut self) {
+        self.suppress_initial_clear = true;
     }
 
     pub(crate) fn encode(&self, frame: &FrameData, repaint: bool) -> EncodedBlit {
@@ -92,7 +97,7 @@ impl BlitEncoder {
         let full = repaint
             || prev.is_none()
             || prev.is_some_and(|p| p.width != frame.width || p.height != frame.height);
-        let clear_before_full_redraw = previous_frame.is_none();
+        let clear_before_full_redraw = previous_frame.is_none() && !self.suppress_initial_clear;
         let prof_stats =
             crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
         let prof_started = crate::render_prof::timer();

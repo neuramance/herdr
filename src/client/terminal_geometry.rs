@@ -11,6 +11,9 @@ use super::ClientLoopEvent;
 const DEFAULT_CELL_WIDTH_PX: u32 = 8;
 const DEFAULT_CELL_HEIGHT_PX: u32 = 16;
 
+#[cfg(unix)]
+pub(super) static GEOMETRY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// Average cell size derived from a terminal ioctl pixel extent.
 ///
 /// The extent need not divide evenly by the grid because terminals may include
@@ -127,6 +130,99 @@ pub(super) fn resize_report_required(
 /// The baseline cell size must match what the handshake sent to the server:
 /// reading a fresh one here would race the host cell size reply and could
 /// swallow the first change.
+#[cfg(unix)]
+pub(super) struct UnixResizeWatcherConfig {
+    pub(super) initial_size: (u16, u16, u32, u32, bool),
+    pub(super) pixel_geometry_enabled: bool,
+    pub(super) pixel_geometry_fallback: bool,
+}
+
+#[cfg(unix)]
+pub(super) fn spawn_unix_resize_watcher(
+    resize_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    config: UnixResizeWatcherConfig,
+    reported_cell_size: Arc<AtomicU64>,
+    wake: Arc<tokio::sync::Notify>,
+    should_quit: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let initial_size = config.initial_size;
+        let pixel_geometry_enabled = config.pixel_geometry_enabled;
+        let pixel_geometry_fallback = config.pixel_geometry_fallback;
+        let mut sigwinch =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()) {
+                Ok(signal) => signal,
+                Err(_) => {
+                    std::thread::spawn(move || {
+                        resize_poll_loop(
+                            resize_tx,
+                            initial_size.0,
+                            initial_size.1,
+                            initial_size.2,
+                            initial_size.3,
+                            initial_size.4,
+                            pixel_geometry_enabled,
+                            pixel_geometry_fallback,
+                            &reported_cell_size,
+                            &should_quit,
+                        );
+                    });
+                    return;
+                }
+            };
+        let mut last_size = initial_size;
+        let mut signalled = false;
+        while !should_quit.load(Ordering::Acquire) && !resize_tx.is_closed() {
+            let from_signal = tokio::select! {
+                _ = sigwinch.recv() => true,
+                _ = wake.notified() => false,
+            };
+            if should_quit.load(Ordering::Acquire) || resize_tx.is_closed() {
+                break;
+            }
+            signalled |= from_signal;
+            GEOMETRY_GENERATION.fetch_add(1, Ordering::Release);
+            loop {
+                match current_terminal_geometry(
+                    pixel_geometry_enabled,
+                    pixel_geometry_fallback,
+                    &reported_cell_size,
+                    Some((last_size.2, last_size.3)),
+                ) {
+                    Ok(new_size) => {
+                        if resize_report_required(signalled, new_size, last_size) {
+                            last_size = new_size;
+                            if resize_tx
+                                .send(ClientLoopEvent::Resize(
+                                    new_size.0, new_size.1, new_size.2, new_size.3, new_size.4,
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        signalled = false;
+                        break;
+                    }
+                    Err(err) if crate::platform::is_transient_terminal_grid_error(&err) => {
+                        if should_quit.load(Ordering::Acquire) || resize_tx.is_closed() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(err) => {
+                        let _ = resize_tx
+                            .send(ClientLoopEvent::TerminalUnavailable(err))
+                            .await;
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)] // The arguments are one immutable launch snapshot, not shared state.
 pub(super) fn resize_poll_loop(
     resize_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
@@ -258,10 +354,13 @@ pub(super) fn store_reported_cell_size(
     reported_cell_size: &AtomicU64,
     width_px: u32,
     height_px: u32,
-) {
+) -> bool {
     let packed = pack_cell_size(width_px, height_px);
     if reported_cell_size.swap(packed, Ordering::AcqRel) != packed {
         debug!(width_px, height_px, "host terminal reported cell size");
+        true
+    } else {
+        false
     }
 }
 

@@ -3993,8 +3993,39 @@ fn agents_and_i9_sidebar_sections_toggle_persist_and_fit_minimum_width() {
         .any(|row| row.starts_with(" gpu 36°C ") && row.ends_with(" 3%")));
     assert!(state.hits.agents_section_toggle.width > 0);
     assert!(state.hits.i9_metrics_toggle.width > 0);
+    assert!(state.hits.agents_section_toggle.y < state.hits.i9_metrics_toggle.y);
+    assert_eq!(
+        state.hits.sidebar_section_divider.y + 1,
+        state.hits.agents_section_toggle.y
+    );
+    assert!(state.hits.agent_body.bottom() <= state.hits.i9_metrics_toggle.y);
     assert!(state.hits.sidebar_section_divider.height == 1);
     assert!(state.hits.new_workspace.right() <= state.hits.global_launcher.x);
+
+    let target_divider_row = 16u16;
+    let divider = state.hits.sidebar_section_divider;
+    state.handle_raw_events(vec![
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: divider.x + 2,
+            row: divider.y,
+            modifiers: KeyModifiers::empty(),
+        }),
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: divider.x + 2,
+            row: target_divider_row,
+            modifiers: KeyModifiers::empty(),
+        }),
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: divider.x + 2,
+            row: target_divider_row,
+            modifiers: KeyModifiers::empty(),
+        }),
+    ]);
+    state.compose(100, 32).expect("after section divider drag");
+    assert_eq!(state.hits.sidebar_section_divider.y, target_divider_row);
 
     state.agents_section_toggle_hovered = true;
     let collapse_agents =
@@ -4055,9 +4086,20 @@ fn agents_and_i9_sidebar_sections_toggle_persist_and_fit_minimum_width() {
     assert_eq!(collapsed_div, None);
     assert!(collapsed_agents.is_empty());
 
-    state.compose(100, 32).expect("collapsed sections frame");
+    let collapsed_frame = state.compose(100, 32).expect("collapsed sections frame");
     assert_eq!(state.hits.sidebar_section_divider.height, 0);
     assert!(state.hits.agent_body.is_empty());
+    assert!(state.hits.agents_section_toggle.y < state.hits.i9_metrics_toggle.y);
+    let collapsed_i9_row: String = collapsed_frame
+        .cells
+        .chunks(collapsed_frame.width as usize)
+        .nth(state.hits.i9_metrics_toggle.y as usize)
+        .unwrap()[..17]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(collapsed_i9_row.starts_with(" ▸ i9"));
+    assert!(collapsed_i9_row.ends_with("● «"));
 
     let restored = ClientShellState::new(
         ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),

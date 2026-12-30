@@ -66,7 +66,7 @@ impl ClientShellState {
             if !self.collapsed_endpoints.remove(&endpoint_id) {
                 self.collapsed_endpoints.insert(endpoint_id.clone());
             }
-            outcome.play_ui_sound = true;
+            outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
             outcome.repaint = true;
             if !collapse_toggle && endpoint_id.is_local() {
                 self.activate_endpoint(endpoint_id, outcome);
@@ -374,7 +374,7 @@ impl ClientShellState {
             if self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome)
                 && switches_tab
             {
-                outcome.play_ui_sound = true;
+                outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
             }
         } else {
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
@@ -382,7 +382,7 @@ impl ClientShellState {
                 target: Some(target),
             });
             if switches_tab {
-                outcome.play_ui_sound = true;
+                outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
             }
         }
         true

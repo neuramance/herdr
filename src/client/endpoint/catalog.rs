@@ -108,6 +108,11 @@ impl EndpointCatalog {
         Self::load_from_path(&catalog_path()).map(|catalog| catalog.ssh)
     }
 
+    pub(crate) fn profiles_stat_key() -> Option<(Option<std::time::SystemTime>, u64)> {
+        let meta = std::fs::metadata(catalog_path()).ok()?;
+        Some((meta.modified().ok(), meta.len()))
+    }
+
     fn load_from_paths(catalog_path: &Path, selection_path: &Path) -> Result<Self, String> {
         let mut catalog = Self::load_from_path(catalog_path)?;
         match load_selection_from_path(selection_path) {

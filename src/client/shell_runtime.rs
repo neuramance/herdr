@@ -751,10 +751,23 @@ pub(super) fn finish_client_shell_input(
     prefix_input_source: &mut impl crate::platform::PrefixInputSource,
     scheduled_activation: &mut Option<ClientLoopEvent>,
 ) -> Result<bool, ClientError> {
-    apply_client_shell_input_source_changes(state, prefix_input_source);
-    if outcome.play_ui_sound && state.sound_config.ui_enabled {
-        crate::sound::play_ui_click(&state.sound_config);
+    if let Some(sound) = outcome.ui_sound {
+        if state.sound_config.ui_enabled {
+            crate::sound::play_ui_sound(sound, &state.sound_config);
+        }
     }
+    if outcome.reload_local_config {
+        let mut mouse_capture = state.shell_mouse_capture_preference;
+        reload_local_client_config(
+            &mut state.sound_config,
+            &mut state.redraw_on_focus_gained,
+            &mut state.draw_host_cursor,
+            &mut state.remote_image_paste_key,
+            &mut mouse_capture,
+        );
+        state.shell_mouse_capture_preference = mouse_capture;
+    }
+    apply_client_shell_input_source_changes(state, prefix_input_source);
     if outcome.detach {
         let _ = write_to_server(endpoints, &ClientMessage::Detach);
         return Ok(true);

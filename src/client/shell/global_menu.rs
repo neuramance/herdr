@@ -99,7 +99,7 @@ impl ClientShellState {
             return;
         }
         self.overlay = None;
-        outcome.play_ui_sound = true;
+        outcome.ui_sound = Some(crate::sound::UiSound::Button);
         match action {
             ClientGlobalMenuAction::Binding(binding) => {
                 self.record_binding(crate::input::KeybindMatch::Action(binding), outcome)

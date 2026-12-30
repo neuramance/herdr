@@ -609,7 +609,7 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
                 modifiers: KeyModifiers::empty(),
             })]);
         ClientShellInput {
-            play_ui_sound: down.play_ui_sound || up.play_ui_sound,
+            ui_sound: down.ui_sound.or(up.ui_sound),
             repaint: down.repaint || up.repaint,
             resize: down.resize || up.resize,
             ..ClientShellInput::default()
@@ -649,59 +649,98 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
         .find(|hit| hit.tab_id == "tab_2")
         .unwrap()
         .rect;
-    assert!(!click(&mut state, tab1_rect).play_ui_sound);
-    assert!(click(&mut state, tab2_rect).play_ui_sound);
+    assert_eq!(click(&mut state, tab1_rect).ui_sound, None);
+    assert_eq!(
+        click(&mut state, tab2_rect).ui_sound,
+        Some(crate::sound::UiSound::Navigation)
+    );
 
     let mut next_tab = ClientShellInput::default();
     state.record_binding(
         crate::input::KeybindMatch::Action(crate::input::KeybindAction::NextTab),
         &mut next_tab,
     );
-    assert!(next_tab.play_ui_sound);
+    assert_eq!(next_tab.ui_sound, Some(crate::sound::UiSound::Navigation));
 
     let i9_toggle = state.hits.i9_metrics_toggle;
-    assert!(click(&mut state, i9_toggle).play_ui_sound);
+    assert_eq!(
+        click(&mut state, i9_toggle).ui_sound,
+        Some(crate::sound::UiSound::Navigation)
+    );
     state.compose(120, 30).expect("after i9 collapse");
 
     let sort_toggle = state.hits.agent_sort_toggle;
-    assert!(click(&mut state, sort_toggle).play_ui_sound);
+    assert_eq!(
+        click(&mut state, sort_toggle).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     let agents_toggle = state.hits.agents_section_toggle;
-    assert!(click(&mut state, agents_toggle).play_ui_sound);
+    assert_eq!(
+        click(&mut state, agents_toggle).ui_sound,
+        Some(crate::sound::UiSound::Navigation)
+    );
     state.compose(120, 30).expect("after agents collapse");
     let new_workspace = state.hits.new_workspace;
-    assert!(click(&mut state, new_workspace).play_ui_sound);
+    assert_eq!(
+        click(&mut state, new_workspace).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     let new_tab = state.hits.new_tab;
-    assert!(click(&mut state, new_tab).play_ui_sound);
+    assert_eq!(
+        click(&mut state, new_tab).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     state.compose(120, 30).expect("new tab rename overlay");
     let overlay_clear = state.hits.overlay_clear;
     let overlay_cancel = state.hits.overlay_cancel;
-    assert!(click(&mut state, overlay_clear).play_ui_sound);
-    assert!(click(&mut state, overlay_cancel).play_ui_sound);
+    assert_eq!(
+        click(&mut state, overlay_clear).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
+    assert_eq!(
+        click(&mut state, overlay_cancel).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     state.compose(120, 30).expect("rename overlay closed");
 
     let new_tab = state.hits.new_tab;
-    assert!(click(&mut state, new_tab).play_ui_sound);
+    assert_eq!(
+        click(&mut state, new_tab).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     state
         .compose(120, 30)
         .expect("new tab rename overlay reopened");
-    assert!(!click(&mut state, Rect::new(0, 0, 1, 1)).play_ui_sound);
+    assert_eq!(click(&mut state, Rect::new(0, 0, 1, 1)).ui_sound, None);
     state.compose(120, 30).expect("backdrop dismissed overlay");
 
     let global_launcher = state.hits.global_launcher;
-    assert!(click(&mut state, global_launcher).play_ui_sound);
+    assert_eq!(
+        click(&mut state, global_launcher).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     state.compose(120, 30).expect("global menu open");
-    assert!(click(&mut state, global_launcher).play_ui_sound);
+    assert_eq!(
+        click(&mut state, global_launcher).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
     state.compose(120, 30).expect("global menu closed");
     let sidebar_toggle = state.hits.sidebar_toggle;
-    assert!(click(&mut state, sidebar_toggle).play_ui_sound);
+    assert_eq!(
+        click(&mut state, sidebar_toggle).ui_sound,
+        Some(crate::sound::UiSound::Navigation)
+    );
     state.compose(120, 30).expect("sidebar collapsed");
     let collapsed_toggle = state.hits.sidebar_toggle;
-    assert!(click(&mut state, collapsed_toggle).play_ui_sound);
+    assert_eq!(
+        click(&mut state, collapsed_toggle).ui_sound,
+        Some(crate::sound::UiSound::Navigation)
+    );
     state.set_pane_surface(surface());
     state.compose(120, 30).expect("sidebar expanded");
 
     let pane_rect = state.hits.panes[0].inner_rect;
-    assert!(!click(&mut state, pane_rect).play_ui_sound);
+    assert_eq!(click(&mut state, pane_rect).ui_sound, None);
 
     let copy_rect = Rect::new(pane_rect.x, pane_rect.y, 6, 1);
     state.hits.copy_buttons.push(CopyButtonHit {
@@ -709,11 +748,17 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
         rect: copy_rect,
         text: "echo hi".into(),
     });
-    assert!(click(&mut state, copy_rect).play_ui_sound);
+    assert_eq!(
+        click(&mut state, copy_rect).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
 
     state.hits.tab_bar_scope_toggle = Rect::new(10, 0, 5, 1);
     let scope_toggle = state.hits.tab_bar_scope_toggle;
-    assert!(click(&mut state, scope_toggle).play_ui_sound);
+    assert_eq!(
+        click(&mut state, scope_toggle).ui_sound,
+        Some(crate::sound::UiSound::Button)
+    );
 
     let mut single = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     single.set_snapshot(Box::new(snapshot()));
@@ -723,5 +768,5 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
         crate::input::KeybindMatch::Action(crate::input::KeybindAction::NextTab),
         &mut single_next,
     );
-    assert!(!single_next.play_ui_sound);
+    assert_eq!(single_next.ui_sound, None);
 }

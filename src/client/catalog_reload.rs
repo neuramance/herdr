@@ -4,21 +4,26 @@ pub(super) fn watch_profiles(
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: Arc<AtomicBool>,
 ) {
-    // One bounded read per second per client, independent of rendering and pane count.
-    std::thread::spawn(move || {
+    tokio::spawn(async move {
         let mut previous = None;
-        while !should_quit.load(Ordering::Acquire) {
-            let current = endpoint::EndpointCatalog::load_profiles();
-            if previous.as_ref() != Some(&current) {
-                previous = Some(current.clone());
-                if event_tx
-                    .blocking_send(ClientLoopEvent::EndpointCatalog(current))
-                    .is_err()
-                {
-                    break;
+        let mut last_stat: Option<Option<(Option<std::time::SystemTime>, u64)>> = None;
+        while !should_quit.load(Ordering::Acquire) && !event_tx.is_closed() {
+            let stat = endpoint::EndpointCatalog::profiles_stat_key();
+            if last_stat.as_ref() != Some(&stat) {
+                last_stat = Some(stat);
+                let current = endpoint::EndpointCatalog::load_profiles();
+                if previous.as_ref() != Some(&current) {
+                    previous = Some(current.clone());
+                    if event_tx
+                        .send(ClientLoopEvent::EndpointCatalog(current))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_secs(1));
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 }

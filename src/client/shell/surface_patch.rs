@@ -74,8 +74,6 @@ fn fast_path_blocker(
         Some("client_surface_patch.fallback.copy_feedback")
     } else if state.link_hover_blocks_patch(patch) {
         Some("client_surface_patch.fallback.link_hover")
-    } else if state.code_blocks_blocks_patch(patch) {
-        Some("client_surface_patch.fallback.code_blocks")
     } else if state.selection.is_some() {
         Some("client_surface_patch.fallback.selection")
     } else if state.copy_mode.is_some() {
@@ -174,11 +172,13 @@ impl ClientShellState {
         if let Some(reason) = fast_path_blocker {
             crate::render_prof::event(reason);
         }
+        let needs_code_block_reconcile =
+            fast_path_blocker.is_none() && self.code_blocks_blocks_patch(&patch);
         let fast_path_area = fast_path_blocker.is_none().then(|| {
             let (cols, rows) = self.last_composed_size.unwrap_or_default();
             self.layout(cols, rows).pane_surface
         });
-        let composed_patch = fast_path_area.map(|area| ClientComposedSurfacePatch {
+        let mut composed_patch = fast_path_area.map(|area| ClientComposedSurfacePatch {
             rows: patch
                 .rows
                 .iter()
@@ -243,6 +243,11 @@ impl ClientShellState {
                     if usize::try_from(scroll.offset_from_bottom).unwrap_or(usize::MAX) == target {
                         self.pane_scroll_targets.remove(&updated.pane_id);
                     }
+                }
+            }
+            if needs_code_block_reconcile {
+                if let Some(composed) = composed_patch.as_mut() {
+                    self.reconcile_code_blocks_in_patch(area, &mut composed.rows);
                 }
             }
             self.invalidate_link_hover();

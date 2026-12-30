@@ -24,7 +24,7 @@ impl ClientShellState {
                 self.sidebar_collapsed_manual = true;
                 self.reveal_navigation_workspace = true;
                 self.invalidate_pane_surface();
-                outcome.play_ui_sound = true;
+                outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
                 outcome.repaint = true;
                 outcome.resize = true;
                 self.persist_chrome_preferences(outcome);
@@ -86,6 +86,7 @@ impl ClientShellState {
                     );
                     self.reload_client_config();
                     self.invalidate_pane_surface();
+                    outcome.reload_local_config = true;
                     outcome.repaint = true;
                     outcome.resize = true;
                     return;
@@ -194,7 +195,7 @@ impl ClientShellState {
                         outcome,
                     ) && switches_tab
                     {
-                        outcome.play_ui_sound = true;
+                        outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
                     }
                     return;
                 }

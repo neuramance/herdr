@@ -10,9 +10,39 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 pub(super) const HOT_RELOAD_ENV: &str = "NERDR_HOT_RELOAD";
+pub(super) const HOT_RELOAD_CAPS_ENV: &str = "NERDR_HOT_RELOAD_CAPS";
 
 pub(super) fn is_hot_reload_resume() -> bool {
     std::env::var_os(HOT_RELOAD_ENV).is_some()
+}
+
+#[cfg(unix)]
+pub(super) fn cached_host_capabilities() -> Option<(bool, Option<bool>)> {
+    let raw = std::env::var(HOT_RELOAD_CAPS_ENV).ok()?;
+    let (esc, sgr) = raw.split_once(',')?;
+    let escape_disambiguation = match esc {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let sgr_pixel_mouse = match sgr {
+        "1" => Some(true),
+        "0" => Some(false),
+        "-" => None,
+        _ => return None,
+    };
+    Some((escape_disambiguation, sgr_pixel_mouse))
+}
+
+#[cfg(unix)]
+fn format_host_capabilities(escape_disambiguation: bool, sgr_pixel_mouse: Option<bool>) -> String {
+    let esc = if escape_disambiguation { '1' } else { '0' };
+    let sgr = match sgr_pixel_mouse {
+        Some(true) => '1',
+        Some(false) => '0',
+        None => '-',
+    };
+    format!("{esc},{sgr}")
 }
 
 #[cfg(unix)]
@@ -63,10 +93,17 @@ impl Drop for ClientPidRegistration {
 }
 
 #[cfg(unix)]
-pub(super) fn exec_hot_reload(exe: &Path, args: &[OsString]) -> io::Error {
+pub(super) fn exec_hot_reload(
+    exe: &Path,
+    args: &[OsString],
+    escape_disambiguation: bool,
+    sgr_pixel_mouse: Option<bool>,
+) -> io::Error {
+    let caps = format_host_capabilities(escape_disambiguation, sgr_pixel_mouse);
     std::process::Command::new(exe)
         .args(args)
         .env(HOT_RELOAD_ENV, "1")
+        .env(HOT_RELOAD_CAPS_ENV, caps)
         .exec()
 }
 

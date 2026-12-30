@@ -1,24 +1,29 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tracing::warn;
 
-use super::SOUND_UI_CLICK;
+use super::{Sound, UiSound};
 
 const SAMPLE_RATE: f64 = 48_000.0;
 const CHANNELS: u32 = 2;
-const FRAMES_PER_BUFFER: usize = 256;
-const SAMPLES_PER_BUFFER: usize = FRAMES_PER_BUFFER * CHANNELS as usize;
-const BUFFER_BYTES: u32 = (SAMPLES_PER_BUFFER * std::mem::size_of::<f32>()) as u32;
+#[cfg(test)]
 const NUM_BUFFERS: usize = 3;
-const MAX_VOICES: usize = 4;
+const MAX_VOICES: usize = 8;
 const MAX_DECODE_FRAMES: usize = 48_000 * 10;
-const IDLE_SILENT_BUFFERS: u32 = 60;
-const WORKER_IDLE_POLL: Duration = Duration::from_millis(50);
+const IDLE_SILENT_FRAMES: u64 = 48_000 * 12;
+const WORKER_IDLE_POLL: Duration = Duration::from_millis(200);
+const STALE_UI_CLICK: Duration = Duration::from_millis(250);
+const CALLBACK_STALL_MS: u64 = 2_000;
+const CUSTOM_STAT_TTL: Duration = Duration::from_secs(5);
+const CUSTOM_CACHE_SLOTS: usize = 4;
+const SILENCE_THRESHOLD: f32 = 1e-5;
+const SILENCE_TAIL_SAMPLES: usize = 2_400 * CHANNELS as usize;
 
 const K_AUDIO_FILE_MP3_TYPE: u32 = u32::from_be_bytes(*b"MPG3");
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
@@ -26,10 +31,89 @@ const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
 const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
 const K_EXT_AUDIO_FILE_PROPERTY_CLIENT_DATA_FORMAT: u32 = u32::from_be_bytes(*b"cfmt");
 
+const K_AUDIO_UNIT_TYPE_OUTPUT: u32 = u32::from_be_bytes(*b"auou");
+const K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT: u32 = u32::from_be_bytes(*b"def ");
+const K_AUDIO_UNIT_MANUFACTURER_APPLE: u32 = u32::from_be_bytes(*b"appl");
+const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
+const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
+const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
+const K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE: u32 = 1 << 4;
+
+const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
 type OsStatus = i32;
 type AudioFileId = *mut c_void;
 type ExtAudioFileRef = *mut c_void;
-type AudioQueueRef = *mut c_void;
+type AudioComponent = *mut c_void;
+type AudioComponentInstance = *mut c_void;
+type AudioObjectId = u32;
+#[cfg(test)]
+type AudioQueueBufferRef = *mut c_void;
+
+static AUDIO_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_DEVICE_CHANGED: AtomicBool = AtomicBool::new(false);
+
+fn monotonic_ms() -> u64 {
+    let epoch = *AUDIO_EPOCH.get_or_init(Instant::now);
+    Instant::now()
+        .saturating_duration_since(epoch)
+        .as_millis()
+        .min(u128::from(u64::MAX - 1)) as u64
+        + 1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinSound {
+    UiNavigation,
+    UiButton,
+    Done,
+    Request,
+}
+
+impl BuiltinSound {
+    const ALL: [Self; 4] = [
+        Self::UiNavigation,
+        Self::UiButton,
+        Self::Done,
+        Self::Request,
+    ];
+
+    fn from_ui(sound: UiSound) -> Self {
+        match sound {
+            UiSound::Navigation => Self::UiNavigation,
+            UiSound::Button => Self::UiButton,
+        }
+    }
+
+    fn from_notification(sound: Sound) -> Self {
+        match sound {
+            Sound::Done => Self::Done,
+            Sound::Request => Self::Request,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::UiNavigation => 0,
+            Self::UiButton => 1,
+            Self::Done => 2,
+            Self::Request => 3,
+        }
+    }
+
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::UiNavigation => UiSound::Navigation.bytes(),
+            Self::UiButton => UiSound::Button.bytes(),
+            Self::Done => super::SOUND_DONE,
+            Self::Request => super::SOUND_REQUEST,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,17 +143,33 @@ struct AudioBufferList {
 }
 
 #[repr(C)]
-struct AudioQueueBuffer {
-    audio_data_bytes_capacity: u32,
-    audio_data: *mut c_void,
-    audio_data_byte_size: u32,
-    user_data: *mut c_void,
-    packet_description_capacity: u32,
-    packet_descriptions: *mut c_void,
-    packet_description_count: u32,
+struct AudioComponentDescription {
+    component_type: u32,
+    component_sub_type: u32,
+    component_manufacturer: u32,
+    component_flags: u32,
+    component_flags_mask: u32,
 }
 
-type AudioQueueBufferRef = *mut AudioQueueBuffer;
+#[repr(C)]
+struct AURenderCallbackStruct {
+    input_proc: extern "C" fn(
+        *mut c_void,
+        *mut u32,
+        *const c_void,
+        u32,
+        u32,
+        *mut AudioBufferList,
+    ) -> OsStatus,
+    input_proc_ref_con: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioObjectPropertyAddress {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
 
 #[link(name = "AudioToolbox", kind = "framework")]
 extern "C" {
@@ -102,29 +202,71 @@ extern "C" {
     ) -> OsStatus;
     fn ExtAudioFileDispose(in_ext_audio_file: ExtAudioFileRef) -> OsStatus;
 
-    fn AudioQueueNewOutput(
-        in_format: *const AudioStreamBasicDescription,
-        in_callback_proc: extern "C" fn(*mut c_void, AudioQueueRef, AudioQueueBufferRef),
-        in_user_data: *mut c_void,
-        in_callback_run_loop: *const c_void,
-        in_callback_run_loop_mode: *const c_void,
-        in_flags: u32,
-        out_aq: *mut AudioQueueRef,
+    fn AudioComponentFindNext(
+        in_component: AudioComponent,
+        in_desc: *const AudioComponentDescription,
+    ) -> AudioComponent;
+    fn AudioComponentInstanceNew(
+        in_component: AudioComponent,
+        out_instance: *mut AudioComponentInstance,
     ) -> OsStatus;
-    fn AudioQueueAllocateBuffer(
-        in_aq: AudioQueueRef,
-        in_buffer_byte_size: u32,
-        out_buffer: *mut AudioQueueBufferRef,
+    fn AudioComponentInstanceDispose(in_instance: AudioComponentInstance) -> OsStatus;
+    fn AudioUnitSetProperty(
+        in_unit: AudioComponentInstance,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        in_data: *const c_void,
+        in_data_size: u32,
     ) -> OsStatus;
-    fn AudioQueueEnqueueBuffer(
-        in_aq: AudioQueueRef,
-        in_buffer: AudioQueueBufferRef,
-        in_num_packet_descs: u32,
-        in_packet_descs: *const c_void,
+    fn AudioUnitInitialize(in_unit: AudioComponentInstance) -> OsStatus;
+    fn AudioUnitUninitialize(in_unit: AudioComponentInstance) -> OsStatus;
+    fn AudioOutputUnitStart(ci: AudioComponentInstance) -> OsStatus;
+    fn AudioOutputUnitStop(ci: AudioComponentInstance) -> OsStatus;
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+extern "C" {
+    fn AudioObjectAddPropertyListener(
+        in_object_id: AudioObjectId,
+        in_address: *const AudioObjectPropertyAddress,
+        in_listener: extern "C" fn(
+            AudioObjectId,
+            u32,
+            *const AudioObjectPropertyAddress,
+            *mut c_void,
+        ) -> OsStatus,
+        in_client_data: *mut c_void,
     ) -> OsStatus;
-    fn AudioQueueStart(in_aq: AudioQueueRef, in_start_time: *const c_void) -> OsStatus;
-    fn AudioQueueStop(in_aq: AudioQueueRef, in_immediate: u8) -> OsStatus;
-    fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OsStatus;
+}
+
+extern "C" fn default_output_device_listener(
+    _object_id: AudioObjectId,
+    _num_addresses: u32,
+    _addresses: *const AudioObjectPropertyAddress,
+    _client_data: *mut c_void,
+) -> OsStatus {
+    OUTPUT_DEVICE_CHANGED.store(true, Ordering::Release);
+    0
+}
+
+fn register_default_output_listener() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let address = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        unsafe {
+            let _ = AudioObjectAddPropertyListener(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &address,
+                default_output_device_listener,
+                ptr::null_mut(),
+            );
+        }
+    });
 }
 
 fn pcm_format() -> AudioStreamBasicDescription {
@@ -224,7 +366,11 @@ pub(super) fn decode_mp3_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
         return Err(format!("ExtAudioFileSetProperty failed ({prop_status})"));
     }
 
-    let mut pcm = Vec::new();
+    let initial_cap = bytes
+        .len()
+        .saturating_mul(8)
+        .min(MAX_DECODE_FRAMES * CHANNELS as usize);
+    let mut pcm = Vec::with_capacity(initial_cap);
     let mut chunk = vec![0.0_f32; 4096 * CHANNELS as usize];
     let mut decoded_frames = 0usize;
     let mut read_err = None;
@@ -266,10 +412,20 @@ pub(super) fn decode_mp3_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(pcm)
 }
 
-#[derive(Clone, Copy)]
-struct SendBufferPtr(AudioQueueBufferRef);
-
-unsafe impl Send for SendBufferPtr {}
+fn trim_trailing_silence(mut pcm: Vec<f32>) -> Vec<f32> {
+    if let Some(last_audible) = pcm.iter().rposition(|&s| s.abs() >= SILENCE_THRESHOLD) {
+        let target = last_audible
+            .saturating_add(1)
+            .saturating_add(SILENCE_TAIL_SAMPLES)
+            .min(pcm.len());
+        let aligned = target - (target % CHANNELS as usize);
+        if aligned >= CHANNELS as usize * 1024 {
+            pcm.truncate(aligned);
+            pcm.shrink_to_fit();
+        }
+    }
+    pcm
+}
 
 struct Voice {
     pcm: Arc<Vec<f32>>,
@@ -278,32 +434,41 @@ struct Voice {
 
 struct MixerState {
     voices: [Option<Voice>; MAX_VOICES],
-    parked: [SendBufferPtr; NUM_BUFFERS],
-    parked_len: usize,
-    silent_buffers: u32,
+    retired: [Option<Arc<Vec<f32>>>; MAX_VOICES],
+    silent_frames: u64,
     running: bool,
 }
 
 impl MixerState {
-    fn new(buffers: [AudioQueueBufferRef; NUM_BUFFERS]) -> Self {
+    fn empty() -> Self {
         Self {
             voices: std::array::from_fn(|_| None),
-            parked: [
-                SendBufferPtr(buffers[0]),
-                SendBufferPtr(buffers[1]),
-                SendBufferPtr(buffers[2]),
-            ],
-            parked_len: NUM_BUFFERS,
-            silent_buffers: 0,
+            retired: std::array::from_fn(|_| None),
+            silent_frames: 0,
             running: false,
         }
     }
 
-    fn push_voice(&mut self, pcm: Arc<Vec<f32>>) {
-        self.silent_buffers = 0;
+    #[cfg(test)]
+    fn new(_buffers: [AudioQueueBufferRef; NUM_BUFFERS]) -> Self {
+        Self::empty()
+    }
+
+    fn take_retired(&mut self) -> [Option<Arc<Vec<f32>>>; MAX_VOICES] {
+        std::array::from_fn(|i| self.retired[i].take())
+    }
+
+    fn retire_pcm(&mut self, pcm: Arc<Vec<f32>>) {
+        if let Some(slot) = self.retired.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(pcm);
+        }
+    }
+
+    fn push_voice(&mut self, pcm: Arc<Vec<f32>>) -> Option<Voice> {
+        self.silent_frames = 0;
         if let Some(slot) = self.voices.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(Voice { pcm, cursor: 0 });
-            return;
+            return None;
         }
         let steal_index = self
             .voices
@@ -311,27 +476,24 @@ impl MixerState {
             .enumerate()
             .max_by_key(|(_, voice)| voice.as_ref().map_or(usize::MAX, |v| v.cursor))
             .map_or(0, |(index, _)| index);
-        self.voices[steal_index] = Some(Voice { pcm, cursor: 0 });
-    }
-
-    fn park(&mut self, buffer: AudioQueueBufferRef) {
-        if self.parked_len < NUM_BUFFERS {
-            let index = self.parked_len;
-            self.parked[index] = SendBufferPtr(buffer);
-            self.parked_len = index + 1;
-        }
+        self.voices[steal_index].replace(Voice { pcm, cursor: 0 })
     }
 
     fn mix_into(&mut self, out: &mut [f32]) -> bool {
         out.fill(0.0);
         let mut active = false;
+        let mut finished: [Option<Arc<Vec<f32>>>; MAX_VOICES] = std::array::from_fn(|_| None);
+        let mut finished_len = 0usize;
         for slot in &mut self.voices {
             let Some(voice) = slot.as_mut() else {
                 continue;
             };
             let remaining = voice.pcm.len().saturating_sub(voice.cursor);
             if remaining == 0 {
-                *slot = None;
+                if let Some(done) = slot.take() {
+                    finished[finished_len] = Some(done.pcm);
+                    finished_len += 1;
+                }
                 continue;
             }
             active = true;
@@ -342,7 +504,15 @@ impl MixerState {
             }
             voice.cursor += count;
             if voice.cursor >= voice.pcm.len() {
-                *slot = None;
+                if let Some(done) = slot.take() {
+                    finished[finished_len] = Some(done.pcm);
+                    finished_len += 1;
+                }
+            }
+        }
+        for item in finished.iter_mut().take(finished_len) {
+            if let Some(pcm) = item.take() {
+                self.retire_pcm(pcm);
             }
         }
         if active {
@@ -364,88 +534,147 @@ fn soft_clip(sample: f32) -> f32 {
     }
 }
 
-fn fill_audio_queue_buffer(mixer: &mut MixerState, buffer: AudioQueueBufferRef) -> bool {
-    let samples = unsafe {
-        let buf = &mut *buffer;
-        buf.audio_data_byte_size = BUFFER_BYTES;
-        std::slice::from_raw_parts_mut(buf.audio_data.cast::<f32>(), SAMPLES_PER_BUFFER)
-    };
-    mixer.mix_into(samples)
-}
+extern "C" fn render_callback(
+    in_ref_con: *mut c_void,
+    io_action_flags: *mut u32,
+    _in_time_stamp: *const c_void,
+    _in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: *mut AudioBufferList,
+) -> OsStatus {
+    LAST_CALLBACK_MS.store(monotonic_ms(), Ordering::Relaxed);
+    if io_data.is_null() || in_ref_con.is_null() {
+        return 0;
+    }
+    let list = unsafe { &mut *io_data };
+    if list.number_buffers == 0 {
+        return 0;
+    }
+    let buf = &mut list.buffers[0];
+    if buf.data.is_null() || buf.data_byte_size == 0 {
+        return 0;
+    }
+    let max_samples = buf.data_byte_size as usize / std::mem::size_of::<f32>();
+    let sample_count = (in_number_frames as usize * CHANNELS as usize).min(max_samples);
+    let samples = unsafe { std::slice::from_raw_parts_mut(buf.data.cast::<f32>(), sample_count) };
 
-extern "C" fn audio_queue_callback(
-    user_data: *mut c_void,
-    queue: AudioQueueRef,
-    buffer: AudioQueueBufferRef,
-) {
-    let state = unsafe { &*(user_data as *const Mutex<MixerState>) };
-    let Ok(mut mixer) = state.lock() else {
-        return;
+    let state = unsafe { &*(in_ref_con as *const Mutex<MixerState>) };
+    let mut locked = None;
+    for _ in 0..64 {
+        if let Ok(guard) = state.try_lock() {
+            locked = Some(guard);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    let Some(mut mixer) = locked else {
+        samples.fill(0.0);
+        if !io_action_flags.is_null() {
+            unsafe { *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE };
+        }
+        return 0;
     };
     if !mixer.running {
-        return;
+        samples.fill(0.0);
+        if !io_action_flags.is_null() {
+            unsafe { *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE };
+        }
+        return 0;
     }
-    let active = fill_audio_queue_buffer(&mut mixer, buffer);
+    let active = mixer.mix_into(samples);
     if active {
-        mixer.silent_buffers = 0;
-    } else {
-        mixer.silent_buffers = mixer.silent_buffers.saturating_add(1);
-    }
-    if mixer.silent_buffers <= IDLE_SILENT_BUFFERS {
-        let status = unsafe { AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null()) };
-        if status != 0 {
-            mixer.park(buffer);
+        mixer.silent_frames = 0;
+        if !io_action_flags.is_null() {
+            unsafe { *io_action_flags &= !K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE };
         }
     } else {
-        mixer.park(buffer);
+        mixer.silent_frames = mixer
+            .silent_frames
+            .saturating_add(u64::from(in_number_frames));
+        if !io_action_flags.is_null() {
+            unsafe { *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE };
+        }
     }
+    0
 }
 
-struct OutputQueue {
-    queue: AudioQueueRef,
+struct OutputUnit {
+    unit: AudioComponentInstance,
     mixer_ptr: *mut Mutex<MixerState>,
 }
 
-impl OutputQueue {
+impl OutputUnit {
     fn new() -> Result<Self, String> {
-        let fmt = pcm_format();
-        let placeholder = [ptr::null_mut(); NUM_BUFFERS];
-        let mixer_ptr = Box::into_raw(Box::new(Mutex::new(MixerState::new(placeholder))));
-        let mut queue: AudioQueueRef = ptr::null_mut();
-        let status = unsafe {
-            AudioQueueNewOutput(
-                &fmt,
-                audio_queue_callback,
-                mixer_ptr.cast::<c_void>(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                &mut queue,
-            )
+        let desc = AudioComponentDescription {
+            component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
+            component_sub_type: K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT,
+            component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE,
+            component_flags: 0,
+            component_flags_mask: 0,
         };
-        if status != 0 || queue.is_null() {
-            unsafe { drop(Box::from_raw(mixer_ptr)) };
-            return Err(format!("AudioQueueNewOutput failed ({status})"));
+        let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
+        if comp.is_null() {
+            return Err("DefaultOutput AudioComponent not found".to_owned());
+        }
+        let mut unit: AudioComponentInstance = ptr::null_mut();
+        let status = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
+        if status != 0 || unit.is_null() {
+            return Err(format!("AudioComponentInstanceNew failed ({status})"));
         }
 
-        let mut buffers = [ptr::null_mut(); NUM_BUFFERS];
-        for slot in &mut buffers {
-            let alloc_status = unsafe { AudioQueueAllocateBuffer(queue, BUFFER_BYTES, slot) };
-            if alloc_status != 0 || slot.is_null() {
-                unsafe {
-                    AudioQueueDispose(queue, 1);
-                    drop(Box::from_raw(mixer_ptr));
-                }
-                return Err(format!("AudioQueueAllocateBuffer failed ({alloc_status})"));
-            }
+        let fmt = pcm_format();
+        let status = unsafe {
+            AudioUnitSetProperty(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                K_AUDIO_UNIT_SCOPE_INPUT,
+                0,
+                (&fmt as *const AudioStreamBasicDescription).cast::<c_void>(),
+                std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+            )
+        };
+        if status != 0 {
+            unsafe { AudioComponentInstanceDispose(unit) };
+            return Err(format!(
+                "AudioUnitSetProperty(StreamFormat) failed ({status})"
+            ));
         }
-        if let Ok(mut mixer) = unsafe { &*mixer_ptr }.lock() {
-            for (index, &buf) in buffers.iter().enumerate() {
-                mixer.parked[index] = SendBufferPtr(buf);
+
+        let mixer_ptr = Box::into_raw(Box::new(Mutex::new(MixerState::empty())));
+        let cb = AURenderCallbackStruct {
+            input_proc: render_callback,
+            input_proc_ref_con: mixer_ptr.cast::<c_void>(),
+        };
+        let status = unsafe {
+            AudioUnitSetProperty(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+                K_AUDIO_UNIT_SCOPE_INPUT,
+                0,
+                (&cb as *const AURenderCallbackStruct).cast::<c_void>(),
+                std::mem::size_of::<AURenderCallbackStruct>() as u32,
+            )
+        };
+        if status != 0 {
+            unsafe {
+                AudioComponentInstanceDispose(unit);
+                drop(Box::from_raw(mixer_ptr));
             }
-            mixer.parked_len = NUM_BUFFERS;
+            return Err(format!(
+                "AudioUnitSetProperty(SetRenderCallback) failed ({status})"
+            ));
         }
-        Ok(Self { queue, mixer_ptr })
+
+        let status = unsafe { AudioUnitInitialize(unit) };
+        if status != 0 {
+            unsafe {
+                AudioComponentInstanceDispose(unit);
+                drop(Box::from_raw(mixer_ptr));
+            }
+            return Err(format!("AudioUnitInitialize failed ({status})"));
+        }
+
+        Ok(Self { unit, mixer_ptr })
     }
 
     fn mixer(&self) -> &Mutex<MixerState> {
@@ -453,34 +682,31 @@ impl OutputQueue {
     }
 
     fn trigger(&mut self, pcm: Arc<Vec<f32>>) -> Result<(), String> {
-        let needs_start = {
+        let (_retired, _stolen, was_running) = {
             let mut mixer = self
                 .mixer()
                 .lock()
                 .map_err(|_| "ui audio mixer mutex poisoned".to_owned())?;
-            mixer.push_voice(pcm);
-            let parked_len = mixer.parked_len;
-            let mut to_enqueue = [ptr::null_mut(); NUM_BUFFERS];
-            for (index, slot) in to_enqueue.iter_mut().take(parked_len).enumerate() {
-                *slot = mixer.parked[index].0;
-            }
-            mixer.parked_len = 0;
-            let needs_start = !mixer.running;
+            let retired = mixer.take_retired();
+            let was_running = mixer.running;
+            let stolen = mixer.push_voice(pcm);
             mixer.running = true;
-            for &buf in to_enqueue.iter().take(parked_len) {
-                fill_audio_queue_buffer(&mut mixer, buf);
-                let status = unsafe { AudioQueueEnqueueBuffer(self.queue, buf, 0, ptr::null()) };
-                if status != 0 {
-                    mixer.running = false;
-                    return Err(format!("AudioQueueEnqueueBuffer failed ({status})"));
-                }
-            }
-            needs_start
+            (retired, stolen, was_running)
         };
-        if needs_start {
-            let status = unsafe { AudioQueueStart(self.queue, ptr::null()) };
+
+        if !was_running {
+            LAST_CALLBACK_MS.store(monotonic_ms(), Ordering::Relaxed);
+            let status = unsafe { AudioOutputUnitStart(self.unit) };
             if status != 0 {
-                return Err(format!("AudioQueueStart failed ({status})"));
+                if let Ok(mut mixer) = self.mixer().lock() {
+                    mixer.running = false;
+                }
+                return Err(format!("AudioOutputUnitStart failed ({status})"));
+            }
+        } else {
+            let last_cb = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+            if last_cb != 0 && monotonic_ms().saturating_sub(last_cb) > CALLBACK_STALL_MS {
+                return Err("audio unit callback stalled".to_owned());
             }
         }
         Ok(())
@@ -490,108 +716,199 @@ impl OutputQueue {
         self.mixer().lock().is_ok_and(|mixer| mixer.running)
     }
 
-    fn stop_if_idle(&mut self) {
-        let should_stop = self.mixer().lock().is_ok_and(|mut mixer| {
-            if mixer.running && mixer.parked_len == NUM_BUFFERS {
-                mixer.running = false;
-                true
-            } else {
-                false
-            }
-        });
+    fn stop_if_idle(&mut self) -> bool {
+        let (_retired, should_stop, stalled) = self.mixer().lock().map_or(
+            (std::array::from_fn(|_| None), false, false),
+            |mut mixer| {
+                let retired = mixer.take_retired();
+                if !mixer.running {
+                    return (retired, false, false);
+                }
+                let idle_done = mixer.silent_frames >= IDLE_SILENT_FRAMES
+                    && mixer.voices.iter().all(Option::is_none);
+                if idle_done {
+                    mixer.running = false;
+                    (retired, true, false)
+                } else {
+                    let last_cb = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+                    let stalled =
+                        last_cb != 0 && monotonic_ms().saturating_sub(last_cb) > CALLBACK_STALL_MS;
+                    if stalled {
+                        mixer.running = false;
+                    }
+                    (retired, false, stalled)
+                }
+            },
+        );
         if should_stop {
             unsafe {
-                AudioQueueStop(self.queue, 1);
+                AudioOutputUnitStop(self.unit);
             }
         }
+        stalled
     }
 }
 
-impl Drop for OutputQueue {
+impl Drop for OutputUnit {
     fn drop(&mut self) {
         if let Ok(mut mixer) = self.mixer().lock() {
             mixer.running = false;
         }
         unsafe {
-            AudioQueueDispose(self.queue, 1);
+            AudioOutputUnitStop(self.unit);
+            AudioUnitUninitialize(self.unit);
+            AudioComponentInstanceDispose(self.unit);
             drop(Box::from_raw(self.mixer_ptr));
         }
     }
 }
 
-struct CachedCustomPcm {
+struct CachedCustomEntry {
     path: PathBuf,
     modified: Option<SystemTime>,
-    pcm: Arc<Vec<f32>>,
+    checked_at: Instant,
+    pcm: Option<Arc<Vec<f32>>>,
 }
 
-struct UiSoundWorker {
-    output: Option<OutputQueue>,
-    builtin_pcm: Option<Arc<Vec<f32>>>,
-    custom_pcm: Option<CachedCustomPcm>,
+enum WorkerCommand {
+    Warmup {
+        custom_paths: Vec<PathBuf>,
+    },
+    Play {
+        builtin: BuiltinSound,
+        custom_path: Option<PathBuf>,
+        triggered_at: Instant,
+        drop_if_stale: bool,
+    },
+    ResetOutput,
 }
 
-impl UiSoundWorker {
+struct SoundWorker {
+    output: Option<OutputUnit>,
+    builtin_pcm: [Option<Arc<Vec<f32>>>; 4],
+    custom_cache: Vec<CachedCustomEntry>,
+}
+
+impl SoundWorker {
     fn new() -> Self {
         Self {
             output: None,
-            builtin_pcm: None,
-            custom_pcm: None,
+            builtin_pcm: std::array::from_fn(|_| None),
+            custom_cache: Vec::with_capacity(CUSTOM_CACHE_SLOTS),
         }
     }
 
-    fn builtin(&mut self) -> Result<Arc<Vec<f32>>, String> {
-        if let Some(pcm) = self.builtin_pcm.as_ref() {
+    fn builtin(&mut self, sound: BuiltinSound) -> Result<Arc<Vec<f32>>, String> {
+        let slot = &mut self.builtin_pcm[sound.index()];
+        if let Some(pcm) = slot.as_ref() {
             return Ok(Arc::clone(pcm));
         }
-        let pcm = Arc::new(decode_mp3_bytes(SOUND_UI_CLICK)?);
-        self.builtin_pcm = Some(Arc::clone(&pcm));
+        let pcm = Arc::new(trim_trailing_silence(decode_mp3_bytes(sound.bytes())?));
+        *slot = Some(Arc::clone(&pcm));
         Ok(pcm)
     }
 
-    fn resolve_pcm(&mut self, custom_path: Option<&Path>) -> Result<Arc<Vec<f32>>, String> {
-        if let Some(path) = custom_path {
+    fn resolve_custom(&mut self, path: &Path) -> Option<Arc<Vec<f32>>> {
+        let now = Instant::now();
+        if let Some(pos) = self
+            .custom_cache
+            .iter()
+            .position(|entry| entry.path == path)
+        {
+            if now.duration_since(self.custom_cache[pos].checked_at) < CUSTOM_STAT_TTL {
+                return self.custom_cache[pos].pcm.as_ref().map(Arc::clone);
+            }
             let modified = std::fs::metadata(path)
                 .and_then(|meta| meta.modified())
                 .ok();
-            if let Some(cached) = self.custom_pcm.as_ref() {
-                if cached.path == path && cached.modified == modified {
-                    return Ok(Arc::clone(&cached.pcm));
-                }
+            if self.custom_cache[pos].modified == modified {
+                self.custom_cache[pos].checked_at = now;
+                return self.custom_cache[pos].pcm.as_ref().map(Arc::clone);
             }
-            match std::fs::read(path)
-                .and_then(|bytes| decode_mp3_bytes(&bytes).map_err(std::io::Error::other))
-            {
-                Ok(decoded) => {
-                    let pcm = Arc::new(decoded);
-                    self.custom_pcm = Some(CachedCustomPcm {
-                        path: path.to_path_buf(),
-                        modified,
-                        pcm: Arc::clone(&pcm),
-                    });
-                    return Ok(pcm);
-                }
-                Err(err) => {
-                    warn!(path = %path.display(), err = %err, "custom ui sound decode failed, falling back to built-in sound");
-                }
-            }
+            self.custom_cache.remove(pos);
         }
-        self.builtin()
+
+        let modified = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let decoded = std::fs::read(path)
+            .and_then(|bytes| decode_mp3_bytes(&bytes).map_err(std::io::Error::other));
+        let pcm = match decoded {
+            Ok(samples) => Some(Arc::new(trim_trailing_silence(samples))),
+            Err(err) => {
+                warn!(path = %path.display(), err = %err, "custom sound decode failed, falling back to built-in sound");
+                None
+            }
+        };
+        if self.custom_cache.len() >= CUSTOM_CACHE_SLOTS {
+            self.custom_cache.remove(0);
+        }
+        self.custom_cache.push(CachedCustomEntry {
+            path: path.to_path_buf(),
+            modified,
+            checked_at: now,
+            pcm: pcm.as_ref().map(Arc::clone),
+        });
+        pcm
     }
 
-    fn handle_trigger(&mut self, custom_path: Option<PathBuf>) {
-        let pcm = match self.resolve_pcm(custom_path.as_deref()) {
+    fn resolve_pcm(
+        &mut self,
+        sound: BuiltinSound,
+        custom_path: Option<&Path>,
+    ) -> Result<Arc<Vec<f32>>, String> {
+        if let Some(path) = custom_path {
+            if let Some(pcm) = self.resolve_custom(path) {
+                return Ok(pcm);
+            }
+        }
+        self.builtin(sound)
+    }
+
+    fn handle_warmup(&mut self, custom_paths: Vec<PathBuf>) {
+        self.custom_cache.clear();
+        for sound in BuiltinSound::ALL {
+            let _ = self.builtin(sound);
+        }
+        for path in custom_paths {
+            let _ = self.resolve_custom(&path);
+        }
+        if OUTPUT_DEVICE_CHANGED.swap(false, Ordering::AcqRel) {
+            self.output = None;
+        }
+        if self.output.is_none() {
+            match OutputUnit::new() {
+                Ok(unit) => self.output = Some(unit),
+                Err(err) => warn!(err = %err, "audio unit warmup failed"),
+            }
+        }
+    }
+
+    fn handle_play(
+        &mut self,
+        sound: BuiltinSound,
+        custom_path: Option<PathBuf>,
+        triggered_at: Instant,
+        drop_if_stale: bool,
+    ) {
+        if drop_if_stale && triggered_at.elapsed() > STALE_UI_CLICK {
+            return;
+        }
+        if !self.is_running() && OUTPUT_DEVICE_CHANGED.swap(false, Ordering::AcqRel) {
+            self.output = None;
+        }
+        let pcm = match self.resolve_pcm(sound, custom_path.as_deref()) {
             Ok(pcm) => pcm,
             Err(err) => {
-                warn!(err = %err, "ui sound decode failed");
+                warn!(err = %err, "sound decode failed");
                 return;
             }
         };
         if self.output.is_none() {
-            match OutputQueue::new() {
-                Ok(queue) => self.output = Some(queue),
+            match OutputUnit::new() {
+                Ok(unit) => self.output = Some(unit),
                 Err(err) => {
-                    warn!(err = %err, "ui audio queue init failed");
+                    warn!(err = %err, "audio unit init failed");
                     return;
                 }
             }
@@ -599,65 +916,155 @@ impl UiSoundWorker {
         if let Some(output) = self.output.as_mut() {
             if let Err(first_err) = output.trigger(Arc::clone(&pcm)) {
                 self.output = None;
-                match OutputQueue::new().and_then(|mut queue| {
-                    queue.trigger(pcm)?;
-                    Ok(queue)
+                match OutputUnit::new().and_then(|mut unit| {
+                    unit.trigger(pcm)?;
+                    Ok(unit)
                 }) {
-                    Ok(queue) => self.output = Some(queue),
+                    Ok(unit) => self.output = Some(unit),
                     Err(err) => {
-                        warn!(first_err = %first_err, err = %err, "ui audio playback failed");
+                        warn!(first_err = %first_err, err = %err, "audio playback failed");
                     }
                 }
             }
         }
     }
 
-    fn is_running(&self) -> bool {
-        self.output.as_ref().is_some_and(OutputQueue::is_running)
+    fn handle_reset(&mut self) {
+        self.output = None;
+        self.custom_cache.clear();
     }
 
-    fn stop_if_idle(&mut self) {
+    fn is_running(&self) -> bool {
+        self.output.as_ref().is_some_and(OutputUnit::is_running)
+    }
+
+    fn poll_idle(&mut self) {
         if let Some(output) = self.output.as_mut() {
-            output.stop_if_idle();
+            if output.stop_if_idle() {
+                self.output = None;
+            }
+        }
+        if !self.is_running() && OUTPUT_DEVICE_CHANGED.swap(false, Ordering::AcqRel) {
+            self.output = None;
         }
     }
 }
 
-fn worker_sender() -> &'static SyncSender<Option<PathBuf>> {
-    static SENDER: OnceLock<SyncSender<Option<PathBuf>>> = OnceLock::new();
+fn worker_sender() -> &'static SyncSender<WorkerCommand> {
+    static SENDER: OnceLock<SyncSender<WorkerCommand>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Option<PathBuf>>(4);
-        let _ = std::thread::Builder::new()
-            .name("nerdr-ui-sound".into())
+        register_default_output_listener();
+        let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(16);
+        if let Err(err) = std::thread::Builder::new()
+            .name("nerdr-sound".into())
             .spawn(move || {
-                let mut worker = UiSoundWorker::new();
+                let mut worker = SoundWorker::new();
                 loop {
-                    let message = if worker.is_running() {
+                    let first = if worker.is_running() {
                         match rx.recv_timeout(WORKER_IDLE_POLL) {
-                            Ok(path) => Some(path),
+                            Ok(cmd) => cmd,
                             Err(RecvTimeoutError::Timeout) => {
-                                worker.stop_if_idle();
+                                worker.poll_idle();
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
                     } else {
                         match rx.recv() {
-                            Ok(path) => Some(path),
+                            Ok(cmd) => cmd,
                             Err(_) => break,
                         }
                     };
-                    if let Some(custom_path) = message {
-                        worker.handle_trigger(custom_path);
+
+                    let mut batch = vec![first];
+                    while let Ok(next) = rx.try_recv() {
+                        batch.push(next);
+                    }
+
+                    let mut latest_ui: Option<(BuiltinSound, Option<PathBuf>, Instant)> = None;
+                    for cmd in batch {
+                        match cmd {
+                            WorkerCommand::Warmup { custom_paths } => {
+                                worker.handle_warmup(custom_paths);
+                            }
+                            WorkerCommand::ResetOutput => {
+                                worker.handle_reset();
+                            }
+                            WorkerCommand::Play {
+                                builtin,
+                                custom_path,
+                                triggered_at,
+                                drop_if_stale: true,
+                            } => {
+                                latest_ui = Some((builtin, custom_path, triggered_at));
+                            }
+                            WorkerCommand::Play {
+                                builtin,
+                                custom_path,
+                                triggered_at,
+                                drop_if_stale: false,
+                            } => {
+                                worker.handle_play(builtin, custom_path, triggered_at, false);
+                            }
+                        }
+                    }
+                    if let Some((builtin, custom_path, triggered_at)) = latest_ui {
+                        worker.handle_play(builtin, custom_path, triggered_at, true);
                     }
                 }
-            });
+            })
+        {
+            warn!(err = %err, "failed to spawn macOS audio worker thread");
+        }
         tx
     })
 }
 
-pub(super) fn play_ui_click(custom_path: Option<PathBuf>) {
-    let _ = worker_sender().try_send(custom_path);
+pub(super) fn warmup(config: &crate::config::SoundConfig) {
+    let mut custom_paths = Vec::new();
+    for path in [
+        config.ui_path(),
+        config.path_for(Sound::Done),
+        config.path_for(Sound::Request),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !custom_paths.contains(&path) {
+            custom_paths.push(path);
+        }
+    }
+    let _ = worker_sender().try_send(WorkerCommand::Warmup { custom_paths });
+}
+
+pub(super) fn play_ui_sound(sound: UiSound, custom_path: Option<PathBuf>) {
+    let _ = worker_sender().try_send(WorkerCommand::Play {
+        builtin: BuiltinSound::from_ui(sound),
+        custom_path,
+        triggered_at: Instant::now(),
+        drop_if_stale: true,
+    });
+}
+
+pub(super) fn play_notification(sound: Sound, custom_path: Option<PathBuf>) {
+    let _ = worker_sender().try_send(WorkerCommand::Play {
+        builtin: BuiltinSound::from_notification(sound),
+        custom_path,
+        triggered_at: Instant::now(),
+        drop_if_stale: false,
+    });
+}
+
+pub(super) fn on_host_resume() {
+    let _ = worker_sender().try_send(WorkerCommand::ResetOutput);
+}
+
+pub(super) fn on_config_reloaded(config: &crate::config::SoundConfig) {
+    if config.ui_enabled || config.enabled {
+        warmup(config);
+    } else {
+        let _ = worker_sender().try_send(WorkerCommand::ResetOutput);
+    }
 }
 
 #[cfg(test)]
@@ -666,9 +1073,11 @@ mod tests {
 
     #[test]
     fn decodes_embedded_ui_click_mp3() {
-        let pcm = decode_mp3_bytes(SOUND_UI_CLICK).expect("embedded crystal resonance mp3 decodes");
-        assert!(pcm.len() > 48_000);
-        assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
+        for sound in [UiSound::Navigation, UiSound::Button] {
+            let pcm = decode_mp3_bytes(sound.bytes()).expect("embedded ui sound mp3 decodes");
+            assert!(pcm.len() > 48_000);
+            assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
+        }
     }
 
     #[test]

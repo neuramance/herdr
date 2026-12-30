@@ -130,7 +130,19 @@ impl ClientShellState {
         }
         outcome.repaint |= self.clear_link_hover();
         let explicit = self.explicit_link_regions(&target);
-        let resolved = explicit.is_some();
+        let cell_is_blank = explicit.is_none()
+            && self.pane_surface.as_ref().is_some_and(|surface| {
+                let x = usize::from(target.source_rect.x.saturating_add(target.col));
+                let y = usize::from(target.source_rect.y.saturating_add(target.row));
+                let idx = y
+                    .saturating_mul(usize::from(surface.frame.width))
+                    .saturating_add(x);
+                surface.frame.cells.get(idx).is_some_and(|cell| {
+                    cell.hyperlink.is_none()
+                        && (cell.symbol.is_empty() || cell.symbol.chars().all(char::is_whitespace))
+                })
+            });
+        let resolved = explicit.is_some() || cell_is_blank;
         let regions = explicit.unwrap_or_default();
         outcome.repaint |= !regions.is_empty();
         self.link_hover = Some(LinkHover {

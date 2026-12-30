@@ -7,11 +7,16 @@
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(not(target_os = "macos"))]
 use std::io::Write;
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::io::{Read, Result as IoResult};
+#[cfg(any(not(target_os = "macos"), test))]
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::process::Command;
+#[cfg(not(target_os = "macos"))]
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc::{self, SyncSender};
@@ -22,6 +27,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(not(target_os = "macos"))]
 use tracing::warn;
 
 const DISABLE_SOUND_ENV: &str = "HERDR_DISABLE_SOUND";
@@ -31,14 +37,43 @@ const WINDOWS_SOUND_PATH_ENV: &str = "HERDR_SOUND_PATH";
 #[cfg(not(any(windows, target_os = "macos")))]
 const AUDIO_PLAYER_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(not(any(windows, target_os = "macos")))]
-const AUDIO_PLAYER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const AUDIO_PLAYER_POLL_MAX: Duration = Duration::from_millis(25);
+#[cfg(not(any(windows, target_os = "macos")))]
+const LINUX_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(60);
 
+#[cfg(any(not(target_os = "macos"), test))]
 static SOUND_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(not(target_os = "macos"), test))]
+static PROCESS_SOUND_NONCE: OnceLock<u64> = OnceLock::new();
 static LAST_UI_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 static UI_CLICK_EPOCH: OnceLock<Instant> = OnceLock::new();
-static SOUND_DONE: &[u8] = include_bytes!("../assets/sounds/done.mp3");
-static SOUND_REQUEST: &[u8] = include_bytes!("../assets/sounds/request.mp3");
+pub(crate) static SOUND_DONE: &[u8] = include_bytes!("../assets/sounds/done.mp3");
+pub(crate) static SOUND_REQUEST: &[u8] = include_bytes!("../assets/sounds/request.mp3");
 static SOUND_UI_CLICK: &[u8] = include_bytes!("../assets/sounds/ui_click.mp3");
+static SOUND_UI_BUTTON: &[u8] = include_bytes!("../assets/sounds/ui_button.mp3");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiSound {
+    Navigation,
+    Button,
+}
+
+impl UiSound {
+    pub(crate) fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Navigation => SOUND_UI_CLICK,
+            Self::Button => SOUND_UI_BUTTON,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Navigation => 0,
+            Self::Button => 1,
+        }
+    }
+}
 
 /// Which notification sound to play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +84,37 @@ pub enum Sound {
     Request,
 }
 
+pub fn warmup(config: &crate::config::SoundConfig) {
+    #[cfg(target_os = "macos")]
+    if !sound_playback_disabled_by_env() && (config.ui_enabled || config.enabled) {
+        macos::warmup(config);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = config;
+}
+
+pub fn on_host_resume() {
+    #[cfg(target_os = "macos")]
+    {
+        if !sound_playback_disabled_by_env() {
+            macos::on_host_resume();
+        }
+    }
+}
+
+pub fn on_config_reloaded(config: &crate::config::SoundConfig) {
+    #[cfg(target_os = "macos")]
+    {
+        if !sound_playback_disabled_by_env() {
+            macos::on_config_reloaded(config);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = config;
+    }
+}
+
 /// Play a notification sound in a background thread.
 /// Silently does nothing if no audio player is available.
 pub fn play(sound: Sound, config: &crate::config::SoundConfig) {
@@ -57,28 +123,17 @@ pub fn play(sound: Sound, config: &crate::config::SoundConfig) {
     }
 
     let custom_path = config.path_for(sound);
-    std::thread::spawn(move || {
-        if let Some(path) = custom_path {
-            match play_file(&path) {
-                Ok(()) => return,
-                Err(err) => {
-                    warn!(path = %path.display(), sound = ?sound, err = %err, "custom sound playback failed, falling back to built-in sound")
-                }
-            }
-        }
-
-        let data = match sound {
-            Sound::Done => SOUND_DONE,
-            Sound::Request => SOUND_REQUEST,
-        };
-
-        if let Err(err) = play_bytes(data) {
-            warn!(sound = ?sound, err = %err, "sound playback failed");
-        }
-    });
+    #[cfg(target_os = "macos")]
+    {
+        macos::play_notification(sound, custom_path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = notification_worker().try_send((sound, custom_path));
+    }
 }
 
-pub fn play_ui_click(config: &crate::config::SoundConfig) {
+pub fn play_ui_sound(sound: UiSound, config: &crate::config::SoundConfig) {
     if !config.ui_enabled || sound_playback_disabled_by_env() {
         return;
     }
@@ -88,11 +143,11 @@ pub fn play_ui_click(config: &crate::config::SoundConfig) {
     let custom_path = config.ui_path();
     #[cfg(target_os = "macos")]
     {
-        macos::play_ui_click(custom_path);
+        macos::play_ui_sound(sound, custom_path);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = ui_click_worker().try_send(custom_path);
+        let _ = ui_click_worker().try_send((sound, custom_path));
     }
 }
 
@@ -120,41 +175,107 @@ fn claim_ui_click_slot_at(last_ms: &AtomicU64, now_ms: u64) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cached_ui_click_path() -> Result<PathBuf, String> {
-    static CACHED: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-    let cache = CACHED.get_or_init(|| Mutex::new(None));
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cached_ui_sound_path(sound: UiSound) -> Result<PathBuf, String> {
+    static CACHED: OnceLock<Mutex<[Option<PathBuf>; 2]>> = OnceLock::new();
+    let cache = CACHED.get_or_init(|| Mutex::new([None, None]));
     let mut guard = cache
         .lock()
         .map_err(|_| "ui sound cache mutex poisoned".to_owned())?;
-    if let Some(path) = guard.as_ref() {
-        if path
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() == SOUND_UI_CLICK.len() as u64)
-        {
+    let data = sound.bytes();
+    let slot = &mut guard[sound.index()];
+    if let Some(path) = slot.as_ref() {
+        if path.is_file() {
             return Ok(path.clone());
         }
     }
-    let path = temp_sound_path();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(SOUND_UI_CLICK).map_err(|e| e.to_string())?;
-    drop(file);
-    *guard = Some(path.clone());
+    let path = std::env::temp_dir().join(format!(
+        "herdr-ui-{}-{}-{:016x}.mp3",
+        sound.index(),
+        data.len(),
+        fnv1a_64(data)
+    ));
+    if !path
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == data.len() as u64)
+    {
+        let tmp = temp_sound_path();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(data).map_err(|e| e.to_string())?;
+        drop(file);
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            if !path
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() == data.len() as u64)
+            {
+                return Err(err.to_string());
+            }
+        }
+    }
+    *slot = Some(path.clone());
     Ok(path)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ui_click_worker() -> &'static SyncSender<Option<PathBuf>> {
-    static SENDER: OnceLock<SyncSender<Option<PathBuf>>> = OnceLock::new();
+fn notification_worker() -> &'static SyncSender<(Sound, Option<PathBuf>)> {
+    static SENDER: OnceLock<SyncSender<(Sound, Option<PathBuf>)>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Option<PathBuf>>(1);
-        let _ = std::thread::Builder::new()
+        let (tx, rx) = mpsc::sync_channel::<(Sound, Option<PathBuf>)>(8);
+        if let Err(err) = std::thread::Builder::new()
+            .name("nerdr-sound-notify".into())
+            .spawn(move || {
+                while let Ok((sound, custom_path)) = rx.recv() {
+                    if let Some(path) = custom_path {
+                        match play_file(&path) {
+                            Ok(()) => continue,
+                            Err(err) => {
+                                warn!(path = %path.display(), sound = ?sound, err = %err, "custom sound playback failed, falling back to built-in sound");
+                            }
+                        }
+                    }
+                    let data = match sound {
+                        Sound::Done => SOUND_DONE,
+                        Sound::Request => SOUND_REQUEST,
+                    };
+                    if let Err(err) = play_bytes(data) {
+                        warn!(sound = ?sound, err = %err, "sound playback failed");
+                    }
+                }
+            })
+        {
+            warn!(err = %err, "failed to spawn notification sound worker");
+        }
+        tx
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ui_click_worker() -> &'static SyncSender<(UiSound, Option<PathBuf>)> {
+    static SENDER: OnceLock<SyncSender<(UiSound, Option<PathBuf>)>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(UiSound, Option<PathBuf>)>(2);
+        if let Err(err) = std::thread::Builder::new()
             .name("nerdr-ui-sound".into())
             .spawn(move || {
-                while let Ok(custom_path) = rx.recv() {
+                while let Ok(mut pending) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        pending = newer;
+                    }
+                    let (sound, custom_path) = pending;
                     if let Some(path) = custom_path {
                         match play_file(&path) {
                             Ok(()) => continue,
@@ -163,22 +284,38 @@ fn ui_click_worker() -> &'static SyncSender<Option<PathBuf>> {
                             }
                         }
                     }
-                    match cached_ui_click_path().and_then(|path| play_file(&path)) {
+                    match cached_ui_sound_path(sound).and_then(|path| play_file(&path)) {
                         Ok(()) => {}
                         Err(err) => {
-                            warn!(err = %err, "ui sound playback failed");
+                            if !err.is_empty() {
+                                warn!(err = %err, "ui sound playback failed");
+                            }
                         }
                     }
                 }
-            });
+            })
+        {
+            warn!(err = %err, "failed to spawn ui sound worker");
+        }
         tx
     })
 }
 
 fn sound_playback_disabled_by_env() -> bool {
-    std::env::var_os(DISABLE_SOUND_ENV).is_some() || std::env::var_os("NEXTEST").is_some()
+    #[cfg(test)]
+    {
+        std::env::var_os(DISABLE_SOUND_ENV).is_some() || std::env::var_os("NEXTEST").is_some()
+    }
+    #[cfg(not(test))]
+    {
+        static DISABLED: OnceLock<bool> = OnceLock::new();
+        *DISABLED.get_or_init(|| {
+            std::env::var_os(DISABLE_SOUND_ENV).is_some() || std::env::var_os("NEXTEST").is_some()
+        })
+    }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn play_file(path: &Path) -> Result<(), String> {
     match run_player(path) {
         Ok(output) if output.status.success() => Ok(()),
@@ -187,6 +324,7 @@ fn play_file(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn play_bytes(data: &[u8]) -> Result<(), String> {
     // Write to a temp file because the supported audio players need a file path.
     let tmp = temp_sound_path();
@@ -205,6 +343,7 @@ fn play_bytes(data: &[u8]) -> Result<(), String> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn playback_error(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
@@ -215,22 +354,24 @@ fn playback_error(output: &Output) -> String {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn temp_sound_path() -> PathBuf {
+    let nonce = *PROCESS_SOUND_NONCE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+            ^ (u64::from(std::process::id()) << 32)
+    });
     let id = SOUND_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("herdr-sound-{}-{id}.mp3", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "herdr-sound-{}-{nonce:x}-{id}.mp3",
+        std::process::id()
+    ))
 }
 
 #[cfg(windows)]
 fn run_player(path: &Path) -> Result<Output, String> {
     run_windows_player(path)
-}
-
-#[cfg(target_os = "macos")]
-fn run_player(path: &Path) -> Result<Output, String> {
-    Command::new("afplay")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("no audio player available: {e}"))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -343,6 +484,7 @@ impl AudioPlayer {
         let stdout_reader = read_output(stdout);
         let stderr_reader = read_output(stderr);
         let deadline = Instant::now() + timeout;
+        let mut poll_delay = Duration::from_millis(1);
 
         loop {
             match child.try_wait() {
@@ -374,7 +516,8 @@ impl AudioPlayer {
                 ));
             }
 
-            std::thread::sleep((deadline - now).min(AUDIO_PLAYER_POLL_INTERVAL));
+            std::thread::sleep((deadline - now).min(poll_delay));
+            poll_delay = (poll_delay * 2).min(AUDIO_PLAYER_POLL_MAX);
         }
     }
 }
@@ -443,17 +586,63 @@ fn linux_audio_players() -> &'static [AudioPlayer] {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn run_linux_player(path: &Path) -> Result<Output, String> {
-    let mut errors = Vec::new();
+enum LinuxAudioBackend {
+    Unknown,
+    Working(AudioPlayer),
+    Unavailable { retry_after: Instant },
+}
 
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_remote_headless_ssh() -> bool {
+    let is_ssh =
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+    let has_remote_audio =
+        std::env::var_os("PULSE_SERVER").is_some() || std::env::var_os("PIPEWIRE_REMOTE").is_some();
+    is_ssh && !has_remote_audio
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn run_linux_player(path: &Path) -> Result<Output, String> {
+    if is_remote_headless_ssh() {
+        return Err(String::new());
+    }
+    static BACKEND: OnceLock<Mutex<LinuxAudioBackend>> = OnceLock::new();
+    let lock = BACKEND.get_or_init(|| Mutex::new(LinuxAudioBackend::Unknown));
+    let cached = {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            LinuxAudioBackend::Working(player) => Some(player),
+            LinuxAudioBackend::Unavailable { retry_after } if Instant::now() < retry_after => {
+                return Err(String::new());
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(player) = cached {
+        if let Ok(output) = player.output(path) {
+            if output.status.success() {
+                return Ok(output);
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
     for player in linux_audio_players() {
         match player.output(path) {
-            Ok(output) if output.status.success() => return Ok(output),
+            Ok(output) if output.status.success() => {
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                    LinuxAudioBackend::Working(*player);
+                return Ok(output);
+            }
             Ok(output) => errors.push(player_error(*player, &output)),
             Err(err) => errors.push(format!("{} failed: {err}", player.program)),
         }
     }
 
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = LinuxAudioBackend::Unavailable {
+        retry_after: Instant::now() + LINUX_UNAVAILABLE_BACKOFF,
+    };
     Err(format!(
         "no mp3-capable audio player available: {}",
         errors.join("; ")
@@ -483,11 +672,12 @@ mod tests {
 
     #[test]
     fn ui_click_sound_asset_is_embedded_mp3() {
-        assert!(SOUND_UI_CLICK.len() > 16_384);
-        assert!(
-            SOUND_UI_CLICK.starts_with(b"ID3")
-                || (SOUND_UI_CLICK[0] == 0xff && (SOUND_UI_CLICK[1] & 0xe0) == 0xe0)
-        );
+        for sound in [UiSound::Navigation, UiSound::Button] {
+            let bytes = sound.bytes();
+            assert!(bytes.len() > 16_384);
+            assert!(bytes.starts_with(b"ID3") || (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0));
+        }
+        assert_ne!(UiSound::Navigation.bytes(), UiSound::Button.bytes());
     }
 
     #[test]

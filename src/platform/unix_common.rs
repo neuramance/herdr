@@ -198,8 +198,7 @@ pub(crate) fn wait_client_stream_readable(
         events: libc::POLLIN,
         revents: 0,
     };
-    // Bound cancellation latency without polling idle connections hundreds of times per second.
-    let wait_ms = timeout.as_millis().clamp(1, 100) as i32;
+    let wait_ms = timeout.as_millis().clamp(1, 2000) as i32;
     let result = unsafe { libc::poll(&mut descriptor, 1, wait_ms) };
     if result < 0 {
         let error = std::io::Error::last_os_error();

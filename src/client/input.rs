@@ -106,11 +106,14 @@ fn unix_stdin_reader_loop(
     let mut pending_palette = Vec::new();
     let mut pending_mode = None;
     let mut last_geometry = None;
+    let mut last_geometry_gen = 0u64;
     let mut direct_filter = super::direct_graphics::InputFilter::default();
 
     if !initial_host_input.is_empty() {
         let sgr_pixels = host_sgr_pixels_active.load(Ordering::Acquire);
         if sgr_pixels {
+            last_geometry_gen =
+                super::terminal_geometry::GEOMETRY_GENERATION.load(Ordering::Acquire);
             last_geometry = crate::input::mouse::HostGeometry::current();
         }
         let chunks = framer.push(&initial_host_input);
@@ -188,10 +191,15 @@ fn unix_stdin_reader_loop(
                 let sgr_pixels = *pending_mode
                     .get_or_insert_with(|| host_sgr_pixels_active.load(Ordering::Acquire));
                 if sgr_pixels {
-                    last_geometry = retain_geometry(
-                        last_geometry,
-                        crate::input::mouse::HostGeometry::current(),
-                    );
+                    let current_gen =
+                        super::terminal_geometry::GEOMETRY_GENERATION.load(Ordering::Acquire);
+                    if last_geometry.is_none() || current_gen != last_geometry_gen {
+                        last_geometry = retain_geometry(
+                            last_geometry,
+                            crate::input::mouse::HostGeometry::current(),
+                        );
+                        last_geometry_gen = current_gen;
+                    }
                 }
                 let filtered = filter_direct_input(
                     &scratch[..n],

@@ -9,6 +9,7 @@ pub(super) struct ClientLoopConfig {
     pub(super) pixel_geometry_enabled: bool,
     pub(super) pixel_geometry_fallback: bool,
     pub(super) mouse_capture_active: bool,
+    pub(super) hot_reload_resume: bool,
     pub(super) host_escape_disambiguation_active: bool,
     pub(super) host_sgr_pixel_mouse: Option<bool>,
     pub(super) initial_host_input: Vec<u8>,
