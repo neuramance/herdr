@@ -19,6 +19,8 @@ pub struct SoundConfig {
     /// Optional mp3 file path for "request" notifications.
     /// Relative paths are resolved from the config file's directory.
     pub request_path: Option<PathBuf>,
+    pub ui_enabled: bool,
+    pub ui_path: Option<PathBuf>,
     pub agents: AgentSoundOverrides,
 }
 
@@ -76,12 +78,17 @@ impl SoundConfig {
         Some(resolve_config_relative_path(path))
     }
 
+    pub fn ui_path(&self) -> Option<PathBuf> {
+        self.ui_path.as_deref().map(resolve_config_relative_path)
+    }
+
     pub fn diagnostics(&self) -> Vec<String> {
         let mut diagnostics = Vec::new();
         for (field, path) in [
             ("ui.sound.path", self.path.as_ref()),
             ("ui.sound.done_path", self.done_path.as_ref()),
             ("ui.sound.request_path", self.request_path.as_ref()),
+            ("ui.sound.ui_path", self.ui_path.as_ref()),
         ] {
             let Some(path) = path else {
                 continue;
@@ -158,6 +165,8 @@ impl Default for SoundConfig {
             path: None,
             done_path: None,
             request_path: None,
+            ui_enabled: true,
+            ui_path: None,
             agents: AgentSoundOverrides::default(),
         }
     }
@@ -290,6 +299,58 @@ path = "sounds/notification.wav"
         let diagnostics = config.collect_diagnostics();
         assert!(diagnostics.iter().any(|diag| {
             diag.contains("ui.sound.path") && diag.contains("expected an mp3 file")
+        }));
+    }
+
+    #[test]
+    fn ui_sound_config_is_independent_of_agent_sound_path() {
+        let defaults = Config::default();
+        assert!(defaults.ui.sound.ui_enabled);
+        assert_eq!(defaults.ui.sound.ui_path(), None);
+
+        let config: Config = toml::from_str(
+            r#"
+[ui.sound]
+enabled = false
+path = "sounds/agent.mp3"
+ui_enabled = true
+ui_path = "sounds/click.mp3"
+"#,
+        )
+        .unwrap();
+        let config_root = config_path().parent().unwrap().to_path_buf();
+        assert!(!config.ui.sound.enabled);
+        assert!(config.ui.sound.ui_enabled);
+        assert_eq!(
+            config.ui.sound.ui_path(),
+            Some(config_root.join("sounds/click.mp3"))
+        );
+
+        let fallback: Config = toml::from_str(
+            r#"
+[ui.sound]
+path = "sounds/agent.mp3"
+ui_enabled = false
+"#,
+        )
+        .unwrap();
+        assert!(!fallback.ui.sound.ui_enabled);
+        assert_eq!(fallback.ui.sound.ui_path(), None);
+    }
+
+    #[test]
+    fn invalid_ui_sound_path_produces_diagnostic() {
+        let config: Config = toml::from_str(
+            r#"
+[ui.sound]
+ui_path = "sounds/click.wav"
+"#,
+        )
+        .unwrap();
+
+        let diagnostics = config.collect_diagnostics();
+        assert!(diagnostics.iter().any(|diag| {
+            diag.contains("ui.sound.ui_path") && diag.contains("expected an mp3 file")
         }));
     }
 }

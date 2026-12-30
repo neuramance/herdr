@@ -191,6 +191,7 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         };
+        outcome.play_ui_sound = true;
         match menu.target {
             ClientContextMenuTarget::Workspace {
                 workspace_id,

@@ -960,6 +960,7 @@ impl ClientShellState {
                 self.pending_workspace_highlight = None;
                 self.mode = ClientShellMode::Navigate;
                 self.navigate_workspace_id = self.focused_navigation_target();
+                outcome.play_ui_sound = true;
                 outcome.repaint = true;
                 return true;
             }
@@ -987,6 +988,7 @@ impl ClientShellState {
         if super::contains(self.hits.mobile_close, point) {
             self.mode = ClientShellMode::Terminal;
             self.navigate_workspace_id = None;
+            outcome.play_ui_sound = true;
             outcome.repaint = true;
             return true;
         }
@@ -1011,6 +1013,7 @@ impl ClientShellState {
             }
             Some(ClientMobileTarget::NewWorkspace) => {
                 self.mobile_switcher_suspended = true;
+                outcome.play_ui_sound = true;
                 self.record_binding(
                     crate::input::KeybindMatch::Action(crate::input::KeybindAction::NewWorkspace),
                     outcome,
@@ -1057,6 +1060,7 @@ impl ClientShellState {
             }
             Some(ClientMobileTarget::NewTab) => {
                 self.mobile_switcher_suspended = true;
+                outcome.play_ui_sound = true;
                 self.record_binding(
                     crate::input::KeybindMatch::Action(crate::input::KeybindAction::NewTab),
                     outcome,

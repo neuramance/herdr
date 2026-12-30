@@ -296,6 +296,7 @@ impl ClientShellState {
         outcome
             .actions
             .push(ClientShellAction::ClipboardWrite(hit.text.into_bytes()));
+        outcome.play_ui_sound = true;
         outcome.repaint = true;
         true
     }

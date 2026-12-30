@@ -1,6 +1,15 @@
 use super::*;
 
 impl ClientShellState {
+    pub(super) fn is_tab_switch(&self, endpoint_id: &ClientEndpointId, tab_id: &str) -> bool {
+        endpoint_id != &self.active_endpoint_id
+            || self
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.focused_tab_id.as_deref())
+                != Some(tab_id)
+    }
+
     pub(super) fn record_binding(
         &mut self,
         binding: crate::input::KeybindMatch,
@@ -15,6 +24,7 @@ impl ClientShellState {
                 self.sidebar_collapsed_manual = true;
                 self.reveal_navigation_workspace = true;
                 self.invalidate_pane_surface();
+                outcome.play_ui_sound = true;
                 outcome.repaint = true;
                 outcome.resize = true;
                 self.persist_chrome_preferences(outcome);
@@ -173,7 +183,19 @@ impl ClientShellState {
                     return;
                 }
                 if let Some(method) = self.endpoint_method_for_action(action) {
-                    self.push_endpoint_method(method, outcome);
+                    let switches_tab = matches!(
+                        &method,
+                        crate::api::schema::Method::TabFocus(target)
+                            if self.is_tab_switch(&self.active_endpoint_id, &target.tab_id)
+                    );
+                    if self.push_endpoint_method_with_kind(
+                        method,
+                        PendingEndpointKind::Generic,
+                        outcome,
+                    ) && switches_tab
+                    {
+                        outcome.play_ui_sound = true;
+                    }
                     return;
                 }
                 outcome.actions.push(ClientShellAction::Keybind(action));

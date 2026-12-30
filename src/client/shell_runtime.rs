@@ -752,6 +752,9 @@ pub(super) fn finish_client_shell_input(
     scheduled_activation: &mut Option<ClientLoopEvent>,
 ) -> Result<bool, ClientError> {
     apply_client_shell_input_source_changes(state, prefix_input_source);
+    if outcome.play_ui_sound && state.sound_config.ui_enabled {
+        crate::sound::play_ui_click(&state.sound_config);
+    }
     if outcome.detach {
         let _ = write_to_server(endpoints, &ClientMessage::Detach);
         return Ok(true);

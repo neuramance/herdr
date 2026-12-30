@@ -587,3 +587,141 @@ fn compose_buffer_reuse_clears_mode_bar_bold_and_uncovered_chrome() {
         );
     }
 }
+
+#[test]
+fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let click = |state: &mut ClientShellState, rect: Rect| -> ClientShellInput {
+        assert!(!rect.is_empty(), "expected non-empty hit rect");
+        let down =
+            state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::empty(),
+            })]);
+        let up =
+            state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::empty(),
+            })]);
+        ClientShellInput {
+            play_ui_sound: down.play_ui_sound || up.play_ui_sound,
+            repaint: down.repaint || up.repaint,
+            resize: down.resize || up.resize,
+            ..ClientShellInput::default()
+        }
+    };
+
+    let mut config = Config::default();
+    config.ui.new_tab_button = true;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    let mut snap = snapshot();
+    snap.tabs.push(ClientShellTab {
+        tab_id: "tab_2".into(),
+        workspace_id: "ws_1".into(),
+        number: 2,
+        label: "2".into(),
+        custom_label: false,
+        zoomed: false,
+        focused: false,
+        agent_status: AgentStatus::Idle,
+    });
+    state.enable_i9_metrics();
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(surface());
+    state.compose(120, 30).expect("initial compose");
+
+    let tab1_rect = state
+        .hits
+        .tabs
+        .iter()
+        .find(|hit| hit.tab_id == "tab_1")
+        .unwrap()
+        .rect;
+    let tab2_rect = state
+        .hits
+        .tabs
+        .iter()
+        .find(|hit| hit.tab_id == "tab_2")
+        .unwrap()
+        .rect;
+    assert!(!click(&mut state, tab1_rect).play_ui_sound);
+    assert!(click(&mut state, tab2_rect).play_ui_sound);
+
+    let mut next_tab = ClientShellInput::default();
+    state.record_binding(
+        crate::input::KeybindMatch::Action(crate::input::KeybindAction::NextTab),
+        &mut next_tab,
+    );
+    assert!(next_tab.play_ui_sound);
+
+    let i9_toggle = state.hits.i9_metrics_toggle;
+    assert!(click(&mut state, i9_toggle).play_ui_sound);
+    state.compose(120, 30).expect("after i9 collapse");
+
+    let sort_toggle = state.hits.agent_sort_toggle;
+    assert!(click(&mut state, sort_toggle).play_ui_sound);
+    let agents_toggle = state.hits.agents_section_toggle;
+    assert!(click(&mut state, agents_toggle).play_ui_sound);
+    state.compose(120, 30).expect("after agents collapse");
+    let new_workspace = state.hits.new_workspace;
+    assert!(click(&mut state, new_workspace).play_ui_sound);
+    let new_tab = state.hits.new_tab;
+    assert!(click(&mut state, new_tab).play_ui_sound);
+    state.compose(120, 30).expect("new tab rename overlay");
+    let overlay_clear = state.hits.overlay_clear;
+    let overlay_cancel = state.hits.overlay_cancel;
+    assert!(click(&mut state, overlay_clear).play_ui_sound);
+    assert!(click(&mut state, overlay_cancel).play_ui_sound);
+    state.compose(120, 30).expect("rename overlay closed");
+
+    let new_tab = state.hits.new_tab;
+    assert!(click(&mut state, new_tab).play_ui_sound);
+    state
+        .compose(120, 30)
+        .expect("new tab rename overlay reopened");
+    assert!(!click(&mut state, Rect::new(0, 0, 1, 1)).play_ui_sound);
+    state.compose(120, 30).expect("backdrop dismissed overlay");
+
+    let global_launcher = state.hits.global_launcher;
+    assert!(click(&mut state, global_launcher).play_ui_sound);
+    state.compose(120, 30).expect("global menu open");
+    assert!(click(&mut state, global_launcher).play_ui_sound);
+    state.compose(120, 30).expect("global menu closed");
+    let sidebar_toggle = state.hits.sidebar_toggle;
+    assert!(click(&mut state, sidebar_toggle).play_ui_sound);
+    state.compose(120, 30).expect("sidebar collapsed");
+    let collapsed_toggle = state.hits.sidebar_toggle;
+    assert!(click(&mut state, collapsed_toggle).play_ui_sound);
+    state.set_pane_surface(surface());
+    state.compose(120, 30).expect("sidebar expanded");
+
+    let pane_rect = state.hits.panes[0].inner_rect;
+    assert!(!click(&mut state, pane_rect).play_ui_sound);
+
+    let copy_rect = Rect::new(pane_rect.x, pane_rect.y, 6, 1);
+    state.hits.copy_buttons.push(CopyButtonHit {
+        pane_id: "pane_1".into(),
+        rect: copy_rect,
+        text: "echo hi".into(),
+    });
+    assert!(click(&mut state, copy_rect).play_ui_sound);
+
+    state.hits.tab_bar_scope_toggle = Rect::new(10, 0, 5, 1);
+    let scope_toggle = state.hits.tab_bar_scope_toggle;
+    assert!(click(&mut state, scope_toggle).play_ui_sound);
+
+    let mut single = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    single.set_snapshot(Box::new(snapshot()));
+    single.set_pane_surface(surface());
+    let mut single_next = ClientShellInput::default();
+    single.record_binding(
+        crate::input::KeybindMatch::Action(crate::input::KeybindAction::NextTab),
+        &mut single_next,
+    );
+    assert!(!single_next.play_ui_sound);
+}

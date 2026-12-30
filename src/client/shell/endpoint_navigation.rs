@@ -66,6 +66,7 @@ impl ClientShellState {
             if !self.collapsed_endpoints.remove(&endpoint_id) {
                 self.collapsed_endpoints.insert(endpoint_id.clone());
             }
+            outcome.play_ui_sound = true;
             outcome.repaint = true;
             if !collapse_toggle && endpoint_id.is_local() {
                 self.activate_endpoint(endpoint_id, outcome);
@@ -340,6 +341,10 @@ impl ClientShellState {
             self.select_unready_machine(&endpoint_id, outcome);
             return false;
         }
+        let switches_tab = matches!(
+            &target,
+            ClientEndpointFocusTarget::Tab(tab_id) if self.is_tab_switch(&endpoint_id, tab_id)
+        );
         // Local can still be displayed while a remote activation is pending.
         // Route explicit selections through the runtime so they can cancel that handoff.
         if endpoint_id == self.active_endpoint_id
@@ -366,12 +371,19 @@ impl ClientShellState {
                     })
                 }
             };
-            self.push_endpoint_method(method, outcome);
+            if self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome)
+                && switches_tab
+            {
+                outcome.play_ui_sound = true;
+            }
         } else {
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
                 endpoint_id,
                 target: Some(target),
             });
+            if switches_tab {
+                outcome.play_ui_sound = true;
+            }
         }
         true
     }

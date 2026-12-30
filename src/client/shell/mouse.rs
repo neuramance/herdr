@@ -474,6 +474,7 @@ impl ClientShellState {
             outcome.resize = true;
         }
         self.persist_chrome_preferences(outcome);
+        outcome.play_ui_sound = true;
         outcome.repaint = true;
     }
 
@@ -753,6 +754,7 @@ impl ClientShellState {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && super::contains(self.hits.overlay_primary, point)
             {
+                outcome.play_ui_sound = true;
                 self.complete_onboarding(outcome);
             }
             return;
@@ -765,6 +767,7 @@ impl ClientShellState {
                 MouseEventKind::Down(MouseButton::Left)
                     if super::contains(self.hits.overlay_primary, point) =>
                 {
+                    outcome.play_ui_sound = true;
                     self.dismiss_product_announcement(outcome);
                 }
                 MouseEventKind::Down(MouseButton::Left)
@@ -836,6 +839,7 @@ impl ClientShellState {
                 ));
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) if super::contains(close, point) => {
+                    outcome.play_ui_sound = true;
                     self.dismiss_release_notes(outcome);
                 }
                 MouseEventKind::Down(MouseButton::Left)
@@ -1058,6 +1062,7 @@ impl ClientShellState {
             && super::contains(self.hits.notification_toast, point)
         {
             self.visible_endpoint_notice = None;
+            outcome.play_ui_sound = true;
             outcome.repaint = true;
             return;
         }
@@ -1070,6 +1075,7 @@ impl ClientShellState {
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && super::contains(self.hits.notification_toast, point)
         {
+            outcome.play_ui_sound = true;
             self.focus_visible_notification(outcome);
             return;
         }
@@ -1469,6 +1475,7 @@ impl ClientShellState {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if super::contains(self.hits.global_launcher, point) {
                         self.toggle_global_menu();
+                        outcome.play_ui_sound = true;
                         outcome.repaint = true;
                     } else if let Some((_, index)) = row_hit {
                         self.activate_global_menu_item(index, outcome);
@@ -1549,6 +1556,7 @@ impl ClientShellState {
                             );
                         if !busy {
                             self.overlay = None;
+                            outcome.play_ui_sound = true;
                             outcome.repaint = true;
                         }
                     } else if super::contains(self.hits.worktree_search, point) {
@@ -1564,12 +1572,37 @@ impl ClientShellState {
                         .find(|(rect, _)| super::contains(*rect, point))
                         .copied()
                     {
+                        let opening = matches!(
+                            self.overlay,
+                            Some(ClientShellOverlay::WorktreeOpen(
+                                ClientWorktreeOpenOverlay { opening: true, .. }
+                            ))
+                        );
                         if let Some(ClientShellOverlay::WorktreeOpen(open)) = self.overlay.as_mut()
                         {
                             open.selected = index;
                         }
+                        if !opening {
+                            outcome.play_ui_sound = true;
+                        }
                         self.submit_worktree_open(outcome);
                     } else if super::contains(self.hits.overlay_primary, point) {
+                        let busy =
+                            matches!(
+                                self.overlay,
+                                Some(
+                                    ClientShellOverlay::WorktreeCreate(
+                                        ClientWorktreeCreateOverlay { creating: true, .. }
+                                    ) | ClientShellOverlay::WorktreeOpen(
+                                        ClientWorktreeOpenOverlay { opening: true, .. }
+                                    ) | ClientShellOverlay::WorktreeRemove(
+                                        ClientWorktreeRemoveOverlay { removing: true, .. }
+                                    )
+                                )
+                            );
+                        if !busy {
+                            outcome.play_ui_sound = true;
+                        }
                         match self.overlay.as_ref() {
                             Some(ClientShellOverlay::WorktreeCreate(_)) => {
                                 self.submit_worktree_create(outcome)
@@ -1597,6 +1630,7 @@ impl ClientShellState {
                     .find(|(rect, _)| super::contains(*rect, point))
                     .copied()
                 {
+                    outcome.play_ui_sound = true;
                     self.select_settings_section(section, outcome);
                 } else if let Some((_, index)) = self
                     .hits
@@ -1605,6 +1639,7 @@ impl ClientShellState {
                     .find(|(rect, _)| super::contains(*rect, point))
                     .copied()
                 {
+                    outcome.play_ui_sound = true;
                     self.select_settings_choice(index);
                     let immediate = matches!(
                         self.overlay,
@@ -1620,6 +1655,7 @@ impl ClientShellState {
                     }
                     outcome.repaint = true;
                 } else if super::contains(self.hits.overlay_primary, point) {
+                    outcome.play_ui_sound = true;
                     self.apply_settings_choice(outcome);
                 } else if super::contains(self.hits.overlay_cancel, point)
                     || !super::contains(self.hits.settings_popup, point)
@@ -1632,6 +1668,9 @@ impl ClientShellState {
                         }))
                     );
                     if !installing {
+                        if super::contains(self.hits.overlay_cancel, point) {
+                            outcome.play_ui_sound = true;
+                        }
                         self.cancel_settings_overlay();
                         outcome.repaint = true;
                     }
@@ -1684,6 +1723,7 @@ impl ClientShellState {
                             }
                         }
                     } else if super::contains(self.hits.overlay_cancel, point) {
+                        outcome.play_ui_sound = true;
                         let search_focused = matches!(
                             self.overlay,
                             Some(ClientShellOverlay::Help(ClientHelpOverlay {
@@ -1790,6 +1830,7 @@ impl ClientShellState {
                 return;
             }
             if super::contains(self.hits.overlay_primary, point) {
+                outcome.play_ui_sound = true;
                 match self.overlay.as_ref() {
                     Some(ClientShellOverlay::Rename(_)) => self.save_rename_overlay(outcome),
                     Some(ClientShellOverlay::ConfirmClose(_)) => {
@@ -1800,9 +1841,13 @@ impl ClientShellState {
             } else if super::contains(self.hits.overlay_clear, point) {
                 if let Some(ClientShellOverlay::Rename(rename)) = self.overlay.as_mut() {
                     rename.input.clear();
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                 }
             } else {
+                if super::contains(self.hits.overlay_cancel, point) {
+                    outcome.play_ui_sound = true;
+                }
                 self.overlay = None;
                 outcome.repaint = true;
             }
@@ -2019,6 +2064,7 @@ impl ClientShellState {
                     self.sidebar_collapsed = !self.sidebar_collapsed;
                     self.sidebar_collapsed_manual = true;
                     self.invalidate_pane_surface();
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                     outcome.resize = true;
                     self.persist_chrome_preferences(outcome);
@@ -2100,6 +2146,7 @@ impl ClientShellState {
                     self.i9_metrics_collapsed = !self.i9_metrics_collapsed;
                     self.i9_metrics_toggle_hovered = false;
                     self.persist_chrome_preferences(outcome);
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                     return;
                 }
@@ -2108,6 +2155,7 @@ impl ClientShellState {
                     self.agents_section_toggle_hovered = false;
                     self.agent_scroll = 0;
                     self.persist_chrome_preferences(outcome);
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                     return;
                 }
@@ -2124,6 +2172,7 @@ impl ClientShellState {
                     self.agent_panel_sort_manual = true;
                     self.agent_scroll = 0;
                     self.persist_chrome_preferences(outcome);
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                     return;
                 }
@@ -2136,10 +2185,12 @@ impl ClientShellState {
                 }
                 if super::contains(self.hits.global_launcher, point) {
                     self.toggle_global_menu();
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                     return;
                 }
                 if super::contains(self.hits.new_workspace, point) {
+                    outcome.play_ui_sound = true;
                     self.record_binding(
                         crate::input::KeybindMatch::Action(
                             crate::input::KeybindAction::NewWorkspace,
@@ -2149,6 +2200,7 @@ impl ClientShellState {
                     return;
                 }
                 if super::contains(self.hits.new_tab, point) {
+                    outcome.play_ui_sound = true;
                     self.record_binding(
                         crate::input::KeybindMatch::Action(crate::input::KeybindAction::NewTab),
                         outcome,
@@ -2156,16 +2208,24 @@ impl ClientShellState {
                     return;
                 }
                 if super::contains(self.hits.tab_scroll_left, point) {
-                    self.tab_scroll = self.tab_scroll.saturating_sub(1);
+                    let next = self.tab_scroll.saturating_sub(1);
+                    if next != self.tab_scroll {
+                        self.tab_scroll = next;
+                        outcome.play_ui_sound = true;
+                    }
                     outcome.repaint = true;
                     return;
                 }
                 if super::contains(self.hits.tab_scroll_right, point) {
                     let tab_count = self.visible_tab_count();
-                    self.tab_scroll = self
+                    let next = self
                         .tab_scroll
                         .saturating_add(1)
                         .min(tab_count.saturating_sub(1));
+                    if next != self.tab_scroll {
+                        self.tab_scroll = next;
+                        outcome.play_ui_sound = true;
+                    }
                     outcome.repaint = true;
                     return;
                 }
@@ -2175,6 +2235,7 @@ impl ClientShellState {
                 });
                 if let Some((endpoint_id, key)) = group_toggle {
                     self.toggle_collapsed_group(&endpoint_id, key);
+                    outcome.play_ui_sound = true;
                     outcome.repaint = true;
                     self.persist_chrome_preferences(outcome);
                     return;

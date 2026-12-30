@@ -4,18 +4,28 @@
 //! Uses afplay (macOS), Windows MediaPlayer, or decoder-capable Linux audio
 //! players — no Rust audio dependencies.
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 use std::io::Write;
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::io::{Read, Result as IoResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "macos"))]
+use std::sync::mpsc::{self, SyncSender};
+#[cfg(not(target_os = "macos"))]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 #[cfg(not(any(windows, target_os = "macos")))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 use tracing::warn;
 
 const DISABLE_SOUND_ENV: &str = "HERDR_DISABLE_SOUND";
+const UI_CLICK_MIN_INTERVAL_MS: u64 = 30;
 #[cfg(any(windows, test))]
 const WINDOWS_SOUND_PATH_ENV: &str = "HERDR_SOUND_PATH";
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -24,8 +34,11 @@ const AUDIO_PLAYER_TIMEOUT: Duration = Duration::from_secs(15);
 const AUDIO_PLAYER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 static SOUND_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static LAST_UI_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static UI_CLICK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static SOUND_DONE: &[u8] = include_bytes!("../assets/sounds/done.mp3");
 static SOUND_REQUEST: &[u8] = include_bytes!("../assets/sounds/request.mp3");
+static SOUND_UI_CLICK: &[u8] = include_bytes!("../assets/sounds/ui_click.mp3");
 
 /// Which notification sound to play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +76,103 @@ pub fn play(sound: Sound, config: &crate::config::SoundConfig) {
             warn!(sound = ?sound, err = %err, "sound playback failed");
         }
     });
+}
+
+pub fn play_ui_click(config: &crate::config::SoundConfig) {
+    if !config.ui_enabled || sound_playback_disabled_by_env() {
+        return;
+    }
+    if !claim_ui_click_slot(Instant::now()) {
+        return;
+    }
+    let custom_path = config.ui_path();
+    #[cfg(target_os = "macos")]
+    {
+        macos::play_ui_click(custom_path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ui_click_worker().try_send(custom_path);
+    }
+}
+
+fn claim_ui_click_slot(now: Instant) -> bool {
+    let epoch = *UI_CLICK_EPOCH.get_or_init(|| now);
+    let now_ms = now
+        .saturating_duration_since(epoch)
+        .as_millis()
+        .min(u128::from(u64::MAX - 1)) as u64
+        + 1;
+    claim_ui_click_slot_at(&LAST_UI_CLICK_MS, now_ms)
+}
+
+fn claim_ui_click_slot_at(last_ms: &AtomicU64, now_ms: u64) -> bool {
+    let mut prev = last_ms.load(Ordering::Relaxed);
+    loop {
+        if prev != 0 && now_ms.saturating_sub(prev) < UI_CLICK_MIN_INTERVAL_MS {
+            return false;
+        }
+        match last_ms.compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(current) => prev = current,
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cached_ui_click_path() -> Result<PathBuf, String> {
+    static CACHED: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let cache = CACHED.get_or_init(|| Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| "ui sound cache mutex poisoned".to_owned())?;
+    if let Some(path) = guard.as_ref() {
+        if path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == SOUND_UI_CLICK.len() as u64)
+        {
+            return Ok(path.clone());
+        }
+    }
+    let path = temp_sound_path();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(SOUND_UI_CLICK).map_err(|e| e.to_string())?;
+    drop(file);
+    *guard = Some(path.clone());
+    Ok(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ui_click_worker() -> &'static SyncSender<Option<PathBuf>> {
+    static SENDER: OnceLock<SyncSender<Option<PathBuf>>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Option<PathBuf>>(1);
+        let _ = std::thread::Builder::new()
+            .name("nerdr-ui-sound".into())
+            .spawn(move || {
+                while let Ok(custom_path) = rx.recv() {
+                    if let Some(path) = custom_path {
+                        match play_file(&path) {
+                            Ok(()) => continue,
+                            Err(err) => {
+                                warn!(path = %path.display(), err = %err, "custom ui sound playback failed, falling back to built-in sound");
+                            }
+                        }
+                    }
+                    match cached_ui_click_path().and_then(|path| play_file(&path)) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            warn!(err = %err, "ui sound playback failed");
+                        }
+                    }
+                }
+            });
+        tx
+    })
 }
 
 fn sound_playback_disabled_by_env() -> bool {
@@ -369,6 +479,24 @@ mod tests {
     #[test]
     fn temp_sound_paths_are_unique() {
         assert_ne!(temp_sound_path(), temp_sound_path());
+    }
+
+    #[test]
+    fn ui_click_sound_asset_is_embedded_mp3() {
+        assert!(SOUND_UI_CLICK.len() > 16_384);
+        assert!(
+            SOUND_UI_CLICK.starts_with(b"ID3")
+                || (SOUND_UI_CLICK[0] == 0xff && (SOUND_UI_CLICK[1] & 0xe0) == 0xe0)
+        );
+    }
+
+    #[test]
+    fn ui_click_slot_debounces_burst_triggers() {
+        let last = AtomicU64::new(0);
+        assert!(claim_ui_click_slot_at(&last, 1));
+        assert!(!claim_ui_click_slot_at(&last, 10));
+        assert!(!claim_ui_click_slot_at(&last, UI_CLICK_MIN_INTERVAL_MS));
+        assert!(claim_ui_click_slot_at(&last, 1 + UI_CLICK_MIN_INTERVAL_MS));
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]

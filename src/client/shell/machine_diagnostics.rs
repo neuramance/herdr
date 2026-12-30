@@ -221,11 +221,15 @@ impl ClientShellState {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
-        outcome.repaint |= match self.endpoint_status(&id) {
+        let acted = match self.endpoint_status(&id) {
             Some(ClientEndpointStatus::Disabled) => self.request_machine_connection(&id, true),
             Some(ClientEndpointStatus::Online) => self.request_machine_connection(&id, false),
             _ => self.retry_machine(&id),
         };
+        if acted {
+            outcome.play_ui_sound = true;
+            outcome.repaint = true;
+        }
         true
     }
 
