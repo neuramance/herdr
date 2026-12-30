@@ -61,6 +61,10 @@ fn is_ignored_string_intro(byte: u8) -> bool {
 }
 
 impl DefaultColorOscTracker {
+    pub(super) fn is_idle(&self) -> bool {
+        matches!(self.state, DefaultColorOscTrackerState::Ground)
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
         let mut saw_default_color_set = false;
         let mut cursor = 0;
@@ -167,6 +171,10 @@ pub(super) struct DefaultColorEventTracker {
 }
 
 impl DefaultColorEventTracker {
+    pub(super) fn is_idle(&self) -> bool {
+        matches!(self.state, DefaultColorOscTrackerState::Ground)
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) {
         let mut cursor = 0;
         while cursor < bytes.len() {
@@ -370,6 +378,10 @@ enum OscStreamState {
 impl OscStreamCollector {
     const MAX_BODY_BYTES: usize = 4096;
 
+    fn is_idle(&self) -> bool {
+        matches!(self.state, OscStreamState::Ground)
+    }
+
     fn observe(&mut self, bytes: &[u8], mut receive: impl FnMut(&[u8])) {
         let mut cursor = 0;
         while cursor < bytes.len() {
@@ -499,6 +511,10 @@ pub(super) struct AgentOscStateTracker {
 }
 
 impl AgentOscStateTracker {
+    pub(super) fn is_idle(&self) -> bool {
+        self.collector.is_idle()
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
         let (collector, latest_title, terminal_title, latest_progress) = (
             &mut self.collector,
@@ -600,6 +616,10 @@ impl OscDebugTracker {
             collector: OscStreamCollector::default(),
             pending: Vec::new(),
         }
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        !self.enabled || self.collector.is_idle()
     }
 
     pub(super) fn observe(&mut self, bytes: &[u8]) {

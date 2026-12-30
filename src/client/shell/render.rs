@@ -240,6 +240,11 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) remote_client: bool,
     pub(super) tab_bar_all_machines: bool,
     pub(super) tab_bar_scope_toggle_hovered: bool,
+    pub(super) agents_section_collapsed: bool,
+    pub(super) agents_section_toggle_hovered: bool,
+    pub(super) i9_metrics: &'a I9MetricsState,
+    pub(super) i9_metrics_collapsed: bool,
+    pub(super) i9_metrics_toggle_hovered: bool,
     pub(super) collapsed_endpoints: &'a HashSet<ClientEndpointId>,
     pub(super) collapsed_groups: &'a HashSet<String>,
     pub(super) remote_collapsed_groups: &'a HashMap<ClientEndpointId, HashSet<String>>,
@@ -303,6 +308,7 @@ pub(super) fn render_shell(
                 state
                     .selected_workspace_id
                     .map(|target| target.workspace_id.as_str()),
+                state.agents_section_collapsed,
                 &mut hits,
             );
         } else {
@@ -332,6 +338,8 @@ pub(super) fn render_shell(
         hits.workspace_scrollbar = Rect::default();
         hits.agent_scrollbar = Rect::default();
         hits.agent_sort_toggle = Rect::default();
+        hits.agents_section_toggle = Rect::default();
+        hits.i9_metrics_toggle = Rect::default();
         hits.tab_bar_scope_toggle = Rect::default();
         hits.new_workspace = Rect::default();
         hits.machines.clear();

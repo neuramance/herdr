@@ -2725,6 +2725,9 @@ impl HeadlessServer {
             return None;
         }
         let runtime = self.app.terminal_runtimes.get(&terminal.id)?;
+        if !runtime.alternate_screen_active() {
+            return None;
+        }
         let (screen, snapshot) = runtime.screen_text_snapshot()?;
         if screen != crate::ghostty::ActiveScreen::Alternate
             || snapshot.rows.len() >= requested.min(1000) as usize
@@ -2789,6 +2792,9 @@ impl HeadlessServer {
         }
         let runtime = self.app.terminal_runtimes.get(&terminal.id)?;
         if runtime.wheel_routing() != Some(crate::pane::WheelRouting::MouseReport) {
+            return None;
+        }
+        if !runtime.alternate_screen_active() {
             return None;
         }
         let (screen, initial, content_seq) = runtime.screen_text_snapshot_with_seq()?;

@@ -733,10 +733,44 @@ pub(super) fn endpoint_status_presentation(
     }
 }
 
+fn normalize_local_hostname(raw: &str) -> String {
+    let short = raw.trim().split('.').next().unwrap_or("").trim();
+    if short.is_empty() {
+        "Local".to_owned()
+    } else {
+        short.to_owned()
+    }
+}
+
+#[cfg(unix)]
+fn detect_local_hostname() -> String {
+    let mut buf = [0 as libc::c_char; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return "Local".to_owned();
+    }
+    buf[buf.len() - 1] = 0;
+    let raw = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+    normalize_local_hostname(&raw)
+}
+
+#[cfg(not(unix))]
+fn detect_local_hostname() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    normalize_local_hostname(&raw)
+}
+
+pub(super) fn local_endpoint_label() -> &'static str {
+    static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LABEL.get_or_init(detect_local_hostname).as_str()
+}
+
 pub(super) fn local_endpoint() -> ClientShellEndpoint {
     ClientShellEndpoint {
         endpoint_id: ClientEndpointId::Local,
-        label: "Local".into(),
+        label: local_endpoint_label().to_owned(),
         status: ClientEndpointStatus::Online,
         snapshot: None,
         snapshot_generation: None,
@@ -746,5 +780,19 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         pending_agent_view_projection: None,
         agent_view_projection_supported: false,
         methods: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_local_hostname;
+
+    #[test]
+    fn normalize_local_hostname_strips_domain_and_falls_back_to_local() {
+        assert_eq!(normalize_local_hostname("m4"), "m4");
+        assert_eq!(normalize_local_hostname("m4.local\n"), "m4");
+        assert_eq!(normalize_local_hostname("dev-box.corp.internal"), "dev-box");
+        assert_eq!(normalize_local_hostname("   "), "Local");
+        assert_eq!(normalize_local_hostname(".local"), "Local");
     }
 }

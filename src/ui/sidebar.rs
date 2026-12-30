@@ -47,32 +47,65 @@ fn sidebar_section_heights(total_height: u16, split_ratio: f32) -> (u16, u16) {
     )
 }
 
-pub(crate) fn expanded_sidebar_sections(area: Rect, split_ratio: f32) -> (Rect, Rect) {
-    let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
-    if content.is_empty() {
-        return (Rect::default(), Rect::default());
+pub(crate) fn i9_sidebar_section_height(
+    total_height: u16,
+    i9_enabled: bool,
+    i9_collapsed: bool,
+) -> u16 {
+    if !i9_enabled {
+        return 0;
     }
-
-    let (workspace_height, detail_height) = sidebar_section_heights(content.height, split_ratio);
-    (
-        Rect::new(content.x, content.y, content.width, workspace_height),
-        Rect::new(
-            content.x,
-            content.y + workspace_height,
-            content.width,
-            detail_height,
-        ),
-    )
+    if i9_collapsed {
+        if total_height >= 8 {
+            2
+        } else {
+            0
+        }
+    } else if total_height >= 13 {
+        6
+    } else if total_height >= 8 {
+        2
+    } else {
+        0
+    }
 }
 
-pub(crate) fn sidebar_section_divider_rect(area: Rect, split_ratio: f32) -> Rect {
+pub(crate) fn expanded_sidebar_sections_with_i9(
+    area: Rect,
+    split_ratio: f32,
+    agents_collapsed: bool,
+    i9_enabled: bool,
+    i9_collapsed: bool,
+) -> (Rect, Rect, Rect) {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
-    if content.width == 0 || content.height < 6 {
-        return Rect::default();
+    if content.is_empty() {
+        return (Rect::default(), Rect::default(), Rect::default());
     }
-
-    let (workspace_height, _) = sidebar_section_heights(content.height, split_ratio);
-    Rect::new(content.x, content.y + workspace_height, content.width, 1)
+    let i9_height = i9_sidebar_section_height(content.height, i9_enabled, i9_collapsed);
+    let remaining_height = content.height.saturating_sub(i9_height);
+    let (workspace_height, detail_height) = if agents_collapsed {
+        if remaining_height < 4 {
+            (remaining_height, 0)
+        } else {
+            (remaining_height.saturating_sub(2), 2)
+        }
+    } else {
+        sidebar_section_heights(remaining_height, split_ratio)
+    };
+    let workspace_area = Rect::new(content.x, content.y, content.width, workspace_height);
+    let i9_area = Rect::new(
+        content.x,
+        content.y + workspace_height,
+        content.width,
+        i9_height,
+    );
+    let detail_area = Rect::new(
+        content.x,
+        content.y + workspace_height + i9_height,
+        content.width,
+        detail_height,
+    );
+    (workspace_area, i9_area, detail_area)
 }
 
 pub(crate) fn agent_panel_entries_from(

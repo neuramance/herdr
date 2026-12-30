@@ -202,6 +202,7 @@ pub(crate) struct GhosttyPaneTerminal {
     #[cfg(all(test, unix))]
     pub(super) detection_text_reads: std::sync::atomic::AtomicUsize,
     key_encoder: Mutex<crate::ghostty::KeyEncoder>,
+    key_encoder_dirty: std::sync::atomic::AtomicBool,
     pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
 }
 
@@ -1251,6 +1252,7 @@ impl GhosttyPaneTerminal {
                 windows_powershell_prompt_cwd_reporting: false,
             }),
             key_encoder: Mutex::new(key_encoder),
+            key_encoder_dirty: std::sync::atomic::AtomicBool::new(false),
             pending_pty_responses,
         })
     }
@@ -1421,7 +1423,11 @@ impl GhosttyPaneTerminal {
         // Those effects must not be delivered as live pane output.
         let _ = core.terminal.take_bell_count();
         let _ = core.terminal.take_clipboard_writes();
-        let default_color_observation = core.default_color_tracker.observe(bytes);
+        let has_esc_or_c1 = bytes
+            .iter()
+            .any(|&byte| byte == 0x1b || (0x90..=0x9f).contains(&byte));
+        let default_color_observation = (has_esc_or_c1 || !core.default_color_tracker.is_idle())
+            && core.default_color_tracker.observe(bytes);
         if shell_pid > 0 && default_color_observation {
             if let Some(owner_pgid) = current_transient_default_color_owner(shell_pid) {
                 core.transient_default_color_owner_pgid = Some(owner_pgid);
@@ -1432,23 +1438,36 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        core.osc_debug_tracker.observe(bytes);
-        for event in core.osc_debug_tracker.drain_pending() {
-            debug!(
-                pane = pane_id.raw(),
-                osc_command = %event.command,
-                osc_payload = ?event.payload,
-                "agent OSC evidence observed"
-            );
+        if has_esc_or_c1 || !core.osc_debug_tracker.is_idle() {
+            core.osc_debug_tracker.observe(bytes);
+            for event in core.osc_debug_tracker.drain_pending() {
+                debug!(
+                    pane = pane_id.raw(),
+                    osc_command = %event.command,
+                    osc_payload = ?event.payload,
+                    "agent OSC evidence observed"
+                );
+            }
         }
-        let terminal_title_changed = core.agent_osc_state.observe(bytes);
+        let terminal_title_changed = (has_esc_or_c1 || !core.agent_osc_state.is_idle())
+            && core.agent_osc_state.observe(bytes);
 
-        core.kitty_keyboard.observe(bytes);
+        if has_esc_or_c1 || !core.kitty_keyboard.is_idle() {
+            core.kitty_keyboard.observe(bytes);
+        }
         let mut terminal_responses = Vec::new();
-        core.default_color_event_tracker.observe(bytes);
-        core.c1_xtgettcap_tracker.observe(bytes);
-        let c1_xtgettcap_responses = core.c1_xtgettcap_tracker.drain_pending();
-        core.decscusr_tracker.observe(bytes);
+        if has_esc_or_c1 || !core.default_color_event_tracker.is_idle() {
+            core.default_color_event_tracker.observe(bytes);
+        }
+        let c1_xtgettcap_responses = if has_esc_or_c1 || !core.c1_xtgettcap_tracker.is_idle() {
+            core.c1_xtgettcap_tracker.observe(bytes);
+            core.c1_xtgettcap_tracker.drain_pending()
+        } else {
+            Vec::new()
+        };
+        if has_esc_or_c1 || !core.decscusr_tracker.is_idle() {
+            core.decscusr_tracker.observe(bytes);
+        }
         let in_progress_default_color_event = core.default_color_event_tracker.in_progress_event();
         let default_color_events = core.default_color_event_tracker.drain_pending();
         let synchronized_output_before = core
@@ -1476,14 +1495,14 @@ impl GhosttyPaneTerminal {
         windows_recent_fallback::update_after_write(&mut core);
         crate::render_prof::duration_since("pty.ghostty_write", write_started);
 
-        let has_kitty_graphics_sequence =
-            crate::kitty_graphics::is_enabled() && contains_kitty_graphics_sequence(bytes);
+        let has_kitty_graphics_sequence = has_esc_or_c1
+            && crate::kitty_graphics::is_enabled()
+            && contains_kitty_graphics_sequence(bytes);
         if has_kitty_graphics_sequence {
             debug!(pane = pane_id.raw(), "processed kitty graphics sequence");
         }
-        if let Ok(mut key_encoder) = self.key_encoder.lock() {
-            configure_key_encoder(&mut key_encoder, &core.terminal);
-        }
+        self.key_encoder_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
         let synchronized_output = core
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
@@ -1631,9 +1650,8 @@ impl GhosttyPaneTerminal {
         core.terminal.write(ansi.as_bytes());
         #[cfg(windows)]
         windows_recent_fallback::update(&mut core);
-        if let Ok(mut key_encoder) = self.key_encoder.lock() {
-            configure_key_encoder(&mut key_encoder, &core.terminal);
-        }
+        self.key_encoder_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(unix)]
@@ -1695,9 +1713,8 @@ impl GhosttyPaneTerminal {
             core.terminal.write(b"\x1b[>4;2m");
         }
 
-        if let Ok(mut key_encoder) = self.key_encoder.lock() {
-            configure_key_encoder(&mut key_encoder, &core.terminal);
-        }
+        self.key_encoder_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(unix)]
@@ -1718,9 +1735,8 @@ impl GhosttyPaneTerminal {
         };
         core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
-        if let Ok(mut key_encoder) = self.key_encoder.lock() {
-            configure_key_encoder(&mut key_encoder, &core.terminal);
-        }
+        self.key_encoder_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn resize(
@@ -2136,6 +2152,12 @@ impl GhosttyPaneTerminal {
         let Ok(mut encoder) = self.key_encoder.lock() else {
             return Vec::new();
         };
+        if self
+            .key_encoder_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            configure_key_encoder(&mut encoder, &core.terminal);
+        }
 
         let repeat_count = key.repeat_count;
         let first = key.with_repeat_count(1);
@@ -2161,6 +2183,12 @@ impl GhosttyPaneTerminal {
         let Ok(mut encoder) = self.key_encoder.lock() else {
             return Vec::new();
         };
+        if self
+            .key_encoder_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            configure_key_encoder(&mut encoder, &core.terminal);
+        }
         encode_key_with(&mut encoder, negotiated_nothing, key)
     }
 

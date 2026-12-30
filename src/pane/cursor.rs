@@ -24,6 +24,10 @@ enum DecscusrParseState {
 }
 
 impl DecscusrTracker {
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(self.state, DecscusrParseState::Ground)
+    }
+
     pub(crate) fn observe(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             if matches!(self.state, DecscusrParseState::Ground) {

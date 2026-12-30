@@ -8,6 +8,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 
+use super::render::{display_width, put_text};
 use super::*;
 
 pub(super) struct AgentRow {
@@ -55,6 +56,8 @@ pub(super) fn render_agent_panel(
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    agents_collapsed: bool,
+    toggle_hovered: bool,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
@@ -63,6 +66,8 @@ pub(super) fn render_agent_panel(
         area,
         snapshot.agent_view_label.as_deref(),
         config,
+        agents_collapsed,
+        toggle_hovered,
         hits,
     ) {
         return;
@@ -93,6 +98,8 @@ pub(super) fn render_agent_panel_header(
     area: Rect,
     agent_view_label: Option<&str>,
     config: &ClientShellConfig,
+    agents_collapsed: bool,
+    toggle_hovered: bool,
     hits: &mut ShellHitMap,
 ) -> bool {
     if area.height == 0 {
@@ -109,47 +116,113 @@ pub(super) fn render_agent_panel_header(
     if area.height < 2 {
         return false;
     }
-    put_text(
-        buffer,
-        area.x,
-        area.y + 1,
-        area.width,
-        " agents",
-        Style::default()
-            .fg(config.palette.overlay0)
-            .add_modifier(Modifier::BOLD),
-    );
-    let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
-        crate::config::AgentPanelSortConfig::Spaces => "grouped",
-        crate::config::AgentPanelSortConfig::Priority => "priority",
-    });
-    let sort_width = display_width(sort_label).min(area.width as usize) as u16;
-    let sort_rect = Rect::new(
-        area.right().saturating_sub(sort_width),
-        area.y + 1,
-        sort_width,
-        1,
-    );
-    hits.agent_sort_toggle = if config.mouse_capture && agent_view_label.is_none() {
-        sort_rect
+    let header_y = area.y + 1;
+    let right_limit = if agents_collapsed {
+        area.width.saturating_sub(2)
     } else {
-        Rect::default()
+        let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
+            crate::config::AgentPanelSortConfig::Spaces => "grouped",
+            crate::config::AgentPanelSortConfig::Priority => "priority",
+        });
+        let sort_width = display_width(sort_label).min(area.width);
+        let sort_rect = Rect::new(
+            area.right().saturating_sub(sort_width),
+            header_y,
+            sort_width,
+            1,
+        );
+        hits.agent_sort_toggle = if config.mouse_capture && agent_view_label.is_none() {
+            sort_rect
+        } else {
+            Rect::default()
+        };
+        put_text(
+            buffer,
+            sort_rect.x,
+            sort_rect.y,
+            sort_rect.width,
+            sort_label,
+            Style::default()
+                .fg(if agent_view_label.is_some() {
+                    config.palette.accent
+                } else {
+                    config.palette.overlay0
+                })
+                .add_modifier(Modifier::BOLD),
+        );
+        sort_rect.x.saturating_sub(area.x).saturating_sub(1)
     };
-    put_text(
-        buffer,
-        sort_rect.x,
-        sort_rect.y,
-        sort_rect.width,
-        sort_label,
-        Style::default()
-            .fg(if agent_view_label.is_some() {
-                config.palette.accent
+    if config.mouse_capture || agents_collapsed {
+        let marker = if agents_collapsed { "▸" } else { "▾" };
+        let hovered = toggle_hovered && config.mouse_capture;
+        if hovered {
+            let label = format!(" {marker} agents ");
+            let width = display_width(&label).min(right_limit);
+            put_text(
+                buffer,
+                area.x,
+                header_y,
+                width,
+                &label,
+                Style::default()
+                    .fg(config.palette.text)
+                    .bg(config.palette.surface0)
+                    .add_modifier(Modifier::BOLD),
+            );
+            hits.agents_section_toggle = Rect::new(area.x, header_y, width, 1);
+        } else {
+            let label = format!(" {marker} agents");
+            let width = display_width(&label).min(right_limit);
+            if width >= 2 {
+                put_text(
+                    buffer,
+                    area.x,
+                    header_y,
+                    2,
+                    &format!(" {marker}"),
+                    Style::default()
+                        .fg(config.palette.overlay1)
+                        .add_modifier(Modifier::BOLD),
+                );
+                put_text(
+                    buffer,
+                    area.x.saturating_add(2),
+                    header_y,
+                    width.saturating_sub(2),
+                    " agents",
+                    Style::default()
+                        .fg(config.palette.overlay0)
+                        .add_modifier(Modifier::BOLD),
+                );
             } else {
-                config.palette.overlay0
-            })
-            .add_modifier(Modifier::BOLD),
-    );
-    true
+                put_text(
+                    buffer,
+                    area.x,
+                    header_y,
+                    width,
+                    &label,
+                    Style::default()
+                        .fg(config.palette.overlay0)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+            if config.mouse_capture {
+                hits.agents_section_toggle = Rect::new(area.x, header_y, width, 1);
+            }
+        }
+    } else {
+        put_text(
+            buffer,
+            area.x,
+            header_y,
+            right_limit,
+            " agents",
+            Style::default()
+                .fg(config.palette.overlay0)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    !agents_collapsed
 }
 
 pub(super) fn render_agent_list<T>(
@@ -389,18 +462,6 @@ pub(super) fn render_agent_row(
             buffer,
         );
     }
-}
-
-fn put_text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) {
-    for (offset, character) in text.chars().take(width as usize).enumerate() {
-        if let Some(cell) = buffer.cell_mut((x + offset as u16, y)) {
-            cell.set_char(character).set_style(style);
-        }
-    }
-}
-
-fn display_width(text: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(text)
 }
 
 fn sidebar_status_text(status: crate::api::schema::AgentStatus) -> &'static str {

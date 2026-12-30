@@ -21,7 +21,8 @@ pub(super) fn render_collapsed(
 ) {
     let palette = &config.palette;
     super::render::render_sidebar_background(buffer, area, palette);
-    let (workspace_area, divider_y, detail_area) = super::sidebar::collapsed_sidebar_sections(area);
+    let (workspace_area, divider_y, detail_area) =
+        super::sidebar::collapsed_sidebar_sections(area, state.agents_section_collapsed);
     let mut total_rows = 0usize;
     let mut selected_row = None;
     let reveal = std::mem::take(state.reveal_navigation_workspace);
@@ -261,10 +262,18 @@ pub(super) fn render_expanded(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, detail_area) =
-        crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
-    hits.sidebar_section_divider =
-        crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
+    let (workspace_area, i9_area, detail_area) = crate::ui::expanded_sidebar_sections_with_i9(
+        area,
+        state.sidebar_section_split,
+        state.agents_section_collapsed,
+        state.i9_metrics.enabled,
+        state.i9_metrics_collapsed,
+    );
+    hits.sidebar_section_divider = if state.agents_section_collapsed || detail_area.height < 3 {
+        Rect::default()
+    } else {
+        Rect::new(detail_area.x, detail_area.y, detail_area.width, 1)
+    };
     put_text(
         buffer,
         workspace_area.x,
@@ -581,27 +590,33 @@ pub(super) fn render_expanded(
 
     let footer_y = workspace_area.bottom().saturating_sub(1);
     if config.mouse_capture {
+        let attention = active_snapshot.is_some_and(super::global_menu::global_menu_attention);
+        let menu_width = if attention { 8 } else { 6 }.min(workspace_area.width);
+        let new_max_width = workspace_area
+            .width
+            .saturating_sub(menu_width.saturating_add(1));
         let label = format!(" new · {}", active_endpoint_label(state));
+        let new_width = display_width(&label).min(new_max_width);
         hits.new_workspace = Rect::new(
             workspace_area.x,
             footer_y,
-            display_width(&label).min(workspace_area.width),
-            u16::from(workspace_area.height > 0),
+            new_width,
+            u16::from(workspace_area.height > 0 && new_width > 0),
         );
-        put_text(
-            buffer,
-            workspace_area.x,
-            footer_y,
-            workspace_area.width,
-            &label,
-            Style::default().fg(palette.overlay0),
-        );
-        let attention = active_snapshot.is_some_and(super::global_menu::global_menu_attention);
-        let width = if attention { 8 } else { 6 }.min(workspace_area.width);
+        if new_width > 0 {
+            put_text(
+                buffer,
+                workspace_area.x,
+                footer_y,
+                new_width,
+                &label,
+                Style::default().fg(palette.overlay0),
+            );
+        }
         hits.global_launcher = Rect::new(
-            workspace_area.right().saturating_sub(width),
+            workspace_area.right().saturating_sub(menu_width),
             footer_y,
-            width,
+            menu_width,
             1,
         );
         put_right_text(
@@ -616,6 +631,15 @@ pub(super) fn render_expanded(
             }),
         );
     }
+    super::i9_metrics::render_i9_metrics_section(
+        buffer,
+        i9_area,
+        state.i9_metrics,
+        config,
+        state.i9_metrics_collapsed,
+        state.i9_metrics_toggle_hovered,
+        hits,
+    );
     super::endpoint_agents::render_expanded(
         buffer,
         detail_area,
@@ -623,6 +647,8 @@ pub(super) fn render_expanded(
         state.endpoints,
         state.active_endpoint_id,
         config,
+        state.agents_section_collapsed,
+        state.agents_section_toggle_hovered,
         state.agent_scroll,
         hits,
     );
@@ -643,11 +669,14 @@ pub(super) fn render_expanded(
 }
 
 fn active_endpoint_label<'a>(state: &'a ShellRenderState<'_>) -> &'a str {
-    state
+    match state
         .endpoints
         .iter()
         .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
-        .map_or("Local", |endpoint| endpoint.label.as_str())
+    {
+        Some(endpoint) => endpoint.label.as_str(),
+        None => super::local_endpoint_label(),
+    }
 }
 
 fn render_endpoint_row(

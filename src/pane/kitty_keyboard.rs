@@ -11,6 +11,10 @@ pub(crate) struct KittyKeyboardTracker {
 }
 
 impl KittyKeyboardTracker {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
         let combined;
         let bytes = if self.pending.is_empty() {

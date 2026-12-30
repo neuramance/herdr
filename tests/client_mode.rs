@@ -939,6 +939,24 @@ fn federated_launch_opens_local_directly_while_saved_ssh_is_unavailable() {
             std::env::var("PATH").unwrap_or_default()
         );
 
+        let local_label = {
+            let mut buf = [0u8; 256];
+            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if rc == 0 {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let raw = String::from_utf8_lossy(&buf[..len]);
+                let trimmed = raw.trim();
+                let short = trimmed.split('.').next().unwrap_or(trimmed).trim();
+                if short.is_empty() {
+                    "Local".to_owned()
+                } else {
+                    short.to_owned()
+                }
+            } else {
+                "Local".to_owned()
+            }
+        };
+
         // Exercise both auto-start and a subsequent attach to the healthy Local server.
         for args in [&[][..], &["client"][..]] {
             let client = spawn_client_process_with_args_and_env(
@@ -954,7 +972,7 @@ fn federated_launch_opens_local_directly_while_saved_ssh_is_unavailable() {
             assert!(wait_until(
                 Duration::from_secs(10),
                 Duration::from_millis(20),
-                || { read_output(&output).contains("Local") }
+                || { read_output(&output).contains(&local_label) }
             ));
             let mut input = client._master.as_ref().unwrap().take_writer().unwrap();
             // Input is gated until Local's active surface is ready, and that readiness can lag
@@ -971,8 +989,14 @@ fn federated_launch_opens_local_directly_while_saved_ssh_is_unavailable() {
                 false
             }), "Local must accept input without waiting for SSH (remote selected: {select_remote}): {}", read_output(&output));
             let text = read_output(&output);
-            assert!(!text.contains("Local: connecting"), "{text}");
-            assert!(!text.contains("Local: reconnecting"), "{text}");
+            assert!(
+                !text.contains(&format!("{local_label}: connecting")),
+                "{text}"
+            );
+            assert!(
+                !text.contains(&format!("{local_label}: reconnecting")),
+                "{text}"
+            );
             drop(input);
             drop(client);
         }

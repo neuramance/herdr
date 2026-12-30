@@ -20,6 +20,8 @@ mod endpoints;
 pub(super) use endpoints::*;
 mod global_menu;
 mod graphics;
+mod i9_metrics;
+pub(super) use i9_metrics::{spawn_i9_metrics_reader, I9MetricsState, I9MetricsUpdate};
 mod input;
 mod input_source;
 mod link_hover;

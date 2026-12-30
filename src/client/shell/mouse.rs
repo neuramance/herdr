@@ -26,7 +26,17 @@ impl ClientShellState {
         if divider.height == 0 {
             return;
         }
-        let ratio = row.saturating_sub(divider.y) as f32 / divider.height as f32;
+        let i9_height = crate::ui::i9_sidebar_section_height(
+            divider.height,
+            self.i9_metrics.enabled,
+            self.i9_metrics_collapsed,
+        );
+        let available = divider.height.saturating_sub(i9_height);
+        if available == 0 {
+            return;
+        }
+        let ratio =
+            row.saturating_sub(divider.y).saturating_sub(i9_height) as f32 / available as f32;
         let ratio = ratio.clamp(0.1, 0.9);
         if (self.sidebar_section_split - ratio).abs() > f32::EPSILON {
             self.sidebar_section_split = ratio;
@@ -704,14 +714,27 @@ impl ClientShellState {
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
         if mouse.kind == MouseEventKind::Moved {
-            let scope_toggle_hovered = self.config.mouse_capture
+            let interactive = self.config.mouse_capture
                 && self.overlay.is_none()
                 && !self.popup_pending
                 && self.hits.popup.is_none()
-                && !super::contains(self.hits.notification_toast, point)
-                && super::contains(self.hits.tab_bar_scope_toggle, point);
+                && !super::contains(self.hits.notification_toast, point);
+            let scope_toggle_hovered =
+                interactive && super::contains(self.hits.tab_bar_scope_toggle, point);
             if self.tab_bar_scope_toggle_hovered != scope_toggle_hovered {
                 self.tab_bar_scope_toggle_hovered = scope_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let agents_toggle_hovered =
+                interactive && super::contains(self.hits.agents_section_toggle, point);
+            if self.agents_section_toggle_hovered != agents_toggle_hovered {
+                self.agents_section_toggle_hovered = agents_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let i9_toggle_hovered =
+                interactive && super::contains(self.hits.i9_metrics_toggle, point);
+            if self.i9_metrics_toggle_hovered != i9_toggle_hovered {
+                self.i9_metrics_toggle_hovered = i9_toggle_hovered;
                 outcome.repaint = true;
             }
             self.update_copy_button_hover(point, outcome);
@@ -1103,11 +1126,12 @@ impl ClientShellState {
                             mouse.row,
                             *grab_row_offset,
                         );
-                        self.scroll_navigator_to(
+                        if self.scroll_navigator_to(
                             metrics.max_offset_from_bottom.saturating_sub(offset),
                             metrics.viewport_rows,
-                        );
-                        outcome.repaint = true;
+                        ) {
+                            outcome.repaint = true;
+                        }
                     }
                     return;
                 }
@@ -1232,9 +1256,11 @@ impl ClientShellState {
                         ..
                     }) = self.chrome_drag.as_mut()
                     {
-                        *current = insert_index;
+                        if *current != insert_index {
+                            *current = insert_index;
+                            outcome.repaint = true;
+                        }
                     }
-                    outcome.repaint = true;
                     return;
                 }
                 Some(ClientChromeDrag::Workspace { .. }) => {
@@ -1243,9 +1269,11 @@ impl ClientShellState {
                         target: current, ..
                     }) = self.chrome_drag.as_mut()
                     {
-                        *current = target;
+                        if *current != target {
+                            *current = target;
+                            outcome.repaint = true;
+                        }
                     }
-                    outcome.repaint = true;
                     return;
                 }
                 None => {}
@@ -1432,8 +1460,10 @@ impl ClientShellState {
                     if let (Some((_, index)), Some(ClientShellOverlay::GlobalMenu(menu))) =
                         (row_hit, self.overlay.as_mut())
                     {
-                        menu.highlighted = index;
-                        outcome.repaint = true;
+                        if menu.highlighted != index {
+                            menu.highlighted = index;
+                            outcome.repaint = true;
+                        }
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -1463,8 +1493,10 @@ impl ClientShellState {
                     if let (Some((_, index)), Some(ClientShellOverlay::ContextMenu(menu))) =
                         (row_hit, self.overlay.as_mut())
                     {
-                        menu.highlighted = index;
-                        outcome.repaint = true;
+                        if menu.highlighted != index {
+                            menu.highlighted = index;
+                            outcome.repaint = true;
+                        }
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -1691,9 +1723,11 @@ impl ClientShellState {
                         if let Some(ClientShellOverlay::Navigator(navigator)) =
                             self.overlay.as_mut()
                         {
-                            navigator.selected = Some(target);
+                            if navigator.selected.as_ref() != Some(&target) {
+                                navigator.selected = Some(target);
+                                outcome.repaint = true;
+                            }
                         }
-                        outcome.repaint = true;
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -2060,6 +2094,21 @@ impl ClientShellState {
                             }
                         }
                     }
+                    return;
+                }
+                if super::contains(self.hits.i9_metrics_toggle, point) {
+                    self.i9_metrics_collapsed = !self.i9_metrics_collapsed;
+                    self.i9_metrics_toggle_hovered = false;
+                    self.persist_chrome_preferences(outcome);
+                    outcome.repaint = true;
+                    return;
+                }
+                if super::contains(self.hits.agents_section_toggle, point) {
+                    self.agents_section_collapsed = !self.agents_section_collapsed;
+                    self.agents_section_toggle_hovered = false;
+                    self.agent_scroll = 0;
+                    self.persist_chrome_preferences(outcome);
+                    outcome.repaint = true;
                     return;
                 }
                 if super::contains(self.hits.agent_sort_toggle, point) {

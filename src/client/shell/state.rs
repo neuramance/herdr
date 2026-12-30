@@ -109,6 +109,8 @@ pub(super) struct ShellHitMap {
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) agent_max_scroll: usize,
     pub(super) agent_sort_toggle: Rect,
+    pub(super) agents_section_toggle: Rect,
+    pub(super) i9_metrics_toggle: Rect,
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_toggle: Rect,
@@ -901,6 +903,11 @@ pub(crate) struct ClientShellState {
     pub(super) agent_panel_sort_manual: bool,
     pub(super) tab_bar_all_machines: bool,
     pub(super) tab_bar_scope_toggle_hovered: bool,
+    pub(super) agents_section_collapsed: bool,
+    pub(super) agents_section_toggle_hovered: bool,
+    pub(super) i9_metrics: I9MetricsState,
+    pub(super) i9_metrics_collapsed: bool,
+    pub(super) i9_metrics_toggle_hovered: bool,
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
     pub(super) workspace_press: Option<ClientWorkspacePress>,
@@ -1084,6 +1091,11 @@ impl ClientShellState {
             agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
             tab_bar_all_machines: preferences.tab_bar_all_machines.unwrap_or(false),
             tab_bar_scope_toggle_hovered: false,
+            agents_section_collapsed: preferences.agents_section_collapsed.unwrap_or(false),
+            agents_section_toggle_hovered: false,
+            i9_metrics: I9MetricsState::default(),
+            i9_metrics_collapsed: preferences.i9_metrics_collapsed.unwrap_or(false),
+            i9_metrics_toggle_hovered: false,
             last_sidebar_divider_click: None,
             chrome_drag: None,
             workspace_press: None,
@@ -1164,6 +1176,22 @@ impl ClientShellState {
             endpoint_error: None,
             endpoint_error_deadline: None,
             dismissed_product_announcement: None,
+        }
+    }
+
+    pub(crate) fn enable_i9_metrics(&mut self) {
+        self.i9_metrics.enable();
+    }
+
+    pub(crate) fn apply_i9_metrics_update(&mut self, update: I9MetricsUpdate) -> bool {
+        let change = self.i9_metrics.apply_with_change(update);
+        if self.sidebar_collapsed || self.mobile_layout_active() {
+            return false;
+        }
+        if self.i9_metrics_collapsed {
+            change.header_changed
+        } else {
+            change.header_changed || change.body_changed
         }
     }
 
@@ -1700,7 +1728,6 @@ impl ClientShellState {
         if surface.projection_revision != snapshot.revision {
             self.hits = ShellHitMap::default();
         }
-        self.acknowledge_active_surface_agents(&surface);
         let previous_popup = self.popup_terminal_id.clone();
         let next_popup = surface
             .popup
@@ -1750,18 +1777,35 @@ impl ClientShellState {
             self.popup_pending = false;
             self.popup_pending_deadline = None;
         }
+        let previous_panes = self
+            .pane_surface
+            .as_ref()
+            .map(|previous| previous.panes.clone());
+        self.popup_terminal_id = next_popup;
+        self.graphics
+            .set_scene(std::mem::take(&mut surface.graphics));
+        self.pane_surface = Some(surface);
+        self.pane_surface_generation = self.active_snapshot_generation;
+        self.reconcile_pane_surface_metadata(previous_panes.as_deref());
+    }
+
+    pub(super) fn reconcile_pane_surface_metadata(
+        &mut self,
+        previous_panes: Option<&[crate::protocol::PaneSurfacePane]>,
+    ) {
+        let Some(surface) = self.pane_surface.take() else {
+            return;
+        };
+        self.acknowledge_active_surface_agents(&surface);
         let selection_pane = match &self.word_selection_gesture {
             Some(gesture) => Some(&gesture.pane_id),
             None => self.selection.as_ref().map(|selection| &selection.pane_id),
         };
         let selection_invalidated = selection_pane.is_some_and(|pane_id| {
-            let Some(previous_surface) = self.pane_surface.as_ref() else {
+            let Some(previous_panes) = previous_panes else {
                 return false;
             };
-            let previous = previous_surface
-                .panes
-                .iter()
-                .find(|pane| &pane.pane_id == pane_id);
+            let previous = previous_panes.iter().find(|pane| &pane.pane_id == pane_id);
             let next = surface.panes.iter().find(|pane| &pane.pane_id == pane_id);
             let (Some(previous), Some(next)) = (previous, next) else {
                 return false;
@@ -1838,11 +1882,7 @@ impl ClientShellState {
             self.stop_selection_autoscroll();
             self.selection_highlight_clear_deadline = None;
         }
-        self.popup_terminal_id = next_popup;
-        self.graphics
-            .set_scene(std::mem::take(&mut surface.graphics));
         self.pane_surface = Some(surface);
-        self.pane_surface_generation = self.active_snapshot_generation;
         self.invalidate_link_hover();
         self.resume_mobile_switcher_if_ready();
         self.reconcile_input_source();

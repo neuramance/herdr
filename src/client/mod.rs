@@ -545,6 +545,11 @@ async fn run_client_loop(
     #[cfg(unix)]
     let stdin_tx = event_tx.clone();
 
+    if let Some(shell) = state.shell.as_mut() {
+        shell.enable_i9_metrics();
+        shell::spawn_i9_metrics_reader(event_tx.clone(), should_quit.clone());
+    }
+
     let mut endpoint_commands = endpoint_commands::EndpointCommands::default();
 
     // Spawn the stdin reader thread.
@@ -887,6 +892,32 @@ async fn run_client_loop(
                     write_stream.resume_health(now);
                 }
             }
+            ClientLoopEvent::I9Metrics(update) => {
+                let frame = state.shell.as_mut().and_then(|shell| {
+                    shell
+                        .apply_i9_metrics_update(update)
+                        .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
+                        .flatten()
+                });
+                if frame.is_some() {
+                    let outcome = shell::ClientShellInput {
+                        repaint: true,
+                        ..shell::ClientShellInput::default()
+                    };
+                    if finish_client_shell_input(
+                        &mut state,
+                        outcome,
+                        frame,
+                        &mut write_stream,
+                        &mut pending_activation,
+                        &mut endpoint_commands,
+                        &mut prefix_input_source,
+                        &mut scheduled_activation,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
             ClientLoopEvent::EndpointCatalog(reload) => {
                 pending_catalog = Some(match reload {
                     Ok(next_disk) => {
@@ -917,8 +948,8 @@ async fn run_client_loop(
                     write_stream.active_surface_available(),
                 );
                 if state.shell.is_some() {
+                    let events = crate::raw_input::parse_framed_input(&data);
                     if will_query_host_cell_size {
-                        let events = crate::raw_input::parse_framed_input(&data);
                         if let Some((width_px, height_px)) = reported_cell_size_from_events(&events)
                         {
                             store_reported_cell_size(&reported_cell_size, width_px, height_px);
@@ -958,7 +989,6 @@ async fn run_client_loop(
                             continue;
                         }
                     }
-                    let events = crate::raw_input::parse_framed_input(&data);
                     if events.iter().any(|event| {
                         matches!(
                             event,

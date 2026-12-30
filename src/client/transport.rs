@@ -50,11 +50,14 @@ pub(super) fn server_reader_thread(
         return;
     }
 
-    let mut stream = EndpointReader {
-        stream: &mut stream,
-        stopped: should_quit,
-        deadline: None,
-    };
+    let mut stream = io::BufReader::with_capacity(
+        64 * 1024,
+        EndpointReader {
+            stream: &mut stream,
+            stopped: should_quit,
+            deadline: None,
+        },
+    );
     loop {
         if should_quit.load(Ordering::Acquire) {
             break;

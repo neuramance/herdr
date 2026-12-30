@@ -761,9 +761,16 @@ fn blit_patch_to(
             let col = row.x + offset as u16;
             let idx = usize::from(row.y) * usize::from(frame.width) + usize::from(col);
             let prev_cell = &frame.cells[idx];
+            let equal = cells_equal(cell, prev_cell);
+            if equal && invalidated == 0 && to_skip == 0 {
+                let bytes = cell.symbol.as_bytes();
+                if bytes.is_empty() || (bytes.len() == 1 && (0x20..=0x7e).contains(&bytes[0])) {
+                    continue;
+                }
+            }
             let cur_w = cell_width(cell);
-            let prev_w = cell_width(prev_cell);
-            if !cell.skip && (!cells_equal(cell, prev_cell) || invalidated > 0) && to_skip == 0 {
+            let prev_w = if equal { cur_w } else { cell_width(prev_cell) };
+            if !cell.skip && (!equal || invalidated > 0) && to_skip == 0 {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row.y));
                 write_cell(&mut writer, cursor_position, cell, &mut state, frame);
@@ -1216,6 +1223,13 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
                     && cell.modifier == prev_cell.modifier
                     && cell.symbol == prev_cell.symbol
             };
+
+            if equal && invalidated == 0 && to_skip == 0 {
+                let bytes = cell.symbol.as_bytes();
+                if bytes.is_empty() || (bytes.len() == 1 && (0x20..=0x7e).contains(&bytes[0])) {
+                    continue;
+                }
+            }
 
             let cur_w = cell_width(cell);
             let prev_w = if equal { cur_w } else { cell_width(prev_cell) };

@@ -37,6 +37,10 @@ enum C1XtgettcapTrackerState {
 }
 
 impl C1XtgettcapQueryTracker {
+    pub(super) fn is_idle(&self) -> bool {
+        self.state == C1XtgettcapTrackerState::Ground && !self.native_dcs_pending
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) {
         let mut index = 0;
         while index < bytes.len() {

@@ -18,6 +18,7 @@ use crate::pty::fd;
 const ACTOR_IDLE_POLL_MS: i32 = 1000;
 const ACTOR_COMMAND_BUFFER: usize = 1024;
 const HANDOFF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PTY_READ_BATCH_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActorState {
@@ -429,6 +430,7 @@ impl PtyIoActor {
             on_read: config.on_read,
             on_reader_exit: config.on_reader_exit,
             poll_observer,
+            read_buf: vec![0u8; PTY_READ_BATCH_LIMIT],
         };
         std::thread::Builder::new()
             .name(format!("herdr-pty-{}", config.pane_id))
@@ -463,6 +465,7 @@ struct PtyIoActorRunner {
     on_read: ReadCallback,
     on_reader_exit: Option<ReaderExitCallback>,
     poll_observer: Option<std_mpsc::Sender<()>>,
+    read_buf: Vec<u8>,
 }
 
 struct ActiveSubmission {
@@ -821,38 +824,50 @@ impl PtyIoActorRunner {
     }
 
     fn read_once(&mut self) -> bool {
-        let mut buf = [0u8; 8192];
-        match self.file.as_ref().read(&mut buf) {
-            Ok(0) => false,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => true,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => true,
-            Err(err) => {
-                debug!(pane = self.pane_id, err = %err, "PTY actor read failed");
-                false
-            }
-            Ok(n) => {
-                let response_order = Arc::clone(&self.response_order);
-                let _order = response_order
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let result = (self.on_read)(&buf[..n]);
-                self.controls
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .terminal_responses
-                    .extend(result.terminal_responses);
-                drop(_order);
-                let terminal_responses = std::mem::take(
-                    &mut self
-                        .controls
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .terminal_responses,
-                );
-                self.enqueue_terminal_responses(terminal_responses);
-                true
+        let mut total = 0usize;
+        let mut alive = true;
+        while total < self.read_buf.len() {
+            match self.file.as_ref().read(&mut self.read_buf[total..]) {
+                Ok(0) => {
+                    alive = false;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    if total > 0 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    debug!(pane = self.pane_id, err = %err, "PTY actor read failed");
+                    alive = false;
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                }
             }
         }
+        if total > 0 {
+            let response_order = Arc::clone(&self.response_order);
+            let _order = response_order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let result = (self.on_read)(&self.read_buf[..total]);
+            let mut controls = self
+                .controls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            controls
+                .terminal_responses
+                .extend(result.terminal_responses);
+            let terminal_responses = std::mem::take(&mut controls.terminal_responses);
+            drop(controls);
+            drop(_order);
+            self.enqueue_terminal_responses(terminal_responses);
+        }
+        alive
     }
 
     fn enqueue_terminal_responses(&mut self, terminal_responses: Vec<Bytes>) {
@@ -1119,6 +1134,7 @@ mod tests {
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
+            read_buf: vec![0u8; PTY_READ_BATCH_LIMIT],
         };
         (runner, peer)
     }
@@ -1721,6 +1737,7 @@ mod tests {
             }),
             on_reader_exit: None,
             poll_observer: None,
+            read_buf: vec![0u8; PTY_READ_BATCH_LIMIT],
         };
         let handle = PtyIoActorHandle {
             data_tx,
@@ -1852,6 +1869,7 @@ mod tests {
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
+            read_buf: vec![0u8; PTY_READ_BATCH_LIMIT],
         };
 
         runner.begin_handoff().expect("handoff drains queued write");

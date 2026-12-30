@@ -182,6 +182,11 @@ impl ClientShellState {
             remote_client: self.remote_client,
             tab_bar_all_machines: self.tab_bar_all_machines,
             tab_bar_scope_toggle_hovered: self.tab_bar_scope_toggle_hovered,
+            agents_section_collapsed: self.agents_section_collapsed,
+            agents_section_toggle_hovered: self.agents_section_toggle_hovered,
+            i9_metrics: &self.i9_metrics,
+            i9_metrics_collapsed: self.i9_metrics_collapsed,
+            i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
             collapsed_endpoints: &self.collapsed_endpoints,
             collapsed_groups: &self.collapsed_groups,
             remote_collapsed_groups: &self.remote_collapsed_groups,
@@ -349,6 +354,11 @@ impl ClientShellState {
                 remote_client: self.remote_client,
                 tab_bar_all_machines: self.tab_bar_all_machines,
                 tab_bar_scope_toggle_hovered: self.tab_bar_scope_toggle_hovered,
+                agents_section_collapsed: self.agents_section_collapsed,
+                agents_section_toggle_hovered: self.agents_section_toggle_hovered,
+                i9_metrics: &self.i9_metrics,
+                i9_metrics_collapsed: self.i9_metrics_collapsed,
+                i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
                 collapsed_endpoints: &self.collapsed_endpoints,
                 collapsed_groups: &self.collapsed_groups,
                 remote_collapsed_groups: &self.remote_collapsed_groups,
@@ -572,18 +582,17 @@ impl ClientShellState {
                         && x < frame.width
                         && y < frame.height
                     {
-                        let mut composed = frame.to_ratatui_buffer()?;
                         occlusion.cover(Rect::new(x, y, 1, 1));
-                        composed[(x, y)].set_style(
-                            Style::default()
-                                .fg(match self.config.palette.panel_bg {
-                                    ratatui::style::Color::Reset => self.config.palette.surface_dim,
-                                    color => color,
-                                })
-                                .bg(self.config.palette.accent)
-                                .add_modifier(Modifier::BOLD),
-                        );
-                        frame.replace_from_ratatui_buffer_preserving_effects(&composed, None);
+                        let idx = usize::from(y) * usize::from(frame.width) + usize::from(x);
+                        if let Some(cell) = frame.cells.get_mut(idx) {
+                            let fg = match self.config.palette.panel_bg {
+                                ratatui::style::Color::Reset => self.config.palette.surface_dim,
+                                color => color,
+                            };
+                            cell.fg = crate::protocol::color_to_u32(fg);
+                            cell.bg = crate::protocol::color_to_u32(self.config.palette.accent);
+                            cell.modifier |= Modifier::BOLD.bits();
+                        }
                     } else {
                         frame.cursor = None;
                     }

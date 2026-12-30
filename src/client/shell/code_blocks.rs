@@ -22,6 +22,27 @@ struct AnchorCacheKey {
     blocks_generation: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedCodeBlock {
+    text: std::sync::Arc<str>,
+    non_empty_lines: Vec<String>,
+}
+
+impl CachedCodeBlock {
+    fn from_text(text: String) -> Self {
+        let non_empty_lines = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        Self {
+            text: std::sync::Arc::from(text),
+            non_empty_lines,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ClientCodeBlocksState {
     pane_id: Option<String>,
@@ -29,12 +50,12 @@ pub(super) struct ClientCodeBlocksState {
     fetched_agent_state: Option<(crate::api::schema::AgentStatus, u64)>,
     in_flight: bool,
     refresh_deadline: Option<std::time::Instant>,
-    blocks: Vec<String>,
+    blocks: Vec<CachedCodeBlock>,
     blocks_generation: u64,
     anchor_cache_key: Option<AnchorCacheKey>,
     anchored_cache: Vec<AnchoredBlock>,
     pub(super) hovered_button: Option<usize>,
-    copied_pill: Option<(Rect, String)>,
+    copied_pill: Option<(Rect, std::sync::Arc<str>)>,
     copied_deadline: Option<std::time::Instant>,
 }
 
@@ -68,7 +89,7 @@ impl ClientCodeBlocksState {
 struct AnchoredBlock {
     pill_col: u16,
     pill_row: u16,
-    text: String,
+    text: std::sync::Arc<str>,
 }
 
 impl ClientShellState {
@@ -225,9 +246,16 @@ impl ClientShellState {
             }) if returned_id == pane_id => {
                 self.code_blocks.fetched_revision = revision;
                 self.code_blocks.fetched_agent_state = Some(agent_state);
-                let changed = self.code_blocks.blocks != blocks;
-                self.code_blocks.blocks = blocks;
+                let changed = self.code_blocks.blocks.len() != blocks.len()
+                    || self
+                        .code_blocks
+                        .blocks
+                        .iter()
+                        .zip(blocks.iter())
+                        .any(|(cached, next)| cached.text.as_ref() != next.as_str());
                 if changed {
+                    self.code_blocks.blocks =
+                        blocks.into_iter().map(CachedCodeBlock::from_text).collect();
                     self.code_blocks.blocks_generation =
                         self.code_blocks.blocks_generation.saturating_add(1);
                     self.code_blocks.anchor_cache_key = None;
@@ -263,7 +291,7 @@ impl ClientShellState {
         else {
             return false;
         };
-        self.code_blocks.copied_pill = Some((hit.rect, hit.text.clone()));
+        self.code_blocks.copied_pill = Some((hit.rect, std::sync::Arc::from(hit.text.as_str())));
         self.code_blocks.copied_deadline = Some(std::time::Instant::now() + COPIED_BADGE_DURATION);
         outcome
             .actions
@@ -500,7 +528,7 @@ impl ClientShellState {
             buttons.push(CopyButtonHit {
                 pane_id: pane_id.clone(),
                 rect,
-                text: button.text.clone(),
+                text: button.text.to_string(),
             });
         }
         buttons
@@ -584,7 +612,7 @@ fn row_is_blank_in_range(raw: &str, col_start: u16, width: u16) -> bool {
 
 fn anchor_visible_code_blocks(
     raw_rows: &[String],
-    blocks: &[String],
+    blocks: &[CachedCodeBlock],
     pane_width: u16,
 ) -> Vec<AnchoredBlock> {
     if raw_rows.is_empty() || blocks.is_empty() || pane_width < COPY_PILL_WIDTH + 4 {
@@ -596,15 +624,11 @@ fn anchor_visible_code_blocks(
     let mut anchored = Vec::new();
 
     for block in blocks.iter().rev() {
-        let non_empty: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        let Some(&first_line) = non_empty.first() else {
+        let non_empty = &block.non_empty_lines;
+        let Some(first_line) = non_empty.first().map(String::as_str) else {
             continue;
         };
-        let second_line = non_empty.get(1).copied();
+        let second_line = non_empty.get(1).map(String::as_str);
 
         let mut matched_row: Option<usize> = None;
         for row_idx in (0..parsed.len()).rev() {
@@ -653,7 +677,7 @@ fn anchor_visible_code_blocks(
             && parsed[0].start_col >= 2
         {
             for idx in 1..non_empty.len() {
-                if line_matches_prefix(parsed[0].trimmed, non_empty[idx]) {
+                if line_matches_prefix(parsed[0].trimmed, non_empty[idx].as_str()) {
                     let confirms_next = non_empty.get(idx + 1).is_none_or(|next_line| {
                         parsed
                             .iter()
@@ -661,7 +685,8 @@ fn anchor_visible_code_blocks(
                             .take(3)
                             .find(|r| !r.trimmed.is_empty())
                             .is_some_and(|r| {
-                                r.start_col >= 2 && line_matches_prefix(r.trimmed, next_line)
+                                r.start_col >= 2
+                                    && line_matches_prefix(r.trimmed, next_line.as_str())
                             })
                     });
                     if confirms_next {
@@ -728,7 +753,7 @@ fn anchor_visible_code_blocks(
             anchored.push(AnchoredBlock {
                 pill_col,
                 pill_row: pill_row as u16,
-                text: block.clone(),
+                text: std::sync::Arc::clone(&block.text),
             });
         }
     }
@@ -754,10 +779,11 @@ mod tests {
             "  Secrets I exposed in this session                         ".to_owned(),
         ];
         let raw_block = "security add-generic-password -U -a \"$USER\" -s codex-tfy-api-key -w \"$(jq -r '.env.ANTHROPIC_CUSTOM_HEADERS' ~/.claude/settings.json | sed 's/^x-tfy-api-key: //')\"".to_owned();
-        let anchored = anchor_visible_code_blocks(&rows, std::slice::from_ref(&raw_block), 60);
+        let cached = [CachedCodeBlock::from_text(raw_block.clone())];
+        let anchored = anchor_visible_code_blocks(&rows, &cached, 60);
         assert_eq!(anchored.len(), 1);
         assert_eq!(anchored[0].pill_row, 1);
-        assert_eq!(anchored[0].text, raw_block);
+        assert_eq!(anchored[0].text.as_ref(), raw_block);
         assert!(row_is_blank_in_range(
             &rows[1],
             anchored[0].pill_col,
@@ -773,7 +799,9 @@ mod tests {
             "                                                            ".to_owned(),
             "  Run sudo apt update in your terminal                      ".to_owned(),
         ];
-        let blocks = vec!["sudo apt update\nsudo apt install -y git".to_owned()];
+        let blocks = vec![CachedCodeBlock::from_text(
+            "sudo apt update\nsudo apt install -y git".to_owned(),
+        )];
         let anchored = anchor_visible_code_blocks(&rows, &blocks, 60);
         assert_eq!(anchored.len(), 1);
         assert_eq!(anchored[0].pill_row, 0);

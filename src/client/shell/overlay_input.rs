@@ -230,10 +230,12 @@ impl ClientShellState {
         navigator.selected = Some(rows[next].target.clone());
     }
 
-    pub(super) fn scroll_navigator_to(&mut self, scroll: usize, viewport_rows: usize) {
+    pub(super) fn scroll_navigator_to(&mut self, scroll: usize, viewport_rows: usize) -> bool {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
-            return;
+            return false;
         };
+        let prev_scroll = navigator.scroll;
+        let prev_selected = navigator.selected.clone();
         let rows =
             render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
         let viewport_rows = viewport_rows.max(1);
@@ -243,6 +245,7 @@ impl ClientShellState {
         // Keep the selection in the dragged viewport so rendering does not snap back to it.
         let selected = selected.clamp(navigator.scroll, navigator.scroll + viewport_rows - 1);
         navigator.selected = rows.get(selected).map(|row| row.target.clone());
+        navigator.scroll != prev_scroll || navigator.selected != prev_selected
     }
 
     fn move_navigator_workspace(&mut self, forward: bool) {

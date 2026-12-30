@@ -88,6 +88,8 @@ impl ClientShellState {
                 .agent_panel_sort_manual
                 .then_some(self.config.agent_panel_sort),
             tab_bar_all_machines: self.tab_bar_all_machines.then_some(true),
+            agents_section_collapsed: self.agents_section_collapsed.then_some(true),
+            i9_metrics_collapsed: self.i9_metrics_collapsed.then_some(true),
             collapsed_groups,
             remote_collapsed_groups,
         };

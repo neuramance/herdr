@@ -986,7 +986,7 @@ fn sidebar_renders_local_and_saved_ssh_endpoints_with_status() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Local"));
+    assert!(text.contains(super::super::local_endpoint_label()));
     assert!(text.contains("Build"));
     assert!(text.contains("remote-workspace"));
     let local = state
@@ -1476,7 +1476,11 @@ fn aggregate_agents_use_configured_rows_machine_token_and_status_colors() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("○ Local · local agent"), "frame: {text}");
+    let local_label = super::super::endpoints::local_endpoint_label();
+    assert!(
+        text.contains(&format!("○ {local_label} · local agent")),
+        "frame: {text}"
+    );
     assert!(text.contains("× Build · remote agent"), "frame: {text}");
     assert!(text.contains("grouped"), "frame: {text}");
     let toggle = state.hits.agent_sort_toggle;
@@ -1544,7 +1548,11 @@ fn current_workspace_agent_view_excludes_same_workspace_id_on_other_machine() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Local · local agent"), "frame: {text}");
+    let local_agent_row = format!(
+        "{} · local agent",
+        super::super::endpoints::local_endpoint_label()
+    );
+    assert!(text.contains(&local_agent_row), "frame: {text}");
     assert!(!text.contains("Build · remote agent"), "frame: {text}");
 
     assert!(state.activate_endpoint_projection(&endpoint_id));
@@ -1562,7 +1570,7 @@ fn current_workspace_agent_view_excludes_same_workspace_id_on_other_machine() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!text.contains("Local · local agent"), "frame: {text}");
+    assert!(!text.contains(&local_agent_row), "frame: {text}");
     assert!(text.contains("Build · remote agent"), "frame: {text}");
 }
 
@@ -1631,7 +1639,11 @@ fn current_workspace_or_blocked_keeps_foreign_attention_only() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Local · local agent"), "frame: {text}");
+    let local_agent_row = format!(
+        "{} · local agent",
+        super::super::endpoints::local_endpoint_label()
+    );
+    assert!(text.contains(&local_agent_row), "frame: {text}");
     assert!(!text.contains("Build · remote idle"), "frame: {text}");
     assert!(text.contains("Build · remote blocked"), "frame: {text}");
 }
@@ -1687,7 +1699,11 @@ fn selected_default_view_ignores_inactive_endpoint_projection() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Local · local agent"), "frame: {text}");
+    let local_agent_row = format!(
+        "{} · local agent",
+        super::super::endpoints::local_endpoint_label()
+    );
+    assert!(text.contains(&local_agent_row), "frame: {text}");
     assert!(text.contains("Build · remote agent"), "frame: {text}");
     assert!(text.contains("grouped"), "frame: {text}");
 }
@@ -1773,7 +1789,11 @@ fn legacy_custom_views_keep_v1_per_endpoint_projection() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Local · local agent"), "frame: {text}");
+    let local_agent_row = format!(
+        "{} · local agent",
+        super::super::endpoints::local_endpoint_label()
+    );
+    assert!(text.contains(&local_agent_row), "frame: {text}");
     assert!(text.contains("Build · remote agent"), "frame: {text}");
 }
 
@@ -1825,9 +1845,13 @@ fn selected_custom_sort_orders_rendering_and_indexed_navigation() {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let local_blocked_row = format!(
+        "{} · local blocked",
+        super::super::endpoints::local_endpoint_label()
+    );
     assert!(
         text.find("Build · remote idle").expect("remote row")
-            < text.find("Local · local blocked").expect("local row"),
+            < text.find(&local_blocked_row).expect("local row"),
         "frame: {text}"
     );
 
@@ -1951,9 +1975,13 @@ fn aggregate_priority_uses_client_observed_recency_across_machines() {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let local_agent_row = format!(
+        "{} · local agent",
+        super::super::endpoints::local_endpoint_label()
+    );
     let text = frame_text(&mut state);
     assert!(
-        text.find("Local · local agent").expect("local agent")
+        text.find(&local_agent_row).expect("local agent")
             < text.find("Build · remote agent").expect("remote agent")
     );
 
@@ -1962,7 +1990,7 @@ fn aggregate_priority_uses_client_observed_recency_across_machines() {
     let text = frame_text(&mut state);
     assert!(
         text.find("Build · remote agent").expect("remote agent")
-            < text.find("Local · local agent").expect("local agent")
+            < text.find(&local_agent_row).expect("local agent")
     );
 
     remote.agents = vec![agent("remote agent", AgentStatus::Idle, 3)];
@@ -1970,7 +1998,7 @@ fn aggregate_priority_uses_client_observed_recency_across_machines() {
     let text = frame_text(&mut state);
     assert!(
         text.find("Build · remote agent").expect("remote agent")
-            < text.find("Local · local agent").expect("local agent")
+            < text.find(&local_agent_row).expect("local agent")
     );
     let mut outcome = ClientShellInput::default();
     assert!(
@@ -2515,11 +2543,12 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
             .iter()
             .map(|row| row.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["Local", "Build"]
+        vec![super::super::local_endpoint_label(), "Build"]
     );
+    let local_prefix = format!("{} ·", super::super::local_endpoint_label());
     assert!(rows.iter().all(|row| {
         matches!(row.target, ClientNavigatorTarget::Machine { .. })
-            || (!row.label.contains("Local ·") && !row.label.contains("Build ·"))
+            || (!row.label.contains(&local_prefix) && !row.label.contains("Build ·"))
     }));
     assert!(rows.iter().all(|row| match row.target {
         ClientNavigatorTarget::Machine { .. } => row.depth == 0 && row.status.is_none(),
@@ -3886,4 +3915,154 @@ fn all_tabs_numbers_tabs_uniquely_and_aligns_backtick_switch_tab_with_stale_endp
     state.reveal_focused_tab = false;
     assert!(state.activate_endpoint_projection(&remote_id));
     assert!(state.reveal_focused_tab);
+}
+
+#[test]
+fn agents_and_i9_sidebar_sections_toggle_persist_and_fit_minimum_width() {
+    let prefs_path = std::env::temp_dir().join(format!(
+        "herdr-sidebar-sections-prefs-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&prefs_path);
+
+    let mut config = Config::default();
+    config.ui.sidebar_width = 18;
+    let shell_config =
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone());
+    let mut state = ClientShellState::new(shell_config);
+    state.set_endpoint_snapshot(&ClientEndpointId::Local, Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.enable_i9_metrics();
+    assert!(
+        state.apply_i9_metrics_update(super::super::I9MetricsUpdate::System(
+            super::super::i9_metrics::I9SystemMetrics {
+                load1: 0.43,
+                cores: 32,
+                memory_bytes: super::super::i9_metrics::MetricAmount {
+                    used: 16.0 * 1024.0 * 1024.0 * 1024.0,
+                    total: 92.0 * 1024.0 * 1024.0 * 1024.0,
+                },
+                disk_bytes: super::super::i9_metrics::MetricAmount {
+                    used: 1086.0 * 1024.0 * 1024.0 * 1024.0,
+                    total: 1965.0 * 1024.0 * 1024.0 * 1024.0,
+                },
+                cpu_celsius: super::super::i9_metrics::MetricAmount {
+                    used: 37.0,
+                    total: 100.0,
+                },
+            },
+        ))
+    );
+    assert!(
+        state.apply_i9_metrics_update(super::super::I9MetricsUpdate::Gpu(
+            super::super::i9_metrics::I9GpuMetrics {
+                watts: super::super::i9_metrics::MetricAmount {
+                    used: 11.0,
+                    total: 380.0,
+                },
+                gpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 36.0,
+                    total: 88.0,
+                }),
+            },
+        ))
+    );
+
+    let frame = state.compose(100, 32).expect("sidebar with i9 and agents");
+    let rows: Vec<String> = frame
+        .cells
+        .chunks(frame.width as usize)
+        .map(|row| {
+            row[..17]
+                .iter()
+                .map(|cell| cell.symbol.as_str())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(rows
+        .iter()
+        .any(|row| row.starts_with(" ld  37°C ") && row.ends_with(" 1%")));
+    assert!(rows
+        .iter()
+        .any(|row| row.starts_with(" mem  16G ") && row.ends_with("17%")));
+    assert!(rows
+        .iter()
+        .any(|row| row.starts_with(" dsk 1.1T ") && row.ends_with("55%")));
+    assert!(rows
+        .iter()
+        .any(|row| row.starts_with(" gpu 36°C ") && row.ends_with(" 3%")));
+    assert!(state.hits.agents_section_toggle.width > 0);
+    assert!(state.hits.i9_metrics_toggle.width > 0);
+    assert!(state.hits.sidebar_section_divider.height == 1);
+    assert!(state.hits.new_workspace.right() <= state.hits.global_launcher.x);
+
+    state.agents_section_toggle_hovered = true;
+    let collapse_agents =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: state.hits.agents_section_toggle.x,
+            row: state.hits.agents_section_toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(collapse_agents.repaint);
+    assert!(state.agents_section_collapsed);
+    assert!(!state.agents_section_toggle_hovered);
+
+    state.i9_metrics_toggle_hovered = true;
+    let collapse_i9 =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: state.hits.i9_metrics_toggle.x,
+            row: state.hits.i9_metrics_toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(collapse_i9.repaint);
+    assert!(state.i9_metrics_collapsed);
+    assert!(!state.i9_metrics_toggle_hovered);
+
+    assert!(
+        !state.apply_i9_metrics_update(super::super::I9MetricsUpdate::Gpu(
+            super::super::i9_metrics::I9GpuMetrics {
+                watts: super::super::i9_metrics::MetricAmount {
+                    used: 38.0,
+                    total: 380.0,
+                },
+                gpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 42.0,
+                    total: 88.0,
+                }),
+            },
+        ))
+    );
+    assert!(
+        state.apply_i9_metrics_update(super::super::I9MetricsUpdate::Gpu(
+            super::super::i9_metrics::I9GpuMetrics {
+                watts: super::super::i9_metrics::MetricAmount {
+                    used: 350.0,
+                    total: 380.0,
+                },
+                gpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 82.0,
+                    total: 88.0,
+                }),
+            },
+        ))
+    );
+
+    let (collapsed_ws, collapsed_div, collapsed_agents) =
+        super::super::sidebar::collapsed_sidebar_sections(Rect::new(0, 0, 4, 5), false);
+    assert_eq!(collapsed_ws.height, 4);
+    assert_eq!(collapsed_div, None);
+    assert!(collapsed_agents.is_empty());
+
+    state.compose(100, 32).expect("collapsed sections frame");
+    assert_eq!(state.hits.sidebar_section_divider.height, 0);
+    assert!(state.hits.agent_body.is_empty());
+
+    let restored = ClientShellState::new(
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),
+    );
+    assert!(restored.agents_section_collapsed);
+    assert!(restored.i9_metrics_collapsed);
+    let _ = std::fs::remove_file(&prefs_path);
 }

@@ -333,7 +333,7 @@ impl ClientState {
             crate::render_prof::event("client_surface_patch.fallback.repaint");
             return Ok(false);
         }
-        let rows = if self.draw_host_cursor {
+        let mut rows = if self.draw_host_cursor {
             let Some(rows) = self
                 .blit_encoder
                 .patch_rows_with_drawn_cursor(&patch.rows, patch.cursor.as_ref())
@@ -345,6 +345,13 @@ impl ClientState {
         } else {
             patch.rows
         };
+        if self.shell_mouse_capture_preference {
+            for row in &mut rows {
+                for cell in &mut row.cells {
+                    cell.hyperlink = None;
+                }
+            }
+        }
         let encode_started = crate::render_prof::timer();
         let Some(encoded) =
             self.blit_encoder
@@ -569,6 +576,9 @@ impl ClientState {
         // Keep semantic links internally and restore native links when capture is off.
         if self.shell_mouse_capture_preference {
             frame_data.hyperlinks.clear();
+            for cell in &mut frame_data.cells {
+                cell.hyperlink = None;
+            }
         }
         let frame_data = if self.draw_host_cursor {
             render_ansi::frame_with_drawn_cursor(frame_data)

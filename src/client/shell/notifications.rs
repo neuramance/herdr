@@ -276,11 +276,15 @@ mod tests {
 
         state.focus_visible_notification(&mut outcome);
 
+        let expected = format!(
+            "{} is unavailable",
+            super::endpoints::local_endpoint_label()
+        );
         assert!(state.visible_notification.is_some());
         assert!(state
             .visible_endpoint_notice
             .as_ref()
-            .is_some_and(|notice| notice.body.contains("Local is unavailable")));
+            .is_some_and(|notice| notice.body.contains(&expected)));
         assert!(outcome.repaint);
     }
 

@@ -248,6 +248,19 @@ impl ClientShellState {
             self.invalidate_link_hover();
             self.reconcile_input_source();
             self.schedule_code_blocks_refresh(false);
+        } else if self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.boot_id == current.boot_id && snapshot.revision == current.projection_revision
+        }) && self.popup_terminal_id.is_none()
+        {
+            let previous_panes = current.panes.clone();
+            let applied = self
+                .pane_surface
+                .as_mut()
+                .is_some_and(|surface| apply_patch_to_surface(surface, &patch));
+            if !applied {
+                return ClientPaneSurfacePatchOutcome::Rejected;
+            }
+            self.reconcile_pane_surface_metadata(Some(&previous_panes));
         } else {
             let mut next = current.clone();
             if !apply_patch_to_surface(&mut next, &patch) {
