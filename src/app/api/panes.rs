@@ -289,6 +289,34 @@ impl App {
         }
     }
 
+    pub(super) fn handle_pane_code_blocks(&mut self, id: String, target: PaneTarget) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
+            return pane_not_found(id, &target.pane_id);
+        };
+        let session = self.pane_terminal(ws_idx, pane_id).and_then(|terminal| {
+            let persisted = terminal.persisted_agent_session.as_ref()?;
+            Some((
+                persisted.agent.clone(),
+                persisted.session_ref.value.clone(),
+                terminal.cwd.clone(),
+            ))
+        });
+        let blocks = match session {
+            Some((agent, session_id, cwd)) => {
+                self.code_block_cache
+                    .blocks_for_session(&agent, &session_id, Some(cwd.as_path()))
+            }
+            None => Vec::new(),
+        };
+        encode_success(
+            id,
+            ResponseResult::PaneCodeBlocks {
+                pane_id: target.pane_id,
+                blocks,
+            },
+        )
+    }
+
     pub(super) fn handle_pane_copy_motion(
         &mut self,
         id: String,

@@ -1555,3 +1555,111 @@ fn agent_pane_drag_clears_click_count_so_subsequent_click_is_not_triple_click() 
     assert!(!next_click.requests.is_empty());
     assert!(state.line_selection_gesture.is_none());
 }
+
+#[test]
+fn code_block_copy_pill_fetches_renders_hovers_and_copies_without_forwarding_to_agent() {
+    let lines = [
+        "  Run this locally on the Mac:                              ",
+        "                                                            ",
+        "  security add-generic-password -U -a \"$USER\" -s            ",
+        "  codex-tfy-api-key -w \"$(jq -r                             ",
+        "  '.env.ANTHROPIC_CUSTOM_HEADERS' ~/.claude/settings.json | ",
+        "  sed 's/^x-tfy-api-key: //')\"                              ",
+        "                                                            ",
+        "  prompt>                                                   ",
+    ];
+    let mut state = line_selection_state(true, &lines, true, true);
+    state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
+
+    let mut tick = ClientShellInput::default();
+    state.tick_code_blocks(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        &mut tick,
+    );
+    let [ClientShellAction::Endpoint { request, .. }] = &tick.actions[..] else {
+        panic!("expected pane.code_blocks request");
+    };
+    assert!(matches!(
+        &request.method,
+        crate::api::schema::Method::PaneCodeBlocks(target) if target.pane_id == "pane_1"
+    ));
+    let raw_cmd = "security add-generic-password -U -a \"$USER\" -s codex-tfy-api-key -w \"$(jq -r '.env.ANTHROPIC_CUSTOM_HEADERS' ~/.claude/settings.json | sed 's/^x-tfy-api-key: //')\"";
+    let (repaint, _) = state.handle_endpoint_result(
+        "boot-1",
+        &request.id,
+        Ok(crate::api::schema::ResponseResult::PaneCodeBlocks {
+            pane_id: "pane_1".into(),
+            blocks: vec![raw_cmd.to_owned()],
+        }),
+    );
+    assert!(repaint);
+
+    let frame = state.compose(106, 20).expect("frame with copy pill");
+    assert_eq!(state.hits.copy_buttons.len(), 1);
+    let button = state.hits.copy_buttons[0].clone();
+    assert_eq!(button.rect.width, 6);
+    let rendered: String = (0..6u16)
+        .map(|dx| {
+            let idx = usize::from(button.rect.y) * usize::from(frame.width)
+                + usize::from(button.rect.x + dx);
+            frame.cells[idx].symbol.as_str()
+        })
+        .collect();
+    assert_eq!(rendered, "[copy]");
+
+    let hover = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: button.rect.x + 1,
+        row: button.rect.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(hover.repaint);
+    assert_eq!(state.code_blocks.hovered_button, Some(0));
+
+    let click = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: button.rect.x + 1,
+        row: button.rect.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    assert!(
+        click.requests.is_empty(),
+        "clicking [copy] must not forward click to mouse-reporting agent"
+    );
+    assert!(matches!(
+        &click.actions[..],
+        [ClientShellAction::ClipboardWrite(bytes)] if bytes.as_slice() == raw_cmd.as_bytes()
+    ));
+
+    let copied_frame = state.compose(106, 20).expect("frame with copied badge");
+    let badge: String = (0..6u16)
+        .map(|dx| {
+            let idx = usize::from(button.rect.y) * usize::from(copied_frame.width)
+                + usize::from(button.rect.x + dx);
+            copied_frame.cells[idx].symbol.as_str()
+        })
+        .collect();
+    assert_eq!(badge, "[✓ ok]");
+
+    let mut expire = ClientShellInput::default();
+    state.tick_code_blocks(
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        &mut expire,
+    );
+    assert!(expire.repaint);
+}
+
+#[test]
+fn code_block_copy_pills_skip_rpc_when_server_does_not_advertise_method() {
+    let lines = ["    sudo apt update                                         "];
+    let mut state = line_selection_state(true, &lines, false, true);
+    state.set_endpoint_methods(Some(vec!["pane.selection.read".into()]));
+
+    let mut tick = ClientShellInput::default();
+    state.tick_code_blocks(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        &mut tick,
+    );
+    assert!(tick.actions.is_empty());
+    assert!(state.visible_endpoint_notice.is_none());
+}

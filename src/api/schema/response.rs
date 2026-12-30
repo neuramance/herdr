@@ -250,6 +250,10 @@ pub enum ResponseResult {
     PaneLinkResolved {
         regions: Vec<super::panes::PaneLinkRegion>,
     },
+    PaneCodeBlocks {
+        pane_id: String,
+        blocks: Vec<String>,
+    },
     PaneLinkActivated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,

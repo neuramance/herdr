@@ -729,6 +729,7 @@ impl ClientShellState {
                 self.tab_bar_scope_toggle_hovered = scope_toggle_hovered;
                 outcome.repaint = true;
             }
+            self.update_copy_button_hover(point, outcome);
         }
         if self.mode == ClientShellMode::Navigate
             && self.workspace_preview_action_blocked()
@@ -2272,6 +2273,9 @@ impl ClientShellState {
                         hit,
                         tab_id,
                     });
+                    return;
+                }
+                if self.handle_copy_button_click(point, outcome) {
                     return;
                 }
                 let pane_hit = self

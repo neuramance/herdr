@@ -5852,6 +5852,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.code_blocks",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.rename",
               "type": "string"
             },
@@ -10266,6 +10282,29 @@
               "required": [
                 "type",
                 "regions"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "blocks": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_code_blocks",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "blocks"
               ],
               "type": "object"
             },

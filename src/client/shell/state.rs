@@ -99,6 +99,7 @@ pub(super) struct ShellHitMap {
     pub(super) tabs: Vec<TabHit>,
     pub(super) tab_bar_scope_toggle: Rect,
     pub(super) panes: Vec<PaneHit>,
+    pub(super) copy_buttons: Vec<CopyButtonHit>,
     pub(super) popup: Option<PaneHit>,
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
@@ -683,6 +684,10 @@ pub(super) enum PendingEndpointKind {
     PaneLinkResolve {
         target: super::link_hover::LinkHoverTarget,
     },
+    PaneCodeBlocks {
+        pane_id: String,
+        revision: Option<u64>,
+    },
     PaneLinkActivate {
         pane_id: String,
         inner_rect: Rect,
@@ -965,6 +970,7 @@ pub(crate) struct ClientShellState {
     pub(super) line_selection_gesture: Option<ClientLineSelection>,
     pub(super) line_selection_generation: u64,
     pub(super) suppress_pane_clipboard_until: Option<std::time::Instant>,
+    pub(super) code_blocks: ClientCodeBlocksState,
     pub(super) copy_mode: Option<ClientCopyModeState>,
     pub(super) copy_session_generation: u64,
     pub(super) copy_operation_in_flight: bool,
@@ -1143,6 +1149,7 @@ impl ClientShellState {
             line_selection_gesture: None,
             line_selection_generation: 0,
             suppress_pane_clipboard_until: None,
+            code_blocks: ClientCodeBlocksState::default(),
             copy_mode: None,
             copy_session_generation: 0,
             copy_operation_in_flight: false,
@@ -1337,6 +1344,7 @@ impl ClientShellState {
         self.word_selection_gesture = None;
         self.line_selection_gesture = None;
         self.suppress_pane_clipboard_until = None;
+        self.code_blocks.reset();
         self.copy_mode = None;
         if self.mode == ClientShellMode::Copy {
             self.mode = ClientShellMode::Terminal;
@@ -1666,6 +1674,7 @@ impl ClientShellState {
         }
         self.resume_mobile_switcher_if_ready();
         self.reconcile_input_source();
+        self.schedule_code_blocks_refresh(false);
     }
 
     pub(crate) fn has_presented_surface(&self) -> bool {
@@ -1885,6 +1894,7 @@ impl ClientShellState {
         self.invalidate_link_hover();
         self.resume_mobile_switcher_if_ready();
         self.reconcile_input_source();
+        self.schedule_code_blocks_refresh(false);
     }
 
     pub(crate) fn tick_popup_pending(&mut self, now: std::time::Instant) {
@@ -1961,6 +1971,7 @@ impl ClientShellState {
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
+            .chain(self.code_blocks.next_deadline())
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

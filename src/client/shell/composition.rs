@@ -419,6 +419,8 @@ impl ClientShellState {
             frame.replace_from_ratatui_buffer_preserving_effects(&composed, cursor);
         }
         self.render_link_hover(&mut frame, &mut occlusion);
+        let copy_buttons = self.render_code_block_copy_buttons(&mut frame, &mut occlusion);
+        self.hits.copy_buttons = copy_buttons;
         if self.mode == ClientShellMode::Copy {
             frame.cursor = None;
             if let Some(copy_mode) = self.copy_mode.as_ref() {
