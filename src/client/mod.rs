@@ -27,6 +27,7 @@ mod frame_output;
 #[cfg(test)]
 mod frame_output_tests;
 mod handshake;
+mod hot_reload;
 mod image_files;
 mod input;
 mod loop_config;
@@ -182,6 +183,11 @@ fn run_client_with_mode(
     attach_escape: Option<AttachEscapeState>,
     log_message: &'static str,
 ) -> io::Result<()> {
+    #[cfg(unix)]
+    let startup_exe = std::env::current_exe().ok();
+    #[cfg(unix)]
+    let startup_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
     init_logging();
 
     let loaded_config = crate::config::Config::load();
@@ -191,6 +197,7 @@ fn run_client_with_mode(
     #[cfg(not(windows))]
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let client_rendered_shell = attach_request.is_none();
+    let hot_reload_resume = client_rendered_shell && hot_reload::is_hot_reload_resume();
     let socket_path = client_socket_path();
     let keybinding_source = client_shell_keybinding_source();
     let startup_config_diagnostic =
@@ -268,7 +275,7 @@ fn run_client_with_mode(
     let mut terminal_guard = if direct_attach {
         setup_direct_attach_terminal(mouse_capture)
     } else {
-        setup_terminal(mouse_capture)
+        setup_terminal(mouse_capture, hot_reload_resume)
     }
     .map_err(|err| {
         eprintln!("nerdr: failed to set up terminal: {err}");
@@ -352,6 +359,9 @@ fn run_client_with_mode(
         .map_err(io::Error::other)?;
 
     let should_quit = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let mut pid_registration = (client_rendered_shell && !is_remote_client_process())
+        .then(|| hot_reload::ClientPidRegistration::register(&socket_path));
 
     // ctrlc's "termination" feature also catches SIGTERM/SIGHUP so direct
     // termination signals still run the quit path and TerminalGuard::Drop.
@@ -371,13 +381,30 @@ fn run_client_with_mode(
             cell_width_px,
             cell_height_px,
             exact_cell_size,
-            should_quit,
+            should_quit.clone(),
             loop_config,
             attach_escape,
             &terminal_guard,
         )
         .await
     });
+
+    #[cfg(unix)]
+    if matches!(result, Ok(ClientLoopExit::HotReload)) {
+        should_quit.store(true, Ordering::Release);
+        if let Some(exe) = startup_exe {
+            let _ = terminal_guard.prepare_hot_reload();
+            rt.shutdown_timeout(Duration::from_millis(50));
+            crate::logging::shutdown("client");
+            if let Some(registration) = pid_registration.as_mut() {
+                registration.disarm_for_exec();
+            }
+            let err = hot_reload::exec_hot_reload(&exe, &startup_args);
+            let _ = terminal_guard.restore_after_failed_hot_reload();
+            let _ = writeln!(io::stderr(), "nerdr: hot reload failed: {err}");
+            std::process::exit(1);
+        }
+    }
 
     // Restore the terminal before printing any final status message.
     let terminal_restore_failed = terminal_guard.restore().is_err();
@@ -432,6 +459,13 @@ fn graphics_owner_is_active(
             .is_some_and(|shell| shell.endpoint_is_active(owner))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientLoopExit {
+    Quit,
+    #[cfg(unix)]
+    HotReload,
+}
+
 /// The main client event loop.
 ///
 /// Uses a threaded architecture:
@@ -451,7 +485,7 @@ async fn run_client_loop(
     mut config: ClientLoopConfig,
     attach_escape: Option<AttachEscapeState>,
     _terminal_guard: &TerminalGuard,
-) -> Result<(), ClientError> {
+) -> Result<ClientLoopExit, ClientError> {
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
@@ -691,6 +725,14 @@ async fn run_client_loop(
     let mut power_monitor = crate::platform::HostPowerMonitor::start(
         state.shell.is_some() && !is_remote_client && state.attach_escape.is_none(),
     );
+    #[cfg(unix)]
+    let mut reload_signal = (state.shell.is_some()
+        && !is_remote_client
+        && state.attach_escape.is_none())
+    .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok())
+    .flatten();
+    #[cfg(unix)]
+    let mut hot_reload_requested = false;
     #[cfg(windows)]
     let mut stdin_open = true;
     while !should_quit.load(Ordering::Acquire) {
@@ -875,6 +917,16 @@ async fn run_client_loop(
         } else {
             tokio::select! {
                 biased;
+                _ = async {
+                    match reload_signal.as_mut() {
+                        Some(signal) => signal.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    hot_reload_requested = true;
+                    should_quit.store(true, Ordering::Release);
+                    break;
+                }
                 ev = power_monitor.recv() => ClientLoopEvent::HostPower(ev),
                 _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
                 ev = supervisor_rx.recv() => ev.map(ClientLoopEvent::EndpointSupervisor).unwrap_or(ClientLoopEvent::Timer),
@@ -914,7 +966,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(ClientLoopExit::Quit);
                     }
                 }
             }
@@ -1030,7 +1082,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(ClientLoopExit::Quit);
                     }
                     continue;
                 }
@@ -1074,7 +1126,7 @@ async fn run_client_loop(
                         }
                         AttachInputAction::Detach => {
                             let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
-                            return Ok(());
+                            return Ok(ClientLoopExit::Quit);
                         }
                         AttachInputAction::None => continue,
                     }
@@ -1222,7 +1274,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(ClientLoopExit::Quit);
                     }
                     continue;
                 }
@@ -1336,7 +1388,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(ClientLoopExit::Quit);
                     }
                     continue;
                 }
@@ -1363,14 +1415,14 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(ClientLoopExit::Quit);
                     }
                 }
             }
             ClientLoopEvent::TerminalUnavailable(err) => {
                 info!(err = %err, "client terminal unavailable; detaching");
                 let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
-                return Ok(());
+                return Ok(ClientLoopExit::Quit);
             }
             ClientLoopEvent::Resize(
                 new_cols,
@@ -2107,7 +2159,7 @@ async fn run_client_loop(
                                 &mut prefix_input_source,
                                 &mut scheduled_activation,
                             )? {
-                                return Ok(());
+                                return Ok(ClientLoopExit::Quit);
                             }
                         }
                     }
@@ -2478,7 +2530,7 @@ async fn run_client_loop(
                         &mut prefix_input_source,
                         &mut scheduled_activation,
                     )? {
-                        return Ok(());
+                        return Ok(ClientLoopExit::Quit);
                     }
                 }
             }
@@ -2490,7 +2542,11 @@ async fn run_client_loop(
     let _ = write_to_server(&mut write_stream, &detach);
     let _ = io::stdout().flush();
 
-    Ok(())
+    #[cfg(unix)]
+    if hot_reload_requested {
+        return Ok(ClientLoopExit::HotReload);
+    }
+    Ok(ClientLoopExit::Quit)
 }
 
 fn effective_endpoint_profiles(

@@ -28,8 +28,11 @@ use super::frame_output::clear_received_kitty_graphics;
 /// Sets up the terminal for client mode (raw mode, optional mouse, keyboard enhancements).
 ///
 /// Returns a guard that restores the terminal when dropped.
-pub(super) fn setup_terminal(mouse_capture: bool) -> io::Result<TerminalGuard> {
-    setup_terminal_with_capabilities(true, mouse_capture)
+pub(super) fn setup_terminal(
+    mouse_capture: bool,
+    hot_reload_resume: bool,
+) -> io::Result<TerminalGuard> {
+    setup_terminal_with_capabilities(true, mouse_capture, hot_reload_resume)
 }
 
 /// Sets up a direct attach terminal.
@@ -38,14 +41,19 @@ pub(super) fn setup_terminal(mouse_capture: bool) -> io::Result<TerminalGuard> {
 /// capture lets wheel events drive the attached viewport or reach child
 /// programs that requested mouse input.
 pub(super) fn setup_direct_attach_terminal(mouse_capture: bool) -> io::Result<TerminalGuard> {
-    setup_terminal_with_capabilities(false, mouse_capture)
+    setup_terminal_with_capabilities(false, mouse_capture, false)
 }
 
 pub(super) fn setup_terminal_with_capabilities(
     enable_client_protocols: bool,
     mouse_capture: bool,
+    hot_reload_resume: bool,
 ) -> io::Result<TerminalGuard> {
-    ratatui::init();
+    if hot_reload_resume {
+        crossterm::terminal::enable_raw_mode()?;
+    } else {
+        ratatui::init();
+    }
     let mut terminal_guard = TerminalGuard {
         host_escape_disambiguation_active: false,
         host_sgr_pixel_mouse: None,
@@ -883,6 +891,42 @@ impl TerminalGuard {
             #[cfg(windows)]
             &self.restore_windows_input_mode,
         )
+    }
+
+    #[cfg(unix)]
+    pub(super) fn prepare_hot_reload(&mut self) -> io::Result<()> {
+        if self.restore_claimed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.restored = true;
+        let _ = clear_received_kitty_graphics(&mut io::stdout());
+        if self.reset_modify_other_keys {
+            let _ = io::stdout().write_all(b"\x1b[>4;0m");
+            let _ = io::stdout().flush();
+        }
+        if self.reset_keyboard_enhancements {
+            let _ = pop_keyboard_enhancement_flags();
+        }
+        let _ = execute!(
+            io::stdout(),
+            EnableLineWrap,
+            DisableFocusChange,
+            DisableBracketedPaste
+        );
+        let _ = set_mouse_capture(false, false);
+        let raw_result = crossterm::terminal::disable_raw_mode();
+        let flush_result = io::stdout().flush();
+        raw_result.and(flush_result)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn restore_after_failed_hot_reload(&mut self) -> io::Result<()> {
+        let restore_result = ratatui::try_restore();
+        let postlude_result = write_terminal_restore_postlude(
+            &mut io::stdout(),
+            self.reset_host_color_scheme_reports,
+        );
+        restore_result.and(postlude_result)
     }
 }
 
