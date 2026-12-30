@@ -10,7 +10,7 @@ use bytes::Bytes;
 use portable_pty::CommandBuilder;
 #[cfg(all(test, unix))]
 use portable_pty::{native_pty_system, PtySize};
-use ratatui::{layout::Rect, Frame};
+use ratatui::layout::Rect;
 #[cfg(test)]
 use tokio::sync::watch;
 use tokio::sync::{mpsc, Notify};
@@ -48,8 +48,9 @@ pub(crate) use self::terminal::test_encode_key_for_app;
 pub use self::terminal::InputState;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
-    TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
-    TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalWordMotion,
+    PaneSurfaceMeta, TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome,
+    TerminalReadSnapshot, TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint,
+    TerminalWordMotion,
 };
 pub use self::{
     state::PaneState,
@@ -3588,8 +3589,29 @@ impl PaneRuntime {
         result
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
-        self.terminal.render(frame, area, show_cursor);
+    pub fn render_to_buffer(
+        &self,
+        buf: &mut ratatui::buffer::Buffer,
+        area: Rect,
+        show_cursor: bool,
+    ) -> Option<(u16, u16)> {
+        self.terminal.render_to_buffer(buf, area, show_cursor)
+    }
+
+    pub(crate) fn render_to_frame_cells(
+        &self,
+        cells: &mut [crate::protocol::CellData],
+        frame_width: u16,
+        area: Rect,
+        show_cursor: bool,
+        hyperlinks: &mut Vec<String>,
+    ) -> Option<(u16, u16)> {
+        self.terminal
+            .render_to_frame_cells(cells, frame_width, area, show_cursor, hyperlinks)
+    }
+
+    pub(crate) fn surface_pane_meta(&self) -> PaneSurfaceMeta {
+        self.terminal.surface_pane_meta()
     }
 
     pub(crate) fn collect_dirty_patch_snapshot(

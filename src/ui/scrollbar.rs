@@ -2,10 +2,8 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Style},
-    Frame,
 };
 
-use crate::app::AppState;
 use crate::layout::PaneInfo;
 
 pub(crate) fn pane_scrollbar_rect(info: &PaneInfo) -> Option<Rect> {
@@ -180,26 +178,5 @@ pub(crate) fn render_pane_scrollbar_buffer(
         track_color,
         thumb_color,
         thumb_symbol,
-    );
-}
-
-pub(super) fn render_pane_scrollbar(
-    app: &AppState,
-    frame: &mut Frame,
-    info: &PaneInfo,
-    rt: &crate::terminal::TerminalRuntime,
-) {
-    let Some(metrics) = rt.scroll_metrics() else {
-        return;
-    };
-    let Some(track) = pane_scrollbar_rect(info) else {
-        return;
-    };
-    render_pane_scrollbar_buffer(
-        frame.buffer_mut(),
-        metrics,
-        track,
-        &app.palette,
-        info.is_focused,
     );
 }

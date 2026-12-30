@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::{layout::Rect, Frame};
+#[cfg(test)]
+use ratatui::Frame;
 #[cfg(any(unix, test))]
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -103,6 +105,14 @@ pub struct TerminalCursorState {
     pub visible: bool,
     /// DECSCUSR parameter (0–6). 0 means terminal default.
     pub shape: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PaneSurfaceMeta {
+    pub(crate) scroll: Option<ScrollMetrics>,
+    pub(crate) mouse_reporting: bool,
+    pub(crate) sgr_pixel_mouse: bool,
+    pub(crate) alternate_screen_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +213,8 @@ pub(crate) struct GhosttyPaneCore {
     #[cfg(windows)]
     recent_fallback: windows_recent_fallback::Cache,
     pub render_state: crate::ghostty::RenderState,
+    cached_row_iterator: Option<crate::ghostty::RowIterator>,
+    cached_row_cells: Option<crate::ghostty::RowCells>,
     pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
@@ -465,6 +477,10 @@ impl PaneTerminal {
         self.ghostty.alternate_screen_active()
     }
 
+    pub(crate) fn surface_pane_meta(&self) -> PaneSurfaceMeta {
+        self.ghostty.surface_pane_meta()
+    }
+
     pub fn wheel_routing(&self) -> Option<crate::pane::WheelRouting> {
         self.ghostty.wheel_routing()
     }
@@ -544,8 +560,30 @@ impl PaneTerminal {
         self.ghostty.extract_selection(selection)
     }
 
+    #[cfg(test)]
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
         self.ghostty.render(frame, area, show_cursor);
+    }
+
+    pub fn render_to_buffer(
+        &self,
+        buf: &mut ratatui::buffer::Buffer,
+        area: Rect,
+        show_cursor: bool,
+    ) -> Option<(u16, u16)> {
+        self.ghostty.render_to_buffer(buf, area, show_cursor)
+    }
+
+    pub(crate) fn render_to_frame_cells(
+        &self,
+        cells: &mut [CellData],
+        frame_width: u16,
+        area: Rect,
+        show_cursor: bool,
+        hyperlinks: &mut Vec<String>,
+    ) -> Option<(u16, u16)> {
+        self.ghostty
+            .render_to_frame_cells(cells, frame_width, area, show_cursor, hyperlinks)
     }
 
     pub fn collect_dirty_patch(
@@ -1189,6 +1227,8 @@ impl GhosttyPaneTerminal {
                 #[cfg(windows)]
                 recent_fallback: windows_recent_fallback::Cache::default(),
                 render_state,
+                cached_row_iterator: None,
+                cached_row_cells: None,
                 kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
@@ -1903,6 +1943,39 @@ impl GhosttyPaneTerminal {
         })
     }
 
+    pub(crate) fn surface_pane_meta(&self) -> PaneSurfaceMeta {
+        #[cfg(test)]
+        self.scroll_metrics_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Ok(core) = self.core.lock() else {
+            return PaneSurfaceMeta::default();
+        };
+        let scroll = core
+            .terminal
+            .scrollbar()
+            .ok()
+            .map(|scrollbar| ScrollMetrics {
+                offset_from_bottom: scrollbar
+                    .total
+                    .saturating_sub(scrollbar.offset.saturating_add(scrollbar.len)),
+                max_offset_from_bottom: scrollbar.total.saturating_sub(scrollbar.len),
+                viewport_rows: scrollbar.len,
+            });
+        let mouse_reporting = core.terminal.mouse_tracking_enabled().unwrap_or(false);
+        let sgr_pixel_mouse = core
+            .terminal
+            .mode_get(crate::ghostty::MODE_MOUSE_SGR_PIXELS)
+            .unwrap_or(false);
+        let alternate_screen_active =
+            core.terminal.active_screen().ok() == Some(crate::ghostty::ActiveScreen::Alternate);
+        PaneSurfaceMeta {
+            scroll,
+            mouse_reporting,
+            sgr_pixel_mouse,
+            alternate_screen_active,
+        }
+    }
+
     // This aggregate snapshot performs multiple terminal queries. Pane-scaled
     // callers should add a narrow accessor instead.
     #[cfg(any(unix, test))]
@@ -2354,16 +2427,28 @@ impl GhosttyPaneTerminal {
             .unwrap_or_else(|| vec![None; image_ids.len()])
     }
 
+    #[cfg(test)]
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        if let Some(pos) = self.render_to_buffer(frame.buffer_mut(), area, show_cursor) {
+            frame.set_cursor_position(pos);
+        }
+    }
+
+    pub fn render_to_buffer(
+        &self,
+        buf: &mut ratatui::buffer::Buffer,
+        area: Rect,
+        show_cursor: bool,
+    ) -> Option<(u16, u16)> {
         let Ok(mut core) = self.core.lock() else {
-            return;
+            return None;
         };
         if core
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false)
         {
-            return;
+            return None;
         }
         let host_theme = core.host_terminal_theme;
         let initial_default_foreground = core.initial_default_foreground;
@@ -2371,11 +2456,13 @@ impl GhosttyPaneTerminal {
         let GhosttyPaneCore {
             terminal,
             render_state,
+            cached_row_iterator,
+            cached_row_cells,
             decscusr_tracker,
             ..
         } = &mut *core;
         if render_state.update(terminal).is_err() {
-            return;
+            return None;
         }
         let colors = render_state.colors().ok();
         let default_bg = colors
@@ -2388,65 +2475,113 @@ impl GhosttyPaneTerminal {
             .zip(terminal.default_palette().ok())
             .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
         let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
+        let row_palette = RowStylePalette::new(
+            default_fg,
+            default_bg,
+            resolved_fg,
+            resolved_bg,
+            palette_overrides.as_ref(),
+        );
 
-        let mut row_iterator = match crate::ghostty::RowIterator::new() {
-            Ok(iterator) => iterator,
-            Err(_) => return,
+        let Ok((row_iterator, row_cells)) =
+            ensure_render_iters(cached_row_iterator, cached_row_cells)
+        else {
+            return None;
         };
-        let mut row_cells = match crate::ghostty::RowCells::new() {
-            Ok(cells) => cells,
-            Err(_) => return,
-        };
+        let packed_layout = crate::ghostty::packed_cell_layout();
         {
-            let buf = frame.buffer_mut();
-            let mut rows = match render_state.populate_row_iterator(&mut row_iterator) {
+            let mut rows = match render_state.populate_row_iterator(row_iterator) {
                 Ok(rows) => rows,
-                Err(_) => return,
+                Err(_) => return None,
             };
-            let mut grapheme_bytes = Vec::new();
-            let mut symbol_scratch = String::new();
+            let mut symbol_scratch = SymbolScratch::new();
             let mut y = 0u16;
             while y < area.height && rows.next() {
-                let mut cells = match rows.populate_cells(&mut row_cells) {
-                    Ok(cells) => cells,
-                    Err(_) => break,
-                };
-                let mut x = 0u16;
-                while x < area.width && cells.next() {
-                    let basic = cells.basic_data().unwrap_or_default();
-                    let style = ghostty_cell_style(
-                        &cells,
-                        &basic,
-                        default_fg,
-                        default_bg,
-                        resolved_fg,
-                        resolved_bg,
-                        palette_overrides.as_ref(),
-                    );
-                    let symbol = match ghostty_buffer_symbol_into(
-                        &cells,
-                        basic.wide,
-                        hide_kitty_placeholders,
-                        &mut grapheme_bytes,
-                        &mut symbol_scratch,
-                    ) {
-                        Ok(symbol) => symbol,
-                        Err(_) => {
-                            symbol_scratch.clear();
-                            symbol_scratch.push_str(ghostty_blank_symbol_for_width(basic.wide));
-                            symbol_scratch.as_str()
+                if let (Some(packed), Ok(raw_slice)) = (packed_layout, rows.raw_cells()) {
+                    let row_len = raw_slice.len().min(usize::from(area.width));
+                    let mut style_cache = RowStyleCache::new();
+                    let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+                    for (x_idx, &raw) in raw_slice.iter().take(row_len).enumerate() {
+                        let cell = &mut buf[(area.x + x_idx as u16, area.y + y)];
+                        if packed.is_default_blank(raw) {
+                            ghostty_reset_cell(cell, default_fg, default_bg);
+                            continue;
                         }
+                        let tag = packed.content_tag(raw);
+                        let content_bg = packed_content_bg_color(packed, tag, raw);
+                        let style = style_cache.resolve_style(
+                            packed.style_id(raw),
+                            content_bg,
+                            x_idx as u16,
+                            &row_palette,
+                            &mut cell_cursor,
+                        );
+                        let symbol = packed_buffer_symbol(
+                            packed,
+                            raw,
+                            x_idx as u16,
+                            hide_kitty_placeholders,
+                            &mut cell_cursor,
+                            &mut symbol_scratch,
+                        );
+                        cell.reset();
+                        cell.set_symbol(symbol);
+                        cell.set_style(style);
+                    }
+                    for x in (row_len as u16)..area.width {
+                        let cell = &mut buf[(area.x + x, area.y + y)];
+                        ghostty_reset_cell(cell, default_fg, default_bg);
+                    }
+                } else {
+                    let mut cells = match rows.populate_cells(row_cells) {
+                        Ok(cells) => cells,
+                        Err(_) => break,
                     };
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    cell.reset();
-                    cell.set_symbol(symbol);
-                    cell.set_style(style);
-                    x += 1;
-                }
-                while x < area.width {
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    ghostty_reset_cell(cell, default_fg, default_bg);
-                    x += 1;
+                    let mut x = 0u16;
+                    while x < area.width && cells.next() {
+                        if cells.is_default_blank().unwrap_or(false) {
+                            let cell = &mut buf[(area.x + x, area.y + y)];
+                            ghostty_reset_cell(cell, default_fg, default_bg);
+                            x += 1;
+                            continue;
+                        }
+                        let basic = cells.basic_data().unwrap_or_default();
+                        let style = ghostty_cell_style(
+                            &cells,
+                            &basic,
+                            default_fg,
+                            default_bg,
+                            resolved_fg,
+                            resolved_bg,
+                            palette_overrides.as_ref(),
+                        );
+                        let symbol = match ghostty_buffer_symbol_into(
+                            &cells,
+                            basic.wide,
+                            hide_kitty_placeholders,
+                            &mut symbol_scratch.grapheme_bytes,
+                            &mut symbol_scratch.symbol,
+                        ) {
+                            Ok(symbol) => symbol,
+                            Err(_) => {
+                                symbol_scratch.symbol.clear();
+                                symbol_scratch
+                                    .symbol
+                                    .push_str(ghostty_blank_symbol_for_width(basic.wide));
+                                symbol_scratch.symbol.as_str()
+                            }
+                        };
+                        let cell = &mut buf[(area.x + x, area.y + y)];
+                        cell.reset();
+                        cell.set_symbol(symbol);
+                        cell.set_style(style);
+                        x += 1;
+                    }
+                    while x < area.width {
+                        let cell = &mut buf[(area.x + x, area.y + y)];
+                        ghostty_reset_cell(cell, default_fg, default_bg);
+                        x += 1;
+                    }
                 }
                 y += 1;
             }
@@ -2459,7 +2594,7 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        ghostty_clear_render_dirty(render_state, area.height);
+        ghostty_clear_render_dirty(render_state, cached_row_iterator, area.height);
 
         let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
         if show_cursor {
@@ -2467,10 +2602,302 @@ impl GhosttyPaneTerminal {
                 effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
             {
                 if cursor.x < area.width && cursor.y < area.height {
-                    frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
+                    return Some((area.x + cursor.x, area.y + cursor.y));
                 }
             }
         }
+        None
+    }
+
+    pub(crate) fn render_to_frame_cells(
+        &self,
+        frame_cells: &mut [CellData],
+        frame_width: u16,
+        area: Rect,
+        show_cursor: bool,
+        hyperlinks: &mut Vec<String>,
+    ) -> Option<(u16, u16)> {
+        if area.width == 0 || area.height == 0 || frame_width == 0 {
+            return None;
+        }
+        let Ok(mut core) = self.core.lock() else {
+            return None;
+        };
+        if core
+            .terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let host_theme = core.host_terminal_theme;
+        let initial_default_foreground = core.initial_default_foreground;
+        let initial_default_background = core.initial_default_background;
+        let GhosttyPaneCore {
+            terminal,
+            render_state,
+            cached_row_iterator,
+            cached_row_cells,
+            decscusr_tracker,
+            ..
+        } = &mut *core;
+        if render_state.update(terminal).is_err() {
+            return None;
+        }
+        let colors = render_state.colors().ok();
+        let default_bg = colors
+            .and_then(|c| ghostty_default_bg(c.background, host_theme, initial_default_background));
+        let default_fg = colors
+            .and_then(|c| ghostty_default_fg(c.foreground, host_theme, initial_default_foreground));
+        let resolved_fg = colors.map(|c| ghostty_color(c.foreground));
+        let resolved_bg = colors.map(|c| ghostty_color(c.background));
+        let palette_overrides = colors
+            .zip(terminal.default_palette().ok())
+            .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
+        let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
+        let row_palette = RowStylePalette::new(
+            default_fg,
+            default_bg,
+            resolved_fg,
+            resolved_bg,
+            palette_overrides.as_ref(),
+        );
+        let blank = blank_cell_data(default_fg, default_bg);
+        let default_is_reset = blank.fg == 0 && blank.bg == 0 && blank.modifier == 0;
+
+        let Ok((row_iterator, row_cells)) =
+            ensure_render_iters(cached_row_iterator, cached_row_cells)
+        else {
+            return None;
+        };
+        let packed_layout = crate::ghostty::packed_cell_layout();
+        let fw = usize::from(frame_width);
+        let ax = usize::from(area.x);
+        let ay = usize::from(area.y);
+        let aw = usize::from(area.width);
+        let mut hyperlink_map: Option<std::collections::HashMap<String, u32>> = None;
+        {
+            let mut rows = match render_state.populate_row_iterator(row_iterator) {
+                Ok(rows) => rows,
+                Err(_) => return None,
+            };
+            let mut symbol_scratch = SymbolScratch::new();
+            let mut y = 0u16;
+            while y < area.height && rows.next() {
+                let row_start = (ay + usize::from(y)) * fw + ax;
+                let Some(dst_row) = frame_cells.get_mut(row_start..row_start + aw) else {
+                    break;
+                };
+                if let (Some(packed), Ok(raw_slice)) = (packed_layout, rows.raw_cells()) {
+                    let row_len = raw_slice.len().min(aw);
+                    let active_len = if default_is_reset {
+                        raw_slice[..row_len]
+                            .iter()
+                            .rposition(|&raw| !packed.is_default_blank(raw))
+                            .map_or(0, |last| last + 1)
+                    } else {
+                        row_len
+                    };
+                    let mut style_cache = RowStyleCache::new();
+                    let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+                    for (x_idx, &raw) in raw_slice.iter().take(active_len).enumerate() {
+                        if packed.is_default_blank(raw) {
+                            if !default_is_reset {
+                                dst_row[x_idx] = CellData {
+                                    symbol: compact_str::CompactString::const_new(" "),
+                                    fg: blank.fg,
+                                    bg: blank.bg,
+                                    modifier: blank.modifier,
+                                    skip: false,
+                                    hyperlink: None,
+                                };
+                            }
+                            continue;
+                        }
+                        let tag = packed.content_tag(raw);
+                        let content_bg = packed_content_bg_color(packed, tag, raw);
+                        let (fg, bg, modifier) = style_cache.resolve_u32(
+                            packed.style_id(raw),
+                            content_bg,
+                            x_idx as u16,
+                            &row_palette,
+                            &mut cell_cursor,
+                        );
+                        let symbol = compact_str::CompactString::new(packed_buffer_symbol(
+                            packed,
+                            raw,
+                            x_idx as u16,
+                            hide_kitty_placeholders,
+                            &mut cell_cursor,
+                            &mut symbol_scratch,
+                        ));
+                        let hyperlink = if packed.has_hyperlink(raw) {
+                            terminal
+                                .viewport_hyperlink_uri(x_idx as u16, u32::from(y))
+                                .ok()
+                                .flatten()
+                                .map(|uri| {
+                                    let map = hyperlink_map.get_or_insert_with(|| {
+                                        hyperlinks
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, u)| (u.clone(), i as u32))
+                                            .collect()
+                                    });
+                                    if let Some(&idx) = map.get(&uri) {
+                                        idx
+                                    } else {
+                                        let idx = hyperlinks.len() as u32;
+                                        hyperlinks.push(uri.clone());
+                                        map.insert(uri, idx);
+                                        idx
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+                        dst_row[x_idx] = CellData {
+                            symbol,
+                            fg,
+                            bg,
+                            modifier,
+                            skip: false,
+                            hyperlink,
+                        };
+                    }
+                    if !default_is_reset {
+                        for cell in &mut dst_row[active_len..] {
+                            *cell = CellData {
+                                symbol: compact_str::CompactString::const_new(" "),
+                                fg: blank.fg,
+                                bg: blank.bg,
+                                modifier: blank.modifier,
+                                skip: false,
+                                hyperlink: None,
+                            };
+                        }
+                    }
+                } else {
+                    let mut cells = match rows.populate_cells(row_cells) {
+                        Ok(cells) => cells,
+                        Err(_) => break,
+                    };
+                    let mut x = 0usize;
+                    while x < aw && cells.next() {
+                        if cells.is_default_blank().unwrap_or(false) {
+                            if !default_is_reset {
+                                dst_row[x] = CellData {
+                                    symbol: compact_str::CompactString::const_new(" "),
+                                    fg: blank.fg,
+                                    bg: blank.bg,
+                                    modifier: blank.modifier,
+                                    skip: false,
+                                    hyperlink: None,
+                                };
+                            }
+                            x += 1;
+                            continue;
+                        }
+                        let basic = cells.basic_data().unwrap_or_default();
+                        let style = ghostty_cell_style(
+                            &cells,
+                            &basic,
+                            default_fg,
+                            default_bg,
+                            resolved_fg,
+                            resolved_bg,
+                            palette_overrides.as_ref(),
+                        );
+                        let symbol = match ghostty_buffer_symbol_into(
+                            &cells,
+                            basic.wide,
+                            hide_kitty_placeholders,
+                            &mut symbol_scratch.grapheme_bytes,
+                            &mut symbol_scratch.symbol,
+                        ) {
+                            Ok(symbol) => compact_str::CompactString::new(symbol),
+                            Err(_) => compact_str::CompactString::const_new(
+                                ghostty_blank_symbol_for_width(basic.wide),
+                            ),
+                        };
+                        let hyperlink = if basic.has_hyperlink {
+                            terminal
+                                .viewport_hyperlink_uri(x as u16, u32::from(y))
+                                .ok()
+                                .flatten()
+                                .map(|uri| {
+                                    let map = hyperlink_map.get_or_insert_with(|| {
+                                        hyperlinks
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, u)| (u.clone(), i as u32))
+                                            .collect()
+                                    });
+                                    if let Some(&idx) = map.get(&uri) {
+                                        idx
+                                    } else {
+                                        let idx = hyperlinks.len() as u32;
+                                        hyperlinks.push(uri.clone());
+                                        map.insert(uri, idx);
+                                        idx
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+                        let mut cell = cell_data_from_style(symbol, style);
+                        cell.hyperlink = hyperlink;
+                        dst_row[x] = cell;
+                        x += 1;
+                    }
+                    if !default_is_reset {
+                        for cell in &mut dst_row[x..] {
+                            *cell = CellData {
+                                symbol: compact_str::CompactString::const_new(" "),
+                                fg: blank.fg,
+                                bg: blank.bg,
+                                modifier: blank.modifier,
+                                skip: false,
+                                hyperlink: None,
+                            };
+                        }
+                    }
+                }
+                y += 1;
+            }
+            if !default_is_reset {
+                while y < area.height {
+                    let row_start = (ay + usize::from(y)) * fw + ax;
+                    if let Some(dst_row) = frame_cells.get_mut(row_start..row_start + aw) {
+                        for cell in dst_row {
+                            *cell = CellData {
+                                symbol: compact_str::CompactString::const_new(" "),
+                                fg: blank.fg,
+                                bg: blank.bg,
+                                modifier: blank.modifier,
+                                skip: false,
+                                hyperlink: None,
+                            };
+                        }
+                    }
+                    y += 1;
+                }
+            }
+        }
+
+        ghostty_clear_render_dirty(render_state, cached_row_iterator, area.height);
+
+        let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
+        if show_cursor {
+            if let Some(cursor) =
+                effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
+            {
+                if cursor.x < area.width && cursor.y < area.height {
+                    return Some((area.x + cursor.x, area.y + cursor.y));
+                }
+            }
+        }
+        None
     }
 
     pub fn collect_dirty_patch(
@@ -2596,14 +3023,22 @@ fn cursor_state_from_render_state(
 
 type VisibleHyperlinks = Vec<((u16, u16), String, String)>;
 
-fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, area_height: u16) {
+fn ghostty_clear_render_dirty(
+    render_state: &mut crate::ghostty::RenderState,
+    cached_row_iterator: &mut Option<crate::ghostty::RowIterator>,
+    area_height: u16,
+) {
     if render_state.rows().is_ok_and(|rows| area_height >= rows) && render_state.clean().is_ok() {
         return;
     }
-    let Ok(mut row_iterator) = crate::ghostty::RowIterator::new() else {
-        return;
+    let row_iterator = match cached_row_iterator {
+        Some(iter) => iter,
+        None => match crate::ghostty::RowIterator::new() {
+            Ok(iter) => cached_row_iterator.insert(iter),
+            Err(_) => return,
+        },
     };
-    let Ok(mut rows) = render_state.populate_row_iterator(&mut row_iterator) else {
+    let Ok(mut rows) = render_state.populate_row_iterator(row_iterator) else {
         return;
     };
     let mut y = 0u16;
@@ -2612,6 +3047,373 @@ fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, ar
         y += 1;
     }
     let _ = render_state.set_dirty(crate::ghostty::Dirty::Clean);
+}
+
+fn ensure_render_iters<'a>(
+    row_iterator: &'a mut Option<crate::ghostty::RowIterator>,
+    row_cells: &'a mut Option<crate::ghostty::RowCells>,
+) -> Result<
+    (
+        &'a mut crate::ghostty::RowIterator,
+        &'a mut crate::ghostty::RowCells,
+    ),
+    crate::ghostty::Error,
+> {
+    let iter = match row_iterator {
+        Some(iter) => iter,
+        None => row_iterator.insert(crate::ghostty::RowIterator::new()?),
+    };
+    let cells = match row_cells {
+        Some(cells) => cells,
+        None => row_cells.insert(crate::ghostty::RowCells::new()?),
+    };
+    Ok((iter, cells))
+}
+
+struct RowCellCursor<'a, 'b> {
+    rows: &'a crate::ghostty::RowIter<'b>,
+    row_cells: &'a mut crate::ghostty::RowCells,
+    populated: bool,
+}
+
+impl<'a, 'b> RowCellCursor<'a, 'b> {
+    #[inline]
+    fn new(
+        rows: &'a crate::ghostty::RowIter<'b>,
+        row_cells: &'a mut crate::ghostty::RowCells,
+    ) -> Self {
+        Self {
+            rows,
+            row_cells,
+            populated: false,
+        }
+    }
+
+    #[inline]
+    fn populate(&mut self) -> Result<crate::ghostty::RowCellIter<'_>, crate::ghostty::Error> {
+        if !self.populated {
+            let iter = self.rows.populate_cells(self.row_cells)?;
+            self.populated = true;
+            Ok(iter)
+        } else {
+            Ok(self.row_cells.as_iter_mut())
+        }
+    }
+}
+
+struct SymbolScratch {
+    grapheme_bytes: Vec<u8>,
+    symbol: String,
+}
+
+impl SymbolScratch {
+    fn new() -> Self {
+        Self {
+            grapheme_bytes: Vec::new(),
+            symbol: String::new(),
+        }
+    }
+}
+
+struct RowStylePalette<'a> {
+    default_fg: Option<Color>,
+    default_bg: Option<Color>,
+    resolved_fg: Option<Color>,
+    resolved_bg: Option<Color>,
+    palette_overrides: Option<&'a PaletteOverrides>,
+    default_style: Style,
+    default_fg_u32: u32,
+    default_bg_u32: u32,
+    default_mod_u16: u16,
+}
+
+impl<'a> RowStylePalette<'a> {
+    fn new(
+        default_fg: Option<Color>,
+        default_bg: Option<Color>,
+        resolved_fg: Option<Color>,
+        resolved_bg: Option<Color>,
+        palette_overrides: Option<&'a PaletteOverrides>,
+    ) -> Self {
+        let default_style = ghostty_default_style(default_fg, default_bg);
+        Self {
+            default_fg,
+            default_bg,
+            resolved_fg,
+            resolved_bg,
+            palette_overrides,
+            default_style,
+            default_fg_u32: crate::protocol::color_to_u32(default_style.fg.unwrap_or(Color::Reset)),
+            default_bg_u32: crate::protocol::color_to_u32(default_style.bg.unwrap_or(Color::Reset)),
+            default_mod_u16: crate::protocol::modifier_to_u16(default_style.add_modifier),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedRowStyle {
+    id: u16,
+    raw: crate::ghostty::CellStyle,
+    style: Style,
+    fg: u32,
+    bg: u32,
+    modifier: u16,
+}
+
+struct RowStyleCache([Option<CachedRowStyle>; 16]);
+
+impl RowStyleCache {
+    #[inline]
+    fn new() -> Self {
+        Self([None; 16])
+    }
+
+    #[inline]
+    fn fetch_entry(
+        &mut self,
+        style_id: u16,
+        x: u16,
+        palette: &RowStylePalette<'_>,
+        cursor: &mut RowCellCursor<'_, '_>,
+    ) -> Result<CachedRowStyle, crate::ghostty::Error> {
+        let slot = (style_id as usize) & 15;
+        if let Some(entry) = self.0[slot] {
+            if entry.id == style_id {
+                return Ok(entry);
+            }
+        }
+        let fetched = cursor.populate().and_then(|mut cells| {
+            cells.select(x)?;
+            cells.style()
+        })?;
+        let style = ghostty_style_from_cell_style(
+            &fetched,
+            None,
+            palette.default_fg,
+            palette.default_bg,
+            palette.resolved_fg,
+            palette.resolved_bg,
+            palette.palette_overrides,
+        );
+        let entry = CachedRowStyle {
+            id: style_id,
+            raw: fetched,
+            style,
+            fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),
+            bg: crate::protocol::color_to_u32(style.bg.unwrap_or(Color::Reset)),
+            modifier: crate::protocol::modifier_to_u16(style.add_modifier),
+        };
+        self.0[slot] = Some(entry);
+        Ok(entry)
+    }
+
+    #[inline]
+    fn resolve_style(
+        &mut self,
+        style_id: u16,
+        content_bg: Option<crate::ghostty::CellColor>,
+        x: u16,
+        palette: &RowStylePalette<'_>,
+        cursor: &mut RowCellCursor<'_, '_>,
+    ) -> Style {
+        if style_id == 0 {
+            return if let Some(bg_color) = content_bg {
+                ghostty_default_style(
+                    palette.default_fg,
+                    Some(ghostty_cell_color(bg_color, palette.palette_overrides)),
+                )
+            } else {
+                palette.default_style
+            };
+        }
+        let entry = match self.fetch_entry(style_id, x, palette, cursor) {
+            Ok(entry) => entry,
+            Err(_) => {
+                let raw = crate::ghostty::CellStyle::default();
+                let style = ghostty_style_from_cell_style(
+                    &raw,
+                    content_bg,
+                    palette.default_fg,
+                    palette.default_bg,
+                    palette.resolved_fg,
+                    palette.resolved_bg,
+                    palette.palette_overrides,
+                );
+                return style;
+            }
+        };
+        if content_bg.is_some() {
+            ghostty_style_from_cell_style(
+                &entry.raw,
+                content_bg,
+                palette.default_fg,
+                palette.default_bg,
+                palette.resolved_fg,
+                palette.resolved_bg,
+                palette.palette_overrides,
+            )
+        } else {
+            entry.style
+        }
+    }
+
+    #[inline]
+    fn resolve_u32_checked(
+        &mut self,
+        style_id: u16,
+        content_bg: Option<crate::ghostty::CellColor>,
+        x: u16,
+        palette: &RowStylePalette<'_>,
+        cursor: &mut RowCellCursor<'_, '_>,
+    ) -> Result<(u32, u32, u16), crate::ghostty::Error> {
+        if style_id == 0 {
+            return Ok(if let Some(bg_color) = content_bg {
+                (
+                    palette.default_fg_u32,
+                    crate::protocol::color_to_u32(ghostty_cell_color(
+                        bg_color,
+                        palette.palette_overrides,
+                    )),
+                    palette.default_mod_u16,
+                )
+            } else {
+                (
+                    palette.default_fg_u32,
+                    palette.default_bg_u32,
+                    palette.default_mod_u16,
+                )
+            });
+        }
+        let entry = self.fetch_entry(style_id, x, palette, cursor)?;
+        if content_bg.is_some() {
+            let st = ghostty_style_from_cell_style(
+                &entry.raw,
+                content_bg,
+                palette.default_fg,
+                palette.default_bg,
+                palette.resolved_fg,
+                palette.resolved_bg,
+                palette.palette_overrides,
+            );
+            Ok((
+                crate::protocol::color_to_u32(st.fg.unwrap_or(Color::Reset)),
+                crate::protocol::color_to_u32(st.bg.unwrap_or(Color::Reset)),
+                crate::protocol::modifier_to_u16(st.add_modifier),
+            ))
+        } else {
+            Ok((entry.fg, entry.bg, entry.modifier))
+        }
+    }
+
+    #[inline]
+    fn resolve_u32(
+        &mut self,
+        style_id: u16,
+        content_bg: Option<crate::ghostty::CellColor>,
+        x: u16,
+        palette: &RowStylePalette<'_>,
+        cursor: &mut RowCellCursor<'_, '_>,
+    ) -> (u32, u32, u16) {
+        self.resolve_u32_checked(style_id, content_bg, x, palette, cursor)
+            .unwrap_or((
+                palette.default_fg_u32,
+                palette.default_bg_u32,
+                palette.default_mod_u16,
+            ))
+    }
+}
+
+#[inline]
+fn ascii_printable_str(cp: u32) -> Option<&'static str> {
+    const TABLE: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let idx = cp.checked_sub(0x20)? as usize;
+    TABLE.get(idx..idx + 1)
+}
+
+#[inline]
+fn packed_content_bg_color(
+    packed: &crate::ghostty::PackedCellLayout,
+    tag: crate::ghostty::CellContentTag,
+    raw: u64,
+) -> Option<crate::ghostty::CellColor> {
+    match tag {
+        crate::ghostty::CellContentTag::BgColorPalette => Some(crate::ghostty::CellColor::Palette(
+            packed.color_palette(raw),
+        )),
+        crate::ghostty::CellContentTag::BgColorRgb => {
+            Some(crate::ghostty::CellColor::Rgb(packed.color_rgb(raw)))
+        }
+        crate::ghostty::CellContentTag::Codepoint
+        | crate::ghostty::CellContentTag::CodepointGrapheme => None,
+    }
+}
+
+fn packed_buffer_symbol<'a>(
+    packed: &crate::ghostty::PackedCellLayout,
+    raw: u64,
+    x: u16,
+    hide_kitty_placeholders: bool,
+    cursor: &mut RowCellCursor<'_, '_>,
+    scratch: &'a mut SymbolScratch,
+) -> &'a str {
+    let wide = packed.wide(raw);
+    match wide {
+        crate::ghostty::CellWide::SpacerTail => return "",
+        crate::ghostty::CellWide::SpacerHead => return " ",
+        crate::ghostty::CellWide::Narrow | crate::ghostty::CellWide::Wide => {}
+    }
+    match packed.content_tag(raw) {
+        crate::ghostty::CellContentTag::BgColorPalette
+        | crate::ghostty::CellContentTag::BgColorRgb => ghostty_blank_symbol_for_width(wide),
+        crate::ghostty::CellContentTag::Codepoint => {
+            let cp = packed.codepoint(raw);
+            if cp == 0
+                || (hide_kitty_placeholders && cp == crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
+            {
+                return ghostty_blank_symbol_for_width(wide);
+            }
+            if wide == crate::ghostty::CellWide::Narrow {
+                if let Some(s) = ascii_printable_str(cp) {
+                    return s;
+                }
+            }
+            scratch.symbol.clear();
+            if let Some(ch) = char::from_u32(cp) {
+                scratch.symbol.push(ch);
+            } else {
+                scratch.symbol.push(' ');
+            }
+            let expected_width = match wide {
+                crate::ghostty::CellWide::Wide => 2,
+                _ => 1,
+            };
+            let actual_width = scratch.symbol.width();
+            if actual_width != expected_width
+                && !(wide == crate::ghostty::CellWide::Narrow && actual_width == 2)
+            {
+                return ghostty_blank_symbol_for_width(wide);
+            }
+            scratch.symbol.as_str()
+        }
+        crate::ghostty::CellContentTag::CodepointGrapheme => {
+            let ok = cursor.populate().and_then(|mut cells| {
+                cells.select(x)?;
+                ghostty_buffer_symbol_into(
+                    &cells,
+                    wide,
+                    hide_kitty_placeholders,
+                    &mut scratch.grapheme_bytes,
+                    &mut scratch.symbol,
+                )?;
+                Ok(())
+            });
+            if ok.is_ok() {
+                scratch.symbol.as_str()
+            } else {
+                ghostty_blank_symbol_for_width(wide)
+            }
+        }
+    }
 }
 
 fn ghostty_collect_dirty_patch(
@@ -2656,6 +3458,8 @@ fn ghostty_collect_dirty_patch(
     let GhosttyPaneCore {
         terminal,
         render_state,
+        cached_row_iterator,
+        cached_row_cells,
         ..
     } = core;
     if render_state.update(terminal).is_err() {
@@ -2679,83 +3483,157 @@ fn ghostty_collect_dirty_patch(
         .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
     let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
 
-    let Ok(mut row_iterator) = crate::ghostty::RowIterator::new() else {
+    let Ok((row_iterator, row_cells)) = ensure_render_iters(cached_row_iterator, cached_row_cells)
+    else {
         fallback!("row_iterator_new_error");
     };
-    let Ok(mut row_cells) = crate::ghostty::RowCells::new() else {
-        fallback!("row_cells_new_error");
-    };
-    let Ok(mut rows) = render_state.populate_row_iterator(&mut row_iterator) else {
-        fallback!("populate_rows_error");
-    };
-    let mut grapheme_bytes = Vec::new();
-    let mut symbol_scratch = String::new();
+    let packed_layout = crate::ghostty::packed_cell_layout();
+    let row_palette = RowStylePalette::new(
+        default_fg,
+        default_bg,
+        resolved_fg,
+        resolved_bg,
+        palette_overrides.as_ref(),
+    );
     let mut patch_rows = Vec::new();
     let blank = blank_cell_data(default_fg, default_bg);
-    while let Some(y) = rows.next_dirty() {
-        if y >= area_height {
-            break;
-        }
-        match rows.selection() {
-            Ok(None) => {}
-            Ok(Some(_)) => fallback!("row_selection_present"),
-            Err(_) => fallback!("row_selection_error"),
-        }
-        let Ok(mut cells) = rows.populate_cells(&mut row_cells) else {
-            fallback!("populate_cells_error");
+    {
+        let Ok(mut rows) = render_state.populate_row_iterator(row_iterator) else {
+            fallback!("populate_rows_error");
         };
-        let mut patch_cells = Vec::with_capacity(usize::from(area_width));
-        let mut x = 0u16;
-        while x < area_width && cells.next() {
-            match cells.is_default_blank() {
-                Ok(true) => {
-                    patch_cells.push(blank.clone());
-                    x += 1;
-                    continue;
+        let mut symbol_scratch = SymbolScratch::new();
+        while let Some(y) = rows.next_dirty() {
+            if y >= area_height {
+                break;
+            }
+            match rows.selection() {
+                Ok(None) => {}
+                Ok(Some(_)) => fallback!("row_selection_present"),
+                Err(_) => fallback!("row_selection_error"),
+            }
+            let mut patch_cells = Vec::with_capacity(usize::from(area_width));
+            if let (Some(packed), Ok(raw_slice)) = (packed_layout, rows.raw_cells()) {
+                let row_len = raw_slice.len().min(usize::from(area_width));
+                let active_len = raw_slice[..row_len]
+                    .iter()
+                    .rposition(|&raw| !packed.is_default_blank(raw))
+                    .map_or(0, |last| last + 1);
+                let mut style_cache = RowStyleCache::new();
+                let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+                for (x_idx, &raw) in raw_slice.iter().take(active_len).enumerate() {
+                    if packed.is_default_blank(raw) {
+                        patch_cells.push(blank.clone());
+                        continue;
+                    }
+                    if packed.has_hyperlink(raw) {
+                        fallback!("hyperlink_present");
+                    }
+                    let tag = packed.content_tag(raw);
+                    let content_bg = packed_content_bg_color(packed, tag, raw);
+                    let Ok((fg, bg, modifier)) = style_cache.resolve_u32_checked(
+                        packed.style_id(raw),
+                        content_bg,
+                        x_idx as u16,
+                        &row_palette,
+                        &mut cell_cursor,
+                    ) else {
+                        fallback!("basic_data_error");
+                    };
+                    let symbol = compact_str::CompactString::new(packed_buffer_symbol(
+                        packed,
+                        raw,
+                        x_idx as u16,
+                        hide_kitty_placeholders,
+                        &mut cell_cursor,
+                        &mut symbol_scratch,
+                    ));
+                    patch_cells.push(CellData {
+                        symbol,
+                        fg,
+                        bg,
+                        modifier,
+                        skip: false,
+                        hyperlink: None,
+                    });
                 }
-                Ok(false) => {}
-                Err(_) => fallback!("raw_cell_error"),
+            } else {
+                let Ok(mut cells) = rows.populate_cells(row_cells) else {
+                    fallback!("populate_cells_error");
+                };
+                let mut x = 0u16;
+                while x < area_width && cells.next() {
+                    match cells.is_default_blank() {
+                        Ok(true) => {
+                            patch_cells.push(blank.clone());
+                            x += 1;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(_) => fallback!("raw_cell_error"),
+                    }
+                    let Ok(basic) = cells.basic_data() else {
+                        fallback!("basic_data_error");
+                    };
+                    if basic.has_hyperlink {
+                        fallback!("hyperlink_present");
+                    }
+                    let style = ghostty_cell_style(
+                        &cells,
+                        &basic,
+                        default_fg,
+                        default_bg,
+                        resolved_fg,
+                        resolved_bg,
+                        palette_overrides.as_ref(),
+                    );
+                    let symbol = match ghostty_buffer_symbol_into(
+                        &cells,
+                        basic.wide,
+                        hide_kitty_placeholders,
+                        &mut symbol_scratch.grapheme_bytes,
+                        &mut symbol_scratch.symbol,
+                    ) {
+                        Ok(symbol) => compact_str::CompactString::new(symbol),
+                        Err(_) => compact_str::CompactString::const_new(
+                            ghostty_blank_symbol_for_width(basic.wide),
+                        ),
+                    };
+                    patch_cells.push(cell_data_from_style(symbol, style));
+                    x += 1;
+                }
             }
-            let Ok(basic) = cells.basic_data() else {
-                fallback!("basic_data_error");
-            };
-            if basic.has_hyperlink {
-                fallback!("hyperlink_present");
+            let remaining = usize::from(area_width).saturating_sub(patch_cells.len());
+            if remaining > 0 {
+                let blank_fg = blank.fg;
+                let blank_bg = blank.bg;
+                let blank_mod = blank.modifier;
+                patch_cells.extend(
+                    std::iter::repeat_with(|| CellData {
+                        symbol: compact_str::CompactString::const_new(" "),
+                        fg: blank_fg,
+                        bg: blank_bg,
+                        modifier: blank_mod,
+                        skip: false,
+                        hyperlink: None,
+                    })
+                    .take(remaining),
+                );
             }
-            let style = ghostty_cell_style(
-                &cells,
-                &basic,
-                default_fg,
-                default_bg,
-                resolved_fg,
-                resolved_bg,
-                palette_overrides.as_ref(),
-            );
-            let symbol = match ghostty_buffer_symbol_into(
-                &cells,
-                basic.wide,
-                hide_kitty_placeholders,
-                &mut grapheme_bytes,
-                &mut symbol_scratch,
-            ) {
-                Ok(symbol) => symbol.to_owned(),
-                Err(_) => ghostty_blank_symbol_for_width(basic.wide).to_owned(),
-            };
-            patch_cells.push(cell_data_from_style(symbol, style));
-            x += 1;
+            patch_rows.push((y, patch_cells));
         }
-        patch_cells.resize(usize::from(area_width), blank.clone());
-        patch_rows.push((y, patch_cells));
     }
 
     // Nothing above mutates dirty state. Only clear it after every row has
     // been collected successfully, so a safety fallback leaves the next
     // collection with the same information.
     if !patch_rows.is_empty() {
-        let Ok(mut clear_row_iterator) = crate::ghostty::RowIterator::new() else {
-            fallback!("clear_row_iterator_new_error");
-        };
-        let Ok(mut clear_rows) = render_state.populate_row_iterator(&mut clear_row_iterator) else {
+        if render_state.rows().is_ok_and(|rows| area_height >= rows) && render_state.clean().is_ok()
+        {
+            finish!(TerminalDirtyPatchOutcome::Patch(TerminalDirtyPatch {
+                rows: patch_rows
+            }));
+        }
+        let Ok(mut clear_rows) = render_state.populate_row_iterator(row_iterator) else {
             fallback!("clear_populate_rows_error");
         };
         while let Some(y) = clear_rows.next_dirty() {
@@ -2786,24 +3664,63 @@ fn ghostty_visible_hyperlinks(
     let GhosttyPaneCore {
         terminal,
         render_state,
+        cached_row_iterator,
+        cached_row_cells,
         ..
     } = core;
     render_state.update(terminal)?;
-    let mut row_iterator = crate::ghostty::RowIterator::new()?;
-    let mut row_cells = crate::ghostty::RowCells::new()?;
-    let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
+    let (row_iterator, row_cells) = ensure_render_iters(cached_row_iterator, cached_row_cells)?;
+    let packed_layout = crate::ghostty::packed_cell_layout();
+    let mut rows = render_state.populate_row_iterator(row_iterator)?;
     let mut links = Vec::new();
     let mut y = 0u16;
     while y < area.height && rows.next() {
-        let mut cells = rows.populate_cells(&mut row_cells)?;
-        let mut x = 0u16;
-        while x < area.width && cells.next() {
-            if cells.has_hyperlink()? {
+        if let (Some(packed), Ok(raw_slice)) = (packed_layout, rows.raw_cells()) {
+            let row_len = raw_slice.len().min(usize::from(area.width));
+            if !raw_slice[..row_len]
+                .iter()
+                .any(|&raw| packed.has_hyperlink(raw))
+            {
+                y += 1;
+                continue;
+            }
+            let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+            for (x_idx, &raw) in raw_slice[..row_len].iter().enumerate() {
+                if !packed.has_hyperlink(raw) {
+                    continue;
+                }
+                let x = x_idx as u16;
                 if let Some(uri) = terminal.viewport_hyperlink_uri(x, y.into())? {
-                    links.push(((area.x + x, area.y + y), ghostty_cell_symbol(&cells)?, uri));
+                    let symbol = if packed.wide(raw) == crate::ghostty::CellWide::SpacerTail {
+                        String::new()
+                    } else if packed.content_tag(raw) == crate::ghostty::CellContentTag::Codepoint {
+                        let cp = packed.codepoint(raw);
+                        if cp == 0 || cp == crate::ghostty::KITTY_UNICODE_PLACEHOLDER {
+                            " ".to_owned()
+                        } else if let Some(ch) = char::from_u32(cp) {
+                            ch.to_string()
+                        } else {
+                            " ".to_owned()
+                        }
+                    } else {
+                        let mut cells = cell_cursor.populate()?;
+                        cells.select(x)?;
+                        ghostty_cell_symbol(&cells)?
+                    };
+                    links.push(((area.x + x, area.y + y), symbol, uri));
                 }
             }
-            x += 1;
+        } else {
+            let mut cells = rows.populate_cells(row_cells)?;
+            let mut x = 0u16;
+            while x < area.width && cells.next() {
+                if cells.has_hyperlink()? {
+                    if let Some(uri) = terminal.viewport_hyperlink_uri(x, y.into())? {
+                        links.push(((area.x + x, area.y + y), ghostty_cell_symbol(&cells)?, uri));
+                    }
+                }
+                x += 1;
+            }
         }
         y += 1;
     }
@@ -3255,12 +4172,12 @@ fn ghostty_reset_cell(
 
 fn blank_cell_data(default_fg: Option<Color>, default_bg: Option<Color>) -> CellData {
     cell_data_from_style(
-        " ".to_string(),
+        compact_str::CompactString::const_new(" "),
         ghostty_default_style(default_fg, default_bg),
     )
 }
 
-fn cell_data_from_style(symbol: String, style: Style) -> CellData {
+fn cell_data_from_style(symbol: compact_str::CompactString, style: Style) -> CellData {
     CellData {
         symbol,
         fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),
@@ -3282,38 +4199,27 @@ fn ghostty_default_style(default_fg: Option<Color>, default_bg: Option<Color>) -
     style
 }
 
-fn ghostty_cell_style(
-    cells: &crate::ghostty::RowCellIter<'_>,
-    basic: &crate::ghostty::CellBasicData,
+fn ghostty_style_from_cell_style(
+    cell_style: &crate::ghostty::CellStyle,
+    content_bg: Option<crate::ghostty::CellColor>,
     default_fg: Option<Color>,
     default_bg: Option<Color>,
     resolved_fg: Option<Color>,
     resolved_bg: Option<Color>,
     palette_overrides: Option<&PaletteOverrides>,
 ) -> Style {
-    let mut fg = basic
-        .style
+    let mut fg = cell_style
         .fg_color
         .map(|color| ghostty_cell_color(color, palette_overrides))
-        .or_else(|| cells.fg_color().ok().flatten().map(ghostty_color))
         .or(default_fg);
-    let mut bg = cells
-        .content_bg_color()
-        .ok()
-        .flatten()
-        .or(basic.style.bg_color)
+    let mut bg = content_bg
+        .or(cell_style.bg_color)
         .map(|color| ghostty_cell_color(color, palette_overrides))
-        .or_else(|| cells.bg_color().ok().flatten().map(ghostty_color))
         .or(default_bg);
-    if basic.style.invisible {
+    if cell_style.invisible {
         fg = bg.or(default_bg);
     }
-    if basic.style.inverse {
-        // When the background is transparent (None), resolve it to the
-        // actual terminal background color before swapping.  Otherwise
-        // the swapped fg becomes None (Color::Reset) which the host
-        // terminal renders as its default foreground — the same hue as
-        // the new bg, making inverse text invisible.
+    if cell_style.inverse {
         if bg.is_none() {
             bg = resolved_bg;
         }
@@ -3324,34 +4230,53 @@ fn ghostty_cell_style(
     }
 
     let mut style = ghostty_default_style(fg, bg);
-    if let Some(underline_color) = basic
-        .style
+    if let Some(underline_color) = cell_style
         .underline_color
         .map(|color| ghostty_cell_color(color, palette_overrides))
     {
         style = style.underline_color(underline_color);
     }
     let mut modifiers = Modifier::empty();
-    if basic.style.bold {
+    if cell_style.bold {
         modifiers |= Modifier::BOLD;
     }
-    if basic.style.italic {
+    if cell_style.italic {
         modifiers |= Modifier::ITALIC;
     }
-    if basic.style.faint {
+    if cell_style.faint {
         modifiers |= Modifier::DIM;
     }
-    if basic.style.blink {
+    if cell_style.blink {
         modifiers |= Modifier::SLOW_BLINK;
     }
-    if basic.style.underlined {
+    if cell_style.underlined {
         modifiers |= Modifier::UNDERLINED;
     }
-    if basic.style.strikethrough {
+    if cell_style.strikethrough {
         modifiers |= Modifier::CROSSED_OUT;
     }
-    modifiers = crate::protocol::modifier_with_underline_style(modifiers, basic.style.underline);
+    modifiers = crate::protocol::modifier_with_underline_style(modifiers, cell_style.underline);
     style.add_modifier(modifiers)
+}
+
+fn ghostty_cell_style(
+    cells: &crate::ghostty::RowCellIter<'_>,
+    basic: &crate::ghostty::CellBasicData,
+    default_fg: Option<Color>,
+    default_bg: Option<Color>,
+    resolved_fg: Option<Color>,
+    resolved_bg: Option<Color>,
+    palette_overrides: Option<&PaletteOverrides>,
+) -> Style {
+    ghostty_style_from_cell_style(
+        &basic.style,
+        cells.content_bg_color().ok().flatten(),
+        default_fg,
+        default_bg,
+        resolved_fg,
+        resolved_bg,
+        palette_overrides,
+    )
 }
 
 enum OrderedColorOrC1Event {

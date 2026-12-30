@@ -1,6 +1,10 @@
-use ratatui::{layout::Rect, Frame};
+use ratatui::layout::Rect;
+#[cfg(test)]
+use ratatui::Frame;
 
-use super::panes::{compute_pane_infos_for_tab, render_panes, resize_tab_panes};
+use super::panes::{compute_pane_infos_for_tab, render_panes_to_frame, resize_tab_panes};
+#[cfg(test)]
+use super::panes::{render_panes, render_panes_to_buffer};
 use crate::app::AppState;
 use crate::layout::{PaneInfo, SplitBorder};
 use crate::protocol::CursorState;
@@ -116,6 +120,7 @@ pub(crate) fn resize_tab_surface(
     );
 }
 
+#[cfg(test)]
 pub(crate) fn render_tab_surface(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -132,6 +137,63 @@ pub(crate) fn render_tab_surface(
     );
 }
 
+#[cfg(test)]
+pub(crate) fn render_tab_surface_to_buffer(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    surface: TabSurfaceView<'_>,
+    buf: &mut ratatui::buffer::Buffer,
+) {
+    let _ = render_panes_to_buffer(
+        app,
+        terminal_runtimes,
+        buf,
+        surface.target,
+        surface.pane_infos,
+        surface.split_borders,
+    );
+}
+
+pub(crate) fn render_tab_surface_to_frame(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    surface: TabSurfaceView<'_>,
+    area: Rect,
+) -> crate::protocol::FrameData {
+    let cursor = tab_surface_cursor(app, terminal_runtimes, surface);
+    let cell_count = usize::from(area.width) * usize::from(area.height);
+    let mut cells = Vec::with_capacity(cell_count);
+    cells.extend(
+        std::iter::repeat_with(|| crate::protocol::CellData {
+            symbol: compact_str::CompactString::const_new(" "),
+            fg: 0,
+            bg: 0,
+            modifier: 0,
+            skip: false,
+            hyperlink: None,
+        })
+        .take(cell_count),
+    );
+    let mut frame = crate::protocol::FrameData {
+        cells,
+        width: area.width,
+        height: area.height,
+        cursor,
+        hyperlinks: Vec::new(),
+        graphics: Vec::new(),
+    };
+    render_panes_to_frame(
+        app,
+        terminal_runtimes,
+        &mut frame,
+        surface.target,
+        surface.pane_infos,
+        surface.split_borders,
+    );
+    frame
+}
+
+#[cfg(test)]
 pub(crate) fn tab_surface_hyperlinks(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,

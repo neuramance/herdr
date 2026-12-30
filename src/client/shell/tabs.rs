@@ -136,24 +136,15 @@ fn tab_bar_entries<'a>(
             let is_active = &endpoint.endpoint_id == active_endpoint_id;
             let remote = remote_client || !endpoint.endpoint_id.is_local();
             let stale = endpoint.status != ClientEndpointStatus::Online;
-            let mut prev_ws: Option<&str> = None;
-            let mut ws_pos = 0usize;
-            for (tab_idx, tab) in ep_snapshot.tabs.iter().enumerate() {
-                if prev_ws == Some(tab.workspace_id.as_str()) {
-                    ws_pos += 1;
-                } else {
-                    ws_pos = ep_snapshot.tabs[..tab_idx]
-                        .iter()
-                        .filter(|prior| prior.workspace_id == tab.workspace_id)
-                        .count()
-                        + 1;
-                    prev_ws = Some(tab.workspace_id.as_str());
-                }
+            let mut ws_counts = HashMap::<&str, usize>::new();
+            for tab in &ep_snapshot.tabs {
+                let count = ws_counts.entry(tab.workspace_id.as_str()).or_insert(0);
+                *count += 1;
                 entries.push(TabBarEntry {
                     endpoint_id: &endpoint.endpoint_id,
                     snapshot: ep_snapshot,
                     tab,
-                    workspace_position: ws_pos,
+                    workspace_position: *count,
                     focused: is_active && tab.focused,
                     remote,
                     stale,

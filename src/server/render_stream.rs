@@ -1,14 +1,15 @@
 //! Virtual rendering helpers for headless client frame streaming.
 
-use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
-use ratatui::layout::{Position, Rect, Size};
+use ratatui::layout::Rect;
 
+#[cfg(test)]
 use crate::app::state::AppState;
 use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
 use crate::protocol::{
     CursorState, FrameData, PaneSurfaceFrame, PaneSurfacePatch, RenderEncoding, ServerMessage,
     SurfaceGraphicsAssetKey, SurfaceGraphicsScene, TerminalFrame,
 };
+#[cfg(test)]
 use crate::terminal::TerminalRuntimeRegistry;
 
 /// Per-client render baseline for the negotiated render encoding.
@@ -200,10 +201,12 @@ impl ClientRenderState {
             return None;
         }
         surface.surface_revision = surface_revision.saturating_add(1);
-        let assets = std::mem::take(&mut surface.graphics.assets);
-        let queued_graphics_assets = assets.iter().map(|asset| asset.key.clone()).collect();
-        let committed_surface = surface.clone();
-        surface.graphics.assets = assets;
+        let queued_graphics_assets = surface
+            .graphics
+            .assets
+            .iter()
+            .map(|asset| asset.key.clone())
+            .collect();
         let mut message = ServerMessage::PaneSurface(surface);
         let delta = (*surface_delta)
             .then_some(last_surface.as_deref())
@@ -234,8 +237,26 @@ impl ClientRenderState {
         } else {
             None
         };
+        let (final_message, committed_surface) = match delta.or(reused) {
+            Some(compact) => {
+                let ServerMessage::PaneSurface(mut owned) = message else {
+                    unreachable!("prepared surface message is always PaneSurface");
+                };
+                owned.graphics.assets.clear();
+                (compact, owned)
+            }
+            None => {
+                let ServerMessage::PaneSurface(surface) = &mut message else {
+                    unreachable!("prepared surface message is always PaneSurface");
+                };
+                let assets = std::mem::take(&mut surface.graphics.assets);
+                let committed = surface.clone();
+                surface.graphics.assets = assets;
+                (message, committed)
+            }
+        };
         Some(PreparedRender::Semantic {
-            message: delta.or(reused).unwrap_or(message),
+            message: final_message,
             committed_surface: Box::new(committed_surface),
             queued_graphics_assets,
         })
@@ -453,89 +474,7 @@ impl PreparedRender {
     }
 }
 
-struct CursorTrackingBackend {
-    inner: TestBackend,
-    rendered_cursor: Option<Position>,
-}
-
-impl CursorTrackingBackend {
-    fn new(width: u16, height: u16) -> Self {
-        Self {
-            inner: TestBackend::new(width, height),
-            rendered_cursor: None,
-        }
-    }
-
-    fn buffer(&self) -> &ratatui::buffer::Buffer {
-        self.inner.buffer()
-    }
-
-    fn rendered_cursor(&self) -> Option<CursorState> {
-        self.rendered_cursor.map(|pos| CursorState {
-            x: pos.x,
-            y: pos.y,
-            visible: true,
-            shape: 0,
-        })
-    }
-}
-
-impl Backend for CursorTrackingBackend {
-    type Error = std::convert::Infallible;
-
-    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
-    where
-        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
-    {
-        self.inner.draw(content)
-    }
-
-    fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
-        self.inner.append_lines(n)
-    }
-
-    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
-        self.inner.hide_cursor()?;
-        self.rendered_cursor = None;
-        Ok(())
-    }
-
-    fn show_cursor(&mut self) -> Result<(), Self::Error> {
-        self.inner.show_cursor()
-    }
-
-    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
-        self.inner.get_cursor_position()
-    }
-
-    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
-        let position = position.into();
-        self.inner.set_cursor_position(position)?;
-        self.rendered_cursor = Some(position);
-        Ok(())
-    }
-
-    fn clear(&mut self) -> Result<(), Self::Error> {
-        self.inner.clear()
-    }
-
-    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
-        self.inner.clear_region(clear_type)
-    }
-
-    fn size(&self) -> Result<Size, Self::Error> {
-        self.inner.size()
-    }
-
-    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
-        self.inner.window_size()
-    }
-
-    fn flush(&mut self) -> Result<(), Self::Error> {
-        self.inner.flush()
-    }
-}
-
+#[cfg(test)]
 pub(crate) type RenderedTabSurface = (
     ratatui::buffer::Buffer,
     Option<CursorState>,
@@ -544,6 +483,7 @@ pub(crate) type RenderedTabSurface = (
 );
 
 /// Renders only the active tab's pane surface at an origin-relative client viewport.
+#[cfg(test)]
 pub(crate) fn render_tab_surface_virtual(
     app_state: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -558,20 +498,10 @@ pub(crate) fn render_tab_surface_virtual(
     let cursor = crate::ui::tab_surface_cursor(app_state, terminal_runtimes, surface);
     let hyperlinks = crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, surface);
 
-    let backend = CursorTrackingBackend::new(area.width, area.height);
-    let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
-    terminal
-        .draw(|frame| {
-            crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame);
-        })
-        .expect("render to TestBackend should never fail");
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    crate::ui::render_tab_surface_to_buffer(app_state, terminal_runtimes, surface, &mut buffer);
 
-    (
-        terminal.backend().buffer().clone(),
-        cursor,
-        hyperlinks,
-        layout,
-    )
+    (buffer, cursor, hyperlinks, layout)
 }
 
 /// Renders one server-owned terminal directly for `terminal attach` clients.
@@ -580,16 +510,15 @@ pub(crate) fn render_terminal_virtual(
     area: Rect,
 ) -> (ratatui::buffer::Buffer, Option<CursorState>) {
     let suppress_cursor = runtime.synchronized_output_active();
-    let backend = CursorTrackingBackend::new(area.width, area.height);
-    let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
-
-    terminal
-        .draw(|frame| {
-            runtime.render(frame, area, true);
-        })
-        .expect("render to TestBackend should never fail");
-
-    let buffer = terminal.backend().buffer().clone();
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    let rendered_cursor = runtime
+        .render_to_buffer(&mut buffer, area, true)
+        .map(|(x, y)| CursorState {
+            x,
+            y,
+            visible: true,
+            shape: 0,
+        });
     let cursor = (!suppress_cursor)
         .then(|| runtime.cursor_state(area, true))
         .flatten()
@@ -599,11 +528,7 @@ pub(crate) fn render_terminal_virtual(
             visible: cursor.visible && !crate::ui::pane_is_scrolled_back(runtime),
             shape: cursor.shape,
         })
-        .or_else(|| {
-            (!suppress_cursor)
-                .then(|| terminal.backend().rendered_cursor())
-                .flatten()
-        });
+        .or_else(|| (!suppress_cursor).then_some(rendered_cursor).flatten());
 
     (buffer, cursor)
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::render_signal::RenderSignal;
 
 use bytes::Bytes;
-use ratatui::{layout::Rect, Frame};
+use ratatui::layout::Rect;
 use tokio::sync::{mpsc, Notify};
 
 use crate::events::AppEvent;
@@ -419,8 +419,29 @@ impl TerminalRuntime {
         self.0.extract_selection(selection)
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
-        self.0.render(frame, area, show_cursor);
+    pub fn render_to_buffer(
+        &self,
+        buf: &mut ratatui::buffer::Buffer,
+        area: Rect,
+        show_cursor: bool,
+    ) -> Option<(u16, u16)> {
+        self.0.render_to_buffer(buf, area, show_cursor)
+    }
+
+    pub(crate) fn render_to_frame_cells(
+        &self,
+        cells: &mut [crate::protocol::CellData],
+        frame_width: u16,
+        area: Rect,
+        show_cursor: bool,
+        hyperlinks: &mut Vec<String>,
+    ) -> Option<(u16, u16)> {
+        self.0
+            .render_to_frame_cells(cells, frame_width, area, show_cursor, hyperlinks)
+    }
+
+    pub(crate) fn surface_pane_meta(&self) -> crate::pane::PaneSurfaceMeta {
+        self.0.surface_pane_meta()
     }
 
     pub(crate) fn collect_dirty_patch_snapshot(

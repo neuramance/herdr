@@ -1,5 +1,104 @@
 use super::*;
 
+fn reset_buffer_outside_rect(buffer: &mut Buffer, skip: Rect) {
+    let width = usize::from(buffer.area.width);
+    let height = usize::from(buffer.area.height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let skip_x0 = usize::from(skip.x).min(width);
+    let skip_x1 = usize::from(skip.x.saturating_add(skip.width)).min(width);
+    let skip_y0 = usize::from(skip.y).min(height);
+    let skip_y1 = usize::from(skip.y.saturating_add(skip.height)).min(height);
+    for y in 0..height {
+        let row_start = y * width;
+        if y < skip_y0 || y >= skip_y1 || skip_x0 >= skip_x1 {
+            for cell in &mut buffer.content[row_start..row_start + width] {
+                cell.reset();
+            }
+        } else {
+            for cell in &mut buffer.content[row_start..row_start + skip_x0] {
+                cell.reset();
+            }
+            for cell in &mut buffer.content[row_start + skip_x1..row_start + width] {
+                cell.reset();
+            }
+        }
+    }
+}
+
+fn compose_frame_with_pane_surface(chrome: &Buffer, surface: &FrameData, area: Rect) -> FrameData {
+    let width = chrome.area.width;
+    let height = chrome.area.height;
+    let width_usize = usize::from(width);
+    let height_usize = usize::from(height);
+    let copy_width = surface.width.min(area.width);
+    let copy_height = surface.height.min(area.height);
+    let pane_x0 = usize::from(area.x).min(width_usize);
+    let pane_x1 = usize::from(area.x.saturating_add(copy_width)).min(width_usize);
+    let pane_y0 = usize::from(area.y).min(height_usize);
+    let pane_y1 = usize::from(area.y.saturating_add(copy_height)).min(height_usize);
+    let src_width = usize::from(surface.width);
+    let hyperlink_count = surface.hyperlinks.len();
+
+    let mut cells = Vec::with_capacity(width_usize * height_usize);
+    for y in 0..height_usize {
+        let row_start = y * width_usize;
+        if y >= pane_y0 && y < pane_y1 && pane_x0 < pane_x1 {
+            for cell in &chrome.content[row_start..row_start + pane_x0] {
+                cells.push(crate::protocol::CellData::from_ratatui_cell(cell));
+            }
+            let src_y = y - pane_y0;
+            let src_row_start = src_y * src_width;
+            let span_len = pane_x1 - pane_x0;
+            if let Some(src_slice) = surface.cells.get(src_row_start..src_row_start + span_len) {
+                let dst_start = cells.len();
+                cells.extend_from_slice(src_slice);
+                if hyperlink_count == 0 {
+                    for cell in &mut cells[dst_start..] {
+                        cell.hyperlink = None;
+                    }
+                } else {
+                    for cell in &mut cells[dst_start..] {
+                        cell.hyperlink = cell
+                            .hyperlink
+                            .filter(|&index| (index as usize) < hyperlink_count);
+                    }
+                }
+            } else {
+                for cell in &chrome.content[row_start + pane_x0..row_start + pane_x1] {
+                    cells.push(crate::protocol::CellData::from_ratatui_cell(cell));
+                }
+            }
+            for cell in &chrome.content[row_start + pane_x1..row_start + width_usize] {
+                cells.push(crate::protocol::CellData::from_ratatui_cell(cell));
+            }
+        } else {
+            for cell in &chrome.content[row_start..row_start + width_usize] {
+                cells.push(crate::protocol::CellData::from_ratatui_cell(cell));
+            }
+        }
+    }
+
+    let cursor = surface.cursor.as_ref().and_then(|cursor| {
+        (cursor.x < copy_width && cursor.y < copy_height).then(|| crate::protocol::CursorState {
+            x: area.x + cursor.x,
+            y: area.y + cursor.y,
+            visible: cursor.visible,
+            shape: cursor.shape,
+        })
+    });
+
+    FrameData {
+        cells,
+        width,
+        height,
+        cursor,
+        hyperlinks: surface.hyperlinks.clone(),
+        graphics: Vec::new(),
+    }
+}
+
 fn restore_mode_bar(
     frame: &mut FrameData,
     bar: Option<Rect>,
@@ -208,9 +307,15 @@ impl ClientShellState {
             ),
             _ => (None, None),
         };
-        let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
+        let target_area = Rect::new(0, 0, cols, rows);
+        if self.compose_buffer.area != target_area {
+            self.compose_buffer = Buffer::empty(target_area);
+        } else {
+            reset_buffer_outside_rect(&mut self.compose_buffer, layout.pane_surface);
+        }
+        let buffer = &mut self.compose_buffer;
         self.hits = render::render_shell(
-            &mut buffer,
+            buffer,
             layout,
             snapshot,
             &self.config,
@@ -329,7 +434,7 @@ impl ClientShellState {
             None
         } else {
             render::render_mode_bar(
-                &mut buffer,
+                buffer,
                 mode_bar_area,
                 self.mode,
                 self.copy_mode.as_ref(),
@@ -345,12 +450,15 @@ impl ClientShellState {
             self.hits.tab_scroll_left = Rect::default();
             self.hits.tab_scroll_right = Rect::default();
         }
-        let mut frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
         let mode_bar_cells = mode_bar.map(|bar| {
-            let start = usize::from(bar.y) * usize::from(frame.width) + usize::from(bar.x);
-            frame.cells[start..start + usize::from(bar.width)].to_vec()
+            let start = usize::from(bar.y) * usize::from(cols) + usize::from(bar.x);
+            buffer.content[start..start + usize::from(bar.width)]
+                .iter()
+                .map(crate::protocol::CellData::from_ratatui_cell)
+                .collect::<Vec<_>>()
         });
-        blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
+        let mut frame =
+            compose_frame_with_pane_surface(buffer, &surface.frame, layout.pane_surface);
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         let has_selection = self

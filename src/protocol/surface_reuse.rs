@@ -22,24 +22,20 @@ pub(crate) fn message(
         surface: &*surface,
     });
     surface.frame.cells = cells;
-    let message = ServerMessage::EndpointControl {
-        kind: MESSAGE_KIND.into(),
-        data: data?,
-    };
-    // JSON can expand non-cell data (for example escaped hyperlink URLs). A
-    // failed compact encoding must fall back, not strand a newer snapshot.
-    let size = bincode::serde::encode_into_std_write(
-        &message,
-        &mut std::io::sink(),
-        bincode::config::standard(),
-    );
-    match size {
-        Ok(size) => Ok((size <= super::MAX_FRAME_SIZE).then_some(message)),
-        Err(error) => {
-            tracing::warn!(%error, "failed to size surface reuse");
-            Ok(None)
-        }
-    }
+    let data = data?;
+    static EMPTY_OVERHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let overhead = *EMPTY_OVERHEAD.get_or_init(|| {
+        super::surface_delta::endpoint_control_encoded_len(MESSAGE_KIND, 0).saturating_sub(1)
+    });
+    let size = overhead
+        .saturating_add(super::surface_delta::bincode_varint_len(data.len() as u64))
+        .saturating_add(data.len());
+    Ok(
+        (size <= super::MAX_FRAME_SIZE).then(|| ServerMessage::EndpointControl {
+            kind: MESSAGE_KIND.into(),
+            data,
+        }),
+    )
 }
 
 #[derive(Default)]
@@ -50,6 +46,7 @@ struct CellBaseline {
     width: u16,
     height: u16,
     cells: Vec<CellData>,
+    has_hyperlinks: bool,
     popup: Option<PopupBaseline>,
 }
 
@@ -152,6 +149,12 @@ impl Decoder {
                 base.width = surface.frame.width;
                 base.height = surface.frame.height;
                 base.cells.clone_from(&surface.frame.cells);
+                base.has_hyperlinks = !surface.frame.hyperlinks.is_empty()
+                    && surface
+                        .frame
+                        .cells
+                        .iter()
+                        .any(|cell| cell.hyperlink.is_some());
                 if self.surface_delta {
                     base.popup = popup_baseline(surface);
                 }
@@ -170,6 +173,9 @@ impl Decoder {
                                 || end > base.cells.len()
                             {
                                 return Err("surface patch exceeds the cell baseline".into());
+                            }
+                            if row.cells.iter().any(|cell| cell.hyperlink.is_some()) {
+                                base.has_hyperlinks = true;
                             }
                             base.cells[start..end].clone_from_slice(&row.cells);
                         }
@@ -237,15 +243,33 @@ impl Decoder {
             }
             _ => return Err("popup delta is missing or unexpected".into()),
         }
-        for frame in
-            std::iter::once(&surface.frame).chain(surface.popup.as_ref().map(|popup| &popup.frame))
-        {
-            if frame.cells.iter().any(|cell| {
+        let main_hyperlinks_ok = if base.has_hyperlinks {
+            !surface.frame.cells.iter().any(|cell| {
                 cell.hyperlink
-                    .is_some_and(|index| index as usize >= frame.hyperlinks.len())
-            }) {
-                return Err("surface delta has an invalid hyperlink index".into());
-            }
+                    .is_some_and(|index| index as usize >= surface.frame.hyperlinks.len())
+            })
+        } else {
+            !delta.rows.iter().any(|row| {
+                row.cells.iter().any(|cell| {
+                    cell.hyperlink
+                        .is_some_and(|index| index as usize >= surface.frame.hyperlinks.len())
+                })
+            })
+        };
+        let popup_hyperlinks_ok = surface.popup.as_ref().is_none_or(|popup| {
+            !popup.frame.cells.iter().any(|cell| {
+                cell.hyperlink
+                    .is_some_and(|index| index as usize >= popup.frame.hyperlinks.len())
+            })
+        });
+        if !main_hyperlinks_ok || !popup_hyperlinks_ok {
+            return Err("surface delta has an invalid hyperlink index".into());
+        }
+        if !base.has_hyperlinks {
+            base.has_hyperlinks = delta
+                .rows
+                .iter()
+                .any(|row| row.cells.iter().any(|cell| cell.hyperlink.is_some()));
         }
         // Validate the entire update before advancing either grid or revision.
         surface_delta::apply_rows(&mut base.cells, base.width, &delta.rows);

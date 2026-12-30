@@ -59,17 +59,96 @@ enum GridUpdateRef<'a> {
     Replace(&'a [CellData]),
 }
 
+#[inline]
+pub(super) fn bincode_varint_len(v: u64) -> usize {
+    if v <= 250 {
+        1
+    } else if v <= u64::from(u16::MAX) {
+        3
+    } else if v <= u64::from(u32::MAX) {
+        5
+    } else {
+        9
+    }
+}
+
+#[inline]
+fn bincode_cell_len(cell: &CellData) -> usize {
+    let sym_len = cell.symbol.len();
+    bincode_varint_len(sym_len as u64)
+        + sym_len
+        + bincode_varint_len(u64::from(cell.fg))
+        + bincode_varint_len(u64::from(cell.bg))
+        + bincode_varint_len(u64::from(cell.modifier))
+        + 1
+        + match cell.hyperlink {
+            None => 1,
+            Some(index) => 1 + bincode_varint_len(u64::from(index)),
+        }
+}
+
+#[inline]
+fn bincode_cells_vec_len(cells: &[CellData]) -> usize {
+    bincode_varint_len(cells.len() as u64) + cells.iter().map(bincode_cell_len).sum::<usize>()
+}
+
+#[inline]
+fn bincode_span_len(x: u16, y: u16, cells: &[CellData]) -> usize {
+    bincode_varint_len(u64::from(x))
+        + bincode_varint_len(u64::from(y))
+        + bincode_cells_vec_len(cells)
+}
+
+pub(super) fn endpoint_control_encoded_len(kind: &'static str, data_len: usize) -> usize {
+    let empty_len = encoded_size(&ServerMessage::EndpointControl {
+        kind: kind.into(),
+        data: String::new(),
+    })
+    .unwrap_or(0);
+    empty_len
+        .saturating_sub(1)
+        .saturating_add(bincode_varint_len(data_len as u64))
+        .saturating_add(data_len)
+}
+
+fn delta_control_encoded_len(data_len: usize) -> usize {
+    static EMPTY_OVERHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let overhead = *EMPTY_OVERHEAD
+        .get_or_init(|| endpoint_control_encoded_len(MESSAGE_KIND, 0).saturating_sub(1));
+    overhead
+        .saturating_add(bincode_varint_len(data_len as u64))
+        .saturating_add(data_len)
+}
+
+#[cfg(test)]
 fn changed_rows<'a>(
     last: &[CellData],
     next: &'a [CellData],
     width: u16,
     full_size: usize,
 ) -> Result<Option<Vec<CellSpan<'a>>>, String> {
+    let mut cached = Some(full_size);
+    let mut compute = || Ok(full_size);
+    changed_rows_lazy(last, next, width, usize::MAX, &mut cached, &mut compute)
+}
+
+fn changed_rows_lazy<'a>(
+    last: &[CellData],
+    next: &'a [CellData],
+    width: u16,
+    max_encoded: usize,
+    full_size_cell: &mut Option<usize>,
+    compute_full_size: &mut impl FnMut() -> Result<usize, String>,
+) -> Result<Option<Vec<CellSpan<'a>>>, String> {
     let mut rows = Vec::new();
     if width == 0 {
         return Ok(Some(rows));
     }
-    let mut size = 0;
+    let min_full_size = match *full_size_cell {
+        Some(v) => v,
+        None => next.len().saturating_mul(6),
+    };
+    let mut size = 0usize;
     for (y, (old_row, new_row)) in last
         .chunks(usize::from(width))
         .zip(next.chunks(usize::from(width)))
@@ -85,19 +164,35 @@ fn changed_rows<'a>(
             while x < new_row.len() && old_row[x] != new_row[x] {
                 x += 1;
             }
-            let span = CellSpan {
-                x: start as u16,
-                y: y as u16,
-                cells: &new_row[start..x],
-            };
-            size += encoded_size(&span)?;
-            // This lower bound excludes metadata, so aborting cannot discard a smaller delta.
-            if rows.len() == MAX_SPANS
-                || base64::encoded_len(size, false).is_none_or(|size| size >= full_size)
-            {
+            let slice = &new_row[start..x];
+            size += bincode_span_len(start as u16, y as u16, slice);
+            if rows.len() == MAX_SPANS {
                 return Ok(None);
             }
-            rows.push(span);
+            let Some(b64_size) = base64::encoded_len(size, false) else {
+                return Ok(None);
+            };
+            if b64_size >= max_encoded {
+                return Ok(None);
+            }
+            if b64_size >= min_full_size {
+                let full_size = match *full_size_cell {
+                    Some(v) => v,
+                    None => {
+                        let v = compute_full_size()?;
+                        *full_size_cell = Some(v);
+                        v
+                    }
+                };
+                if b64_size >= full_size {
+                    return Ok(None);
+                }
+            }
+            rows.push(CellSpan {
+                x: start as u16,
+                y: y as u16,
+                cells: slice,
+            });
         }
     }
     Ok(Some(rows))
@@ -108,6 +203,32 @@ fn encoded_size(value: &impl Serialize) -> Result<usize, String> {
     bincode::serde::encode_into_writer(value, &mut writer, bincode::config::standard())
         .map_err(|error| error.to_string())?;
     Ok(writer.bytes_written)
+}
+
+fn pane_surface_variant_tag_len() -> usize {
+    static TAG_LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TAG_LEN.get_or_init(|| {
+        let empty = PaneSurfaceFrame {
+            boot_id: String::new(),
+            projection_revision: 0,
+            surface_revision: 0,
+            frame: super::FrameData {
+                cells: Vec::new(),
+                width: 0,
+                height: 0,
+                cursor: None,
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            },
+            panes: Vec::new(),
+            splits: Vec::new(),
+            popup: None,
+            graphics: Default::default(),
+        };
+        let bare = encoded_size(&empty).unwrap_or(0);
+        let with_variant = encoded_size(&ServerMessage::PaneSurface(empty)).unwrap_or(1);
+        with_variant.saturating_sub(bare)
+    })
 }
 
 pub(crate) fn message(
@@ -126,10 +247,6 @@ pub(crate) fn message(
     {
         return Ok(None);
     }
-    let full_size = encoded_size(full)?;
-    let ServerMessage::PaneSurface(surface) = full else {
-        return Ok(None);
-    };
     let max = if surface.graphics.assets.is_empty()
         && surface.graphics.placements.is_empty()
         && surface.graphics.retained_assets.is_empty()
@@ -138,13 +255,36 @@ pub(crate) fn message(
     } else {
         super::MAX_GRAPHICS_FRAME_SIZE
     };
+    let ServerMessage::PaneSurface(surface) = full else {
+        return Ok(None);
+    };
     let cells = std::mem::take(&mut surface.frame.cells);
     let popup_grid = surface
         .popup
         .as_mut()
         .map(|popup| std::mem::take(&mut popup.frame.cells));
-    let encoded = (|| {
-        let Some(rows) = changed_rows(&last.frame.cells, &cells, surface.frame.width, full_size)?
+    let min_full_size = cells
+        .len()
+        .saturating_add(popup_grid.as_ref().map_or(0, Vec::len))
+        .saturating_mul(6);
+    let mut cached_full_size: Option<usize> = None;
+    let mut compute_full_size = || -> Result<usize, String> {
+        let empty_surface_size = pane_surface_variant_tag_len() + encoded_size(&*surface)?;
+        let main_cells_delta = bincode_cells_vec_len(&cells) - 1;
+        let popup_cells_delta = popup_grid
+            .as_ref()
+            .map_or(0, |grid| bincode_cells_vec_len(grid) - 1);
+        Ok(empty_surface_size + main_cells_delta + popup_cells_delta)
+    };
+    let encoded: Result<Option<Vec<u8>>, String> = (|| {
+        let Some(rows) = changed_rows_lazy(
+            &last.frame.cells,
+            &cells,
+            surface.frame.width,
+            max,
+            &mut cached_full_size,
+            &mut compute_full_size,
+        )?
         else {
             return Ok(None);
         };
@@ -155,8 +295,14 @@ pub(crate) fn message(
                     && previous.frame.height == popup.frame.height
                     && previous.frame.cells.len() == grid.len()
             }) {
-                let Some(rows) =
-                    changed_rows(&previous.frame.cells, grid, popup.frame.width, full_size)?
+                let Some(rows) = changed_rows_lazy(
+                    &previous.frame.cells,
+                    grid,
+                    popup.frame.width,
+                    max,
+                    &mut cached_full_size,
+                    &mut compute_full_size,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -174,14 +320,28 @@ pub(crate) fn message(
             rows,
             popup_cells,
         };
-        let size = encoded_size(&delta)?;
-        let encoded_len = base64::encoded_len(size, false).ok_or("surface delta size overflow")?;
-        if encoded_len > max || encoded_len >= full_size {
+        let bytes = bincode::serde::encode_to_vec(&delta, bincode::config::standard())
+            .map_err(|error| error.to_string())?;
+        let encoded_len =
+            base64::encoded_len(bytes.len(), false).ok_or("surface delta size overflow")?;
+        let message_size = delta_control_encoded_len(encoded_len);
+        if encoded_len > max || message_size > max {
             return Ok(None);
         }
-        bincode::serde::encode_to_vec(&delta, bincode::config::standard())
-            .map(Some)
-            .map_err(|error| error.to_string())
+        if message_size >= min_full_size {
+            let full_size = match cached_full_size {
+                Some(v) => v,
+                None => {
+                    let v = compute_full_size()?;
+                    cached_full_size = Some(v);
+                    v
+                }
+            };
+            if encoded_len >= full_size || message_size >= full_size {
+                return Ok(None);
+            }
+        }
+        Ok(Some(bytes))
     })();
     surface.frame.cells = cells;
     if let (Some(popup), Some(cells)) = (surface.popup.as_mut(), popup_grid) {
@@ -190,12 +350,10 @@ pub(crate) fn message(
     let Some(bytes) = encoded? else {
         return Ok(None);
     };
-    let message = ServerMessage::EndpointControl {
+    Ok(Some(ServerMessage::EndpointControl {
         kind: MESSAGE_KIND.into(),
         data: STANDARD_NO_PAD.encode(bytes),
-    };
-    let size = encoded_size(&message)?;
-    Ok((size <= max && size < full_size).then_some(message))
+    }))
 }
 
 #[cfg(test)]

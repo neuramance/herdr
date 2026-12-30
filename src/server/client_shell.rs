@@ -301,7 +301,7 @@ pub(super) fn render_pane_surface(
         resize_panes,
         cell_size,
     );
-    let mut content_revisions_before = std::collections::HashMap::new();
+    let mut content_revisions_before = Vec::with_capacity(layout.pane_infos.len());
     if let Some(target) = target {
         for pane in &layout.pane_infos {
             if let Some(runtime) = app.state.runtime_for_pane_in_workspace(
@@ -314,7 +314,7 @@ pub(super) fn render_pane_surface(
                     return Err(SurfaceRenderDeferred::Synchronized);
                 }
                 let revision = runtime.content_seq();
-                content_revisions_before.insert(pane.id, (epoch, revision));
+                content_revisions_before.push((pane.id, epoch, revision));
             }
         }
     }
@@ -334,13 +334,17 @@ pub(super) fn render_pane_surface(
     } else {
         None
     };
-    let (buffer, cursor, hyperlinks, layout) =
-        crate::server::render_stream::render_tab_surface_virtual(
-            &app.state,
-            &app.terminal_runtimes,
-            layout,
-            area,
-        );
+    let surface_view = crate::ui::TabSurfaceView {
+        target: layout.target,
+        pane_infos: &layout.pane_infos,
+        split_borders: &layout.split_borders,
+    };
+    let frame = crate::ui::render_tab_surface_to_frame(
+        &app.state,
+        &app.terminal_runtimes,
+        surface_view,
+        area,
+    );
     let panes = target
         .map(|target| {
             let workspace_index = target.workspace_index;
@@ -354,10 +358,9 @@ pub(super) fn render_pane_surface(
                             workspace_index,
                             pane.id,
                         );
-                        let mouse_reporting =
-                            runtime.is_some_and(|runtime| runtime.mouse_reporting_enabled());
-                        let sgr_pixel_mouse =
-                            runtime.is_some_and(|runtime| runtime.sgr_pixel_mouse_enabled());
+                        let meta = runtime
+                            .map(crate::terminal::TerminalRuntime::surface_pane_meta)
+                            .unwrap_or_default();
                         let (pixel_width, pixel_height) = if cell_size.is_known() {
                             (
                                 u32::from(pane.inner_rect.width) * cell_size.width_px,
@@ -369,8 +372,9 @@ pub(super) fn render_pane_surface(
                         let content_revision = runtime.map_or(0, |runtime| {
                             let after = runtime.content_seq();
                             if content_revisions_before
-                                .get(&pane.id)
-                                .is_some_and(|&(_, before)| before == after)
+                                .iter()
+                                .find(|(id, _, _)| *id == pane.id)
+                                .is_some_and(|&(_, _, before)| before == after)
                                 && after.is_multiple_of(2)
                             {
                                 after
@@ -384,18 +388,17 @@ pub(super) fn render_pane_surface(
                             rect: pane.rect.into(),
                             inner_rect: pane.inner_rect.into(),
                             scrollbar_rect: pane.scrollbar_rect.map(Into::into),
-                            scroll: runtime.and_then(|runtime| runtime.scroll_metrics()).map(
-                                |metrics| protocol::PaneSurfaceScrollMetrics {
+                            scroll: meta
+                                .scroll
+                                .map(|metrics| protocol::PaneSurfaceScrollMetrics {
                                     offset_from_bottom: metrics.offset_from_bottom as u64,
                                     max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
                                     viewport_rows: metrics.viewport_rows as u64,
-                                },
-                            ),
+                                }),
                             focused: pane.is_focused,
-                            mouse_reporting,
-                            sgr_pixel_mouse,
-                            alternate_screen_active: runtime
-                                .is_some_and(|runtime| runtime.alternate_screen_active()),
+                            mouse_reporting: meta.mouse_reporting,
+                            sgr_pixel_mouse: meta.sgr_pixel_mouse,
+                            alternate_screen_active: meta.alternate_screen_active,
                             pixel_width,
                             pixel_height,
                         }
@@ -451,7 +454,7 @@ pub(super) fn render_pane_surface(
             client_id,
         );
     if let Some(target) = target {
-        for (&pane_id, &(epoch, _)) in &content_revisions_before {
+        for &(pane_id, epoch, _) in &content_revisions_before {
             if let Some(runtime) = app.state.runtime_for_pane_in_workspace(
                 &app.terminal_runtimes,
                 target.workspace_index,
@@ -484,7 +487,7 @@ pub(super) fn render_pane_surface(
         }
     }
     Ok(RenderedPaneSurface {
-        frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
+        frame,
         panes,
         splits,
         popup,

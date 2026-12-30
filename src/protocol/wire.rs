@@ -693,10 +693,10 @@ pub enum AttachScrollSource {
 
 /// A single cell in a rendered frame, serialized independently from ratatui's
 /// `Cell` type to keep the wire protocol stable.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellData {
     /// Grapheme cluster displayed in this cell (usually 1–2 chars).
-    pub symbol: String,
+    pub symbol: compact_str::CompactString,
     /// Foreground color as a packed u32 (0xAARRGGBB or ratatui Color index).
     pub fg: u32,
     /// Background color as a packed u32.
@@ -709,25 +709,49 @@ pub struct CellData {
     pub hyperlink: Option<u32>,
 }
 
-impl Clone for CellData {
-    fn clone(&self) -> Self {
-        Self {
-            symbol: self.symbol.clone(),
-            ..*self
-        }
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        let mut symbol = std::mem::take(&mut self.symbol);
-        symbol.clone_from(&source.symbol);
-        *self = Self { symbol, ..*source };
+impl<Context> bincode::Decode<Context> for CellData {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        use bincode::de::read::Reader as _;
+        let len = usize::decode(decoder)?;
+        decoder.claim_bytes_read(len)?;
+        let symbol = if len <= 24 {
+            let mut stack = [0u8; 24];
+            decoder.reader().read(&mut stack[..len])?;
+            let text = std::str::from_utf8(&stack[..len])
+                .map_err(|inner| bincode::error::DecodeError::Utf8 { inner })?;
+            compact_str::CompactString::new(text)
+        } else {
+            let mut bytes = vec![0u8; len];
+            decoder.reader().read(&mut bytes)?;
+            let text =
+                String::from_utf8(bytes).map_err(|err| bincode::error::DecodeError::Utf8 {
+                    inner: err.utf8_error(),
+                })?;
+            compact_str::CompactString::from(text)
+        };
+        let fg = u32::decode(decoder)?;
+        let bg = u32::decode(decoder)?;
+        let modifier = u16::decode(decoder)?;
+        let skip = bool::decode(decoder)?;
+        let hyperlink = Option::<u32>::decode(decoder)?;
+        Ok(Self {
+            symbol,
+            fg,
+            bg,
+            modifier,
+            skip,
+            hyperlink,
+        })
     }
 }
 
 impl CellData {
+    #[inline]
     pub(crate) fn from_ratatui_cell(cell: &ratatui::buffer::Cell) -> Self {
         Self {
-            symbol: cell.symbol().to_owned(),
+            symbol: compact_str::CompactString::new(cell.symbol()),
             fg: color_to_u32(cell.fg),
             bg: color_to_u32(cell.bg),
             modifier: modifier_to_u16(cell.modifier),
@@ -798,16 +822,34 @@ impl FrameData {
         let width = area.width;
         let height = area.height;
 
+        if hyperlinks.is_empty() {
+            let cells = buffer
+                .content
+                .iter()
+                .map(CellData::from_ratatui_cell)
+                .collect();
+            return FrameData {
+                cells,
+                width,
+                height,
+                cursor,
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            };
+        }
+
         let mut hyperlink_uris = Vec::<String>::new();
         let mut hyperlink_indices = HashMap::<&str, u32>::new();
-        let mut hyperlink_by_position = HashMap::<(u16, u16), (&str, &str)>::new();
+        let mut hyperlink_by_position =
+            HashMap::<(u16, u16), (&str, &str)>::with_capacity(hyperlinks.len());
         for ((x, y), symbol, uri) in hyperlinks {
             hyperlink_by_position.insert((*x, *y), (symbol.as_str(), uri.as_str()));
         }
         let mut cells = Vec::with_capacity((width as usize) * (height as usize));
         for row in 0..height {
+            let row_start = usize::from(row) * usize::from(width);
             for col in 0..width {
-                let cell = buffer.cell((col, row)).expect("cell within bounds");
+                let cell = &buffer.content[row_start + usize::from(col)];
                 let hyperlink = hyperlink_by_position
                     .get(&(col, row))
                     .and_then(|(symbol, uri)| {
@@ -841,6 +883,23 @@ impl FrameData {
         buffer: &ratatui::buffer::Buffer,
         cursor: Option<CursorState>,
     ) {
+        if self.hyperlinks.is_empty()
+            && buffer.area.width == self.width
+            && buffer.area.height == self.height
+            && self.cells.len() == buffer.content.len()
+        {
+            for (dst, src) in self.cells.iter_mut().zip(&buffer.content) {
+                dst.symbol.clear();
+                dst.symbol.push_str(src.symbol());
+                dst.fg = color_to_u32(src.fg);
+                dst.bg = color_to_u32(src.bg);
+                dst.modifier = modifier_to_u16(src.modifier);
+                dst.skip = src.skip;
+                dst.hyperlink = None;
+            }
+            self.cursor = cursor;
+            return;
+        }
         let width = self.width;
         let hyperlinks = if width == 0 {
             Vec::new()
@@ -852,7 +911,7 @@ impl FrameData {
                     let uri = self.hyperlinks.get(cell.hyperlink? as usize)?;
                     let x = u16::try_from(index % usize::from(width)).ok()?;
                     let y = u16::try_from(index / usize::from(width)).ok()?;
-                    Some(((x, y), cell.symbol.clone(), uri.clone()))
+                    Some(((x, y), cell.symbol.to_string(), uri.clone()))
                 })
                 .collect::<Vec<_>>()
         };
@@ -875,17 +934,12 @@ impl FrameData {
         let area = ratatui::layout::Rect::new(0, 0, self.width, self.height);
         let mut buffer = ratatui::buffer::Buffer::filled(area, ratatui::buffer::Cell::new(" "));
 
-        for row in 0..self.height {
-            for col in 0..self.width {
-                let idx = (row as usize) * (self.width as usize) + (col as usize);
-                let cell_data = &self.cells[idx];
-                let cell = buffer.cell_mut((col, row)).expect("cell within bounds");
-                cell.set_symbol(&cell_data.symbol);
-                cell.fg = u32_to_color(cell_data.fg);
-                cell.bg = u32_to_color(cell_data.bg);
-                cell.modifier = u16_to_modifier(cell_data.modifier);
-                cell.skip = cell_data.skip;
-            }
+        for (cell_data, cell) in self.cells.iter().zip(&mut buffer.content) {
+            cell.set_symbol(&cell_data.symbol);
+            cell.fg = u32_to_color(cell_data.fg);
+            cell.bg = u32_to_color(cell_data.bg);
+            cell.modifier = u16_to_modifier(cell_data.modifier);
+            cell.skip = cell_data.skip;
         }
 
         Some(buffer)
@@ -1653,22 +1707,51 @@ impl From<io::Error> for FramingError {
 ///
 /// Returns `FramingError::Bincode` if the payload length exceeds `u32::MAX`
 /// (would be truncated by the length prefix cast).
+struct VecEncodeWriter<'a>(&'a mut Vec<u8>);
+
+impl bincode::enc::write::Writer for VecEncodeWriter<'_> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), bincode::error::EncodeError> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 pub fn write_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Result<(), FramingError> {
-    let payload = bincode::serde::encode_to_vec(msg, bincode::config::standard())
+    const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
+    thread_local! {
+        static WRITE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    WRITE_SCRATCH.with(|scratch| {
+        let mut buf = scratch.borrow_mut();
+        buf.clear();
+        buf.resize(LENGTH_PREFIX_BYTES, 0);
+        bincode::serde::encode_into_writer(
+            msg,
+            VecEncodeWriter(&mut buf),
+            bincode::config::standard(),
+        )
         .map_err(|e| FramingError::Bincode(e.to_string()))?;
 
-    let len = payload.len();
-    if len > u32::MAX as usize {
-        return Err(FramingError::Bincode(format!(
-            "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
-            u32::MAX
-        )));
-    }
+        let len = buf.len() - LENGTH_PREFIX_BYTES;
+        if len > u32::MAX as usize {
+            if buf.capacity() > MAX_RETAINED_SCRATCH {
+                *buf = Vec::new();
+            }
+            return Err(FramingError::Bincode(format!(
+                "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
+                u32::MAX
+            )));
+        }
 
-    writer.write_all(&(len as u32).to_le_bytes())?;
-    writer.write_all(&payload)?;
-    writer.flush()?;
-    Ok(())
+        buf[..LENGTH_PREFIX_BYTES].copy_from_slice(&(len as u32).to_le_bytes());
+        let write_result = writer.write_all(&buf).and_then(|()| writer.flush());
+        if buf.capacity() > MAX_RETAINED_SCRATCH {
+            *buf = Vec::new();
+        }
+        write_result?;
+        Ok(())
+    })
 }
 
 /// Reads and deserializes a length-prefixed frame from a reader.
@@ -1680,7 +1763,10 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     reader: &mut R,
     max_frame_size: usize,
 ) -> Result<M, FramingError> {
-    // Read the 4-byte length prefix, reassembling partial reads.
+    const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
+    thread_local! {
+        static READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let mut len_buf = [0u8; LENGTH_PREFIX_BYTES];
     read_exact_or_eof(reader, &mut len_buf)?;
     let claimed_len = u32::from_le_bytes(len_buf) as usize;
@@ -1692,24 +1778,34 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
         });
     }
 
-    // Read the payload, reassembling partial reads.
-    let mut payload = vec![0u8; claimed_len];
-    read_exact_or_eof(reader, &mut payload)?;
+    READ_SCRATCH.with(|scratch| {
+        let mut payload = scratch.borrow_mut();
+        payload.resize(claimed_len, 0);
+        let read_res = read_exact_or_eof(reader, &mut payload[..claimed_len]);
+        if let Err(err) = read_res {
+            if payload.capacity() > MAX_RETAINED_SCRATCH {
+                *payload = Vec::new();
+            }
+            return Err(err);
+        }
 
-    let (msg, consumed) = bincode::serde::decode_from_slice(&payload, bincode::config::standard())
-        .map_err(|e| FramingError::Bincode(e.to_string()))?;
+        let decoded =
+            bincode::serde::decode_from_slice(&payload[..claimed_len], bincode::config::standard())
+                .map_err(|e| FramingError::Bincode(e.to_string()));
+        if payload.capacity() > MAX_RETAINED_SCRATCH {
+            *payload = Vec::new();
+        }
+        let (msg, consumed) = decoded?;
 
-    // Enforce that the decoder consumed the full payload.
-    // Trailing bytes after the decoded message indicate a protocol violation
-    // (e.g., a corrupted length prefix or concatenated payloads).
-    if consumed != claimed_len {
-        return Err(FramingError::Bincode(format!(
-            "decoded {} bytes but payload length was {claimed_len}; trailing bytes are not allowed",
-            consumed
-        )));
-    }
+        if consumed != claimed_len {
+            return Err(FramingError::Bincode(format!(
+                "decoded {} bytes but payload length was {claimed_len}; trailing bytes are not allowed",
+                consumed
+            )));
+        }
 
-    Ok(msg)
+        Ok(msg)
+    })
 }
 
 /// Like `Read::read_exact`, but returns `FramingError::UnexpectedEof`
@@ -3073,9 +3169,9 @@ mod tests {
         let cells: Vec<CellData> = (0..(width as usize) * (height as usize))
             .map(|i| CellData {
                 symbol: if i % 256 < 32 {
-                    " ".to_owned()
+                    " ".into()
                 } else {
-                    format!("{:03}", i % 1000)
+                    format!("{:03}", i % 1000).into()
                 },
                 fg: color_to_u32(Color::Rgb((i % 256) as u8, ((i / 256) % 256) as u8, 128)),
                 bg: color_to_u32(Color::Indexed((i % 256) as u8)),

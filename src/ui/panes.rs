@@ -1,12 +1,13 @@
+#[cfg(test)]
+use ratatui::Frame;
 use ratatui::{
     buffer::Buffer,
     layout::{Direction, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Paragraph, Wrap},
-    Frame,
+    widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
 
-use super::scrollbar::{render_pane_scrollbar, should_show_scrollbar};
+use super::scrollbar::{pane_scrollbar_rect, render_pane_scrollbar_buffer, should_show_scrollbar};
 #[cfg(test)]
 use super::text::display_width;
 use super::text::truncate_end;
@@ -480,10 +481,73 @@ fn compute_pane_infos(
     )
 }
 
+#[cfg(test)]
 pub(super) fn render_panes(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
+    target: Option<super::tab_surface::TabSurfaceTarget>,
+    pane_infos: &[PaneInfo],
+    split_borders: &[crate::layout::SplitBorder],
+) {
+    if let Some(pos) = render_panes_to_buffer(
+        app,
+        terminal_runtimes,
+        frame.buffer_mut(),
+        target,
+        pane_infos,
+        split_borders,
+    ) {
+        frame.set_cursor_position(pos);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn render_panes_to_buffer(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    buf: &mut Buffer,
+    target: Option<super::tab_surface::TabSurfaceTarget>,
+    pane_infos: &[PaneInfo],
+    split_borders: &[crate::layout::SplitBorder],
+) -> Option<(u16, u16)> {
+    let target = target?;
+    let ws_idx = target.workspace_index;
+    let ws = app.workspaces.get(ws_idx)?;
+    let mut cursor_pos = None;
+
+    for info in pane_infos {
+        if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
+            let show_cursor = info.is_focused
+                && !pane_is_scrolled_back(rt)
+                && app.pane_exposes_host_cursor(ws_idx, info.id);
+            if let Some(pos) = rt.render_to_buffer(buf, info.inner_rect, show_cursor) {
+                cursor_pos = Some(pos);
+            }
+            if let (Some(metrics), Some(track)) = (rt.scroll_metrics(), pane_scrollbar_rect(info)) {
+                render_pane_scrollbar_buffer(buf, metrics, track, &app.palette, info.is_focused);
+            }
+        } else if let Some(reason) = ws
+            .tabs
+            .get(target.tab_index)
+            .and_then(|tab| tab.terminal_id(info.id))
+            .and_then(|id| app.terminals.get(id))
+            .and_then(|terminal| terminal.restore_error.as_deref())
+        {
+            Paragraph::new(reason)
+                .wrap(Wrap { trim: false })
+                .render(info.inner_rect, buf);
+        }
+    }
+
+    render_pane_borders_to_buffer(app, ws, pane_infos, split_borders, buf);
+    cursor_pos
+}
+
+pub(super) fn render_panes_to_frame(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    frame: &mut crate::protocol::FrameData,
     target: Option<super::tab_surface::TabSurfaceTarget>,
     pane_infos: &[PaneInfo],
     split_borders: &[crate::layout::SplitBorder],
@@ -495,14 +559,37 @@ pub(super) fn render_panes(
     let Some(ws) = app.workspaces.get(ws_idx) else {
         return;
     };
+    let fw = usize::from(frame.width);
 
     for info in pane_infos {
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
             let show_cursor = info.is_focused
                 && !pane_is_scrolled_back(rt)
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
-            rt.render(frame, info.inner_rect, show_cursor);
-            render_pane_scrollbar(app, frame, info, rt);
+            rt.render_to_frame_cells(
+                &mut frame.cells,
+                frame.width,
+                info.inner_rect,
+                show_cursor,
+                &mut frame.hyperlinks,
+            );
+            if let (Some(metrics), Some(track)) = (rt.scroll_metrics(), pane_scrollbar_rect(info)) {
+                let mut sb_buf = Buffer::empty(Rect::new(0, 0, 1, track.height));
+                render_pane_scrollbar_buffer(
+                    &mut sb_buf,
+                    metrics,
+                    Rect::new(0, 0, 1, track.height),
+                    &app.palette,
+                    info.is_focused,
+                );
+                for (dy, cell) in sb_buf.content.iter().enumerate() {
+                    let y = usize::from(track.y) + dy;
+                    let idx = y * fw + usize::from(track.x);
+                    if let Some(dst) = frame.cells.get_mut(idx) {
+                        *dst = crate::protocol::CellData::from_ratatui_cell(cell);
+                    }
+                }
+            }
         } else if let Some(reason) = ws
             .tabs
             .get(target.tab_index)
@@ -510,14 +597,120 @@ pub(super) fn render_panes(
             .and_then(|id| app.terminals.get(id))
             .and_then(|terminal| terminal.restore_error.as_deref())
         {
-            frame.render_widget(
-                Paragraph::new(reason).wrap(Wrap { trim: false }),
-                info.inner_rect,
-            );
+            let local_rect = Rect::new(0, 0, info.inner_rect.width, info.inner_rect.height);
+            let mut err_buf = Buffer::empty(local_rect);
+            Paragraph::new(reason)
+                .wrap(Wrap { trim: false })
+                .render(local_rect, &mut err_buf);
+            let w = usize::from(info.inner_rect.width);
+            for dy in 0..usize::from(info.inner_rect.height) {
+                let dst_start =
+                    (usize::from(info.inner_rect.y) + dy) * fw + usize::from(info.inner_rect.x);
+                let src_start = dy * w;
+                if let (Some(dst), Some(src)) = (
+                    frame.cells.get_mut(dst_start..dst_start + w),
+                    err_buf.content.get(src_start..src_start + w),
+                ) {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = crate::protocol::CellData::from_ratatui_cell(s);
+                    }
+                }
+            }
         }
     }
 
-    render_pane_borders(app, ws, pane_infos, split_borders, frame);
+    render_pane_borders_to_frame(app, ws, pane_infos, split_borders, frame);
+}
+
+fn render_pane_borders_to_frame(
+    app: &AppState,
+    ws: &crate::workspace::Workspace,
+    pane_infos: &[PaneInfo],
+    split_borders: &[crate::layout::SplitBorder],
+    frame: &mut crate::protocol::FrameData,
+) {
+    if !app.pane_borders.draws_borders() || pane_infos.iter().all(|info| info.borders.is_empty()) {
+        return;
+    }
+
+    let mut cells = std::collections::HashMap::<(u16, u16), LineCell>::new();
+    for info in pane_infos {
+        add_pane_border_cells(&mut cells, info);
+    }
+    add_split_border_cells(app.pane_gaps, split_borders, &mut cells);
+
+    let fw = usize::from(frame.width);
+    let accent_u32 = crate::protocol::color_to_u32(app.palette.accent);
+    let overlay_u32 = crate::protocol::color_to_u32(app.palette.overlay0);
+    for ((x, y), line) in cells {
+        if x >= frame.width || y >= frame.height {
+            continue;
+        }
+        let focused = pane_infos
+            .iter()
+            .any(|info| info.is_focused && line_touches_pane(x, y, info, app.pane_gaps));
+        let symbol = line_cell_symbol(line);
+        if symbol.is_empty() {
+            continue;
+        }
+        let idx = usize::from(y) * fw + usize::from(x);
+        if let Some(cell) = frame.cells.get_mut(idx) {
+            cell.symbol = compact_str::CompactString::const_new(symbol);
+            cell.fg = if focused { accent_u32 } else { overlay_u32 };
+            cell.hyperlink = None;
+        }
+    }
+
+    for info in pane_infos {
+        if !info.borders.contains(Borders::TOP) || info.rect.width <= 4 {
+            continue;
+        }
+        let Some(title) = ws
+            .pane_state(info.id)
+            .and_then(|pane| app.terminals.get(&pane.attached_terminal_id))
+            .and_then(|terminal| terminal.border_label(app.show_agent_labels_on_pane_borders))
+            .and_then(|label| pane_border_title(&label, info.rect.width, info.is_focused))
+        else {
+            continue;
+        };
+        let y = info.rect.y;
+        if y >= frame.height {
+            continue;
+        }
+        let start_x = info.rect.x.saturating_add(1);
+        let end_x = info
+            .rect
+            .x
+            .saturating_add(info.rect.width)
+            .saturating_sub(1)
+            .min(frame.width);
+        if start_x >= end_x {
+            continue;
+        }
+        let width = end_x.saturating_sub(start_x);
+        let mut line_buf = Buffer::empty(Rect::new(0, 0, width, 1));
+        let color = if info.is_focused {
+            app.palette.accent
+        } else {
+            app.palette.overlay0
+        };
+        let mut style = Style::default().fg(color);
+        if info.is_focused {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        line_buf.set_stringn(0, 0, title, usize::from(width), style);
+        let row_start = usize::from(y) * fw + usize::from(start_x);
+        if let Some(dst) = frame
+            .cells
+            .get_mut(row_start..row_start + usize::from(width))
+        {
+            for (d, s) in dst.iter_mut().zip(&line_buf.content) {
+                if s.symbol() != " " || s.fg != Color::Reset || !s.modifier.is_empty() {
+                    *d = crate::protocol::CellData::from_ratatui_cell(s);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {
@@ -559,12 +752,24 @@ struct LineCell {
     right: bool,
 }
 
+#[cfg(test)]
 fn render_pane_borders(
     app: &AppState,
     ws: &crate::workspace::Workspace,
     pane_infos: &[PaneInfo],
     split_borders: &[crate::layout::SplitBorder],
     frame: &mut Frame,
+) {
+    render_pane_borders_to_buffer(app, ws, pane_infos, split_borders, frame.buffer_mut());
+}
+
+#[cfg(test)]
+fn render_pane_borders_to_buffer(
+    app: &AppState,
+    ws: &crate::workspace::Workspace,
+    pane_infos: &[PaneInfo],
+    split_borders: &[crate::layout::SplitBorder],
+    buf: &mut Buffer,
 ) {
     if !app.pane_borders.draws_borders() || pane_infos.iter().all(|info| info.borders.is_empty()) {
         return;
@@ -576,7 +781,6 @@ fn render_pane_borders(
     }
     add_split_border_cells(app.pane_gaps, split_borders, &mut cells);
 
-    let buf = frame.buffer_mut();
     let area = buf.area;
     for ((x, y), line) in cells {
         if x < area.x
@@ -603,7 +807,7 @@ fn render_pane_borders(
         cell.set_style(Style::default().fg(color));
     }
 
-    render_pane_border_titles(app, ws, pane_infos, frame);
+    render_pane_border_titles_to_buffer(app, ws, pane_infos, buf);
 }
 
 fn add_split_border_cells(
@@ -728,13 +932,13 @@ fn line_touches_pane(x: u16, y: u16, info: &PaneInfo, pane_gaps: bool) -> bool {
         || (x == shared_right && y == shared_bottom)
 }
 
-fn render_pane_border_titles(
+#[cfg(test)]
+fn render_pane_border_titles_to_buffer(
     app: &AppState,
     ws: &crate::workspace::Workspace,
     pane_infos: &[PaneInfo],
-    frame: &mut Frame,
+    buf: &mut Buffer,
 ) {
-    let buf = frame.buffer_mut();
     let area = buf.area;
     for info in pane_infos {
         if !info.borders.contains(Borders::TOP) || info.rect.width <= 4 {

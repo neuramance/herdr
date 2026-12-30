@@ -96,7 +96,14 @@ impl BlitEncoder {
         let prof_stats =
             crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
         let prof_started = crate::render_prof::timer();
-        let mut bytes = Vec::new();
+        let initial_cap = if full {
+            (usize::from(frame.width) * usize::from(frame.height))
+                .saturating_mul(4)
+                .max(256)
+        } else {
+            256
+        };
+        let mut bytes = Vec::with_capacity(initial_cap);
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
         blit_frame_to_with_cursor_memory_and_clear_policy(
@@ -164,7 +171,7 @@ impl BlitEncoder {
                 suppress_visible_cursor,
             });
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(256);
         let mut next_last_visible_cursor = self.last_visible_cursor;
         let mut next_last_cursor_shape = self.last_cursor_shape;
         blit_patch_to(
@@ -344,6 +351,7 @@ fn compute_prof_blit_stats(
 ///
 /// Returns a string like `38;5;123` (indexed) or `38;2;255;128;64` (RGB)
 /// or `39` (reset), without the leading `\x1b[` or trailing `m`.
+#[cfg(test)]
 fn color_to_sgr_fg(val: u32) -> String {
     match val >> 24 {
         0x00 => match val & 0xFF {
@@ -379,6 +387,7 @@ fn color_to_sgr_fg(val: u32) -> String {
 }
 
 /// Converts a packed u32 color to a background SGR fragment.
+#[cfg(test)]
 fn color_to_sgr_bg(val: u32) -> String {
     match val >> 24 {
         0x00 => match val & 0xFF {
@@ -419,6 +428,7 @@ fn color_to_sgr_bg(val: u32) -> String {
 /// Converts a u16 modifier bitmask to SGR escape sequence fragments.
 ///
 /// Returns a Vec of SGR parameter strings (e.g., "1" for bold, "3" for italic).
+#[cfg(test)]
 fn modifier_to_sgr_parts(val: u16) -> Vec<&'static str> {
     let mut parts = Vec::new();
 
@@ -469,17 +479,142 @@ fn modifier_to_sgr_parts(val: u16) -> Vec<&'static str> {
     parts
 }
 
+#[inline]
+fn push_u8_dec(buf: &mut Vec<u8>, val: u8) {
+    if val >= 100 {
+        buf.push(b'0' + val / 100);
+        buf.push(b'0' + (val / 10) % 10);
+        buf.push(b'0' + val % 10);
+    } else if val >= 10 {
+        buf.push(b'0' + val / 10);
+        buf.push(b'0' + val % 10);
+    } else {
+        buf.push(b'0' + val);
+    }
+}
+
+fn push_sgr_color(buf: &mut Vec<u8>, val: u32, is_fg: bool) {
+    match val >> 24 {
+        0x00 => {
+            let code: &[u8] = if is_fg {
+                match val & 0xFF {
+                    0x01 => b"30",
+                    0x02 => b"31",
+                    0x03 => b"32",
+                    0x04 => b"33",
+                    0x05 => b"34",
+                    0x06 => b"35",
+                    0x07 => b"36",
+                    0x08 => b"37",
+                    0x09 => b"90",
+                    0x0A => b"91",
+                    0x0B => b"92",
+                    0x0C => b"93",
+                    0x0D => b"94",
+                    0x0E => b"95",
+                    0x0F => b"96",
+                    0x10 => b"97",
+                    _ => b"39",
+                }
+            } else {
+                match val & 0xFF {
+                    0x01 => b"40",
+                    0x02 => b"41",
+                    0x03 => b"42",
+                    0x04 => b"43",
+                    0x05 => b"44",
+                    0x06 => b"45",
+                    0x07 => b"46",
+                    0x08 => b"47",
+                    0x09 => b"100",
+                    0x0A => b"101",
+                    0x0B => b"102",
+                    0x0C => b"103",
+                    0x0D => b"104",
+                    0x0E => b"105",
+                    0x0F => b"106",
+                    0x10 => b"107",
+                    _ => b"49",
+                }
+            };
+            buf.extend_from_slice(code);
+        }
+        0x01 => {
+            buf.extend_from_slice(if is_fg { b"38;5;" } else { b"48;5;" });
+            push_u8_dec(buf, (val & 0xFF) as u8);
+        }
+        0x02 => {
+            buf.extend_from_slice(if is_fg { b"38;2;" } else { b"48;2;" });
+            push_u8_dec(buf, ((val >> 16) & 0xFF) as u8);
+            buf.push(b';');
+            push_u8_dec(buf, ((val >> 8) & 0xFF) as u8);
+            buf.push(b';');
+            push_u8_dec(buf, (val & 0xFF) as u8);
+        }
+        _ => buf.extend_from_slice(if is_fg { b"39" } else { b"49" }),
+    }
+}
+
+fn write_sgr_into(buf: &mut Vec<u8>, fg: u32, bg: u32, modifier: u16) {
+    buf.clear();
+    buf.extend_from_slice(b"\x1b[0");
+    if modifier != 0 {
+        const BOLD: u16 = 1 << 0;
+        const DIM: u16 = 1 << 1;
+        const ITALIC: u16 = 1 << 2;
+        const UNDERLINED: u16 = 1 << 3;
+        const SLOW_BLINK: u16 = 1 << 4;
+        const RAPID_BLINK: u16 = 1 << 5;
+        const HIDDEN: u16 = 1 << 7;
+        const CROSSED_OUT: u16 = 1 << 8;
+
+        if modifier & BOLD != 0 {
+            buf.extend_from_slice(b";1");
+        }
+        if modifier & DIM != 0 {
+            buf.extend_from_slice(b";2");
+        }
+        if modifier & ITALIC != 0 {
+            buf.extend_from_slice(b";3");
+        }
+        if modifier & UNDERLINED != 0 {
+            buf.extend_from_slice(match underline_style_from_modifier(modifier) {
+                2 => b";4:2",
+                3 => b";4:3",
+                4 => b";4:4",
+                5 => b";4:5",
+                _ => b";4",
+            });
+        }
+        if modifier & SLOW_BLINK != 0 {
+            buf.extend_from_slice(b";5");
+        }
+        if modifier & RAPID_BLINK != 0 {
+            buf.extend_from_slice(b";6");
+        }
+        if modifier & REVERSED_MODIFIER != 0 {
+            buf.extend_from_slice(b";7");
+        }
+        if modifier & HIDDEN != 0 {
+            buf.extend_from_slice(b";8");
+        }
+        if modifier & CROSSED_OUT != 0 {
+            buf.extend_from_slice(b";9");
+        }
+    }
+    buf.push(b';');
+    push_sgr_color(buf, fg, true);
+    buf.push(b';');
+    push_sgr_color(buf, bg, false);
+    buf.push(b'm');
+}
+
 /// Builds a complete SGR escape sequence for a cell's style.
+#[cfg(test)]
 fn build_sgr(fg: u32, bg: u32, modifier: u16) -> String {
-    let mut parts = vec!["0".to_owned()];
-    parts.extend(
-        modifier_to_sgr_parts(modifier)
-            .into_iter()
-            .map(str::to_owned),
-    );
-    parts.push(color_to_sgr_fg(fg));
-    parts.push(color_to_sgr_bg(bg));
-    format!("\x1b[{}m", parts.join(";"))
+    let mut buf = Vec::with_capacity(48);
+    write_sgr_into(&mut buf, fg, bg, modifier);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -614,9 +749,7 @@ fn blit_patch_to(
     suppress_visible_cursor: bool,
 ) {
     let _ = writer.write_all(b"\x1b[?2026h\x1b[?25l\x1b]8;;\x1b\\");
-    let mut last_sgr = String::new();
-    let mut last_style = None;
-    let mut active_hyperlink = None;
+    let mut state = AnsiWriteState::new();
     for row in rows {
         let mut invalidated = 0usize;
         let mut to_skip = 0usize;
@@ -625,28 +758,22 @@ fn blit_patch_to(
             let col = row.x + offset as u16;
             let idx = usize::from(row.y) * usize::from(frame.width) + usize::from(col);
             let prev_cell = &frame.cells[idx];
+            let cur_w = cell_width(cell);
+            let prev_w = cell_width(prev_cell);
             if !cell.skip && (!cells_equal(cell, prev_cell) || invalidated > 0) && to_skip == 0 {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row.y));
-                write_cell(
-                    &mut writer,
-                    cursor_position,
-                    cell,
-                    &mut last_sgr,
-                    &mut last_style,
-                    &mut active_hyperlink,
-                    frame,
-                );
-                next_inline_col = (cell.symbol.is_ascii() && cell_width(cell) == 1)
-                    .then_some(col.saturating_add(1));
+                write_cell(&mut writer, cursor_position, cell, &mut state, frame);
+                next_inline_col =
+                    (cell.symbol.is_ascii() && cur_w == 1).then_some(col.saturating_add(1));
             }
-            to_skip = cell_width(cell).saturating_sub(1);
-            let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
+            to_skip = cur_w.saturating_sub(1);
+            let affected_width = cmp::max(cur_w, prev_w);
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
         }
     }
-    close_hyperlink(&mut writer, &mut active_hyperlink);
-    if !last_sgr.is_empty() {
+    close_hyperlink(&mut writer, &mut state.active_hyperlink);
+    if !state.last_sgr.is_empty() {
         let _ = writer.write_all(b"\x1b[0m");
     }
 
@@ -747,7 +874,15 @@ fn repeat_ime_anchor_after_sync() -> bool {
 }
 
 /// Writes all cells in the frame (full redraw).
+#[inline]
 fn cell_width(cell: &CellData) -> usize {
+    let bytes = cell.symbol.as_bytes();
+    if bytes.len() == 1 && (0x20..=0x7e).contains(&bytes[0]) {
+        return 1;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
     if is_halfwidth_katakana_voiced_grapheme(&cell.symbol) {
         return 2;
     }
@@ -830,9 +965,35 @@ fn clamp_cursor_position(frame: &FrameData, x: u16, y: u16) -> (u16, u16) {
     )
 }
 
+#[inline]
+fn write_u16_stack(buf: &mut [u8; 16], pos: &mut usize, mut val: u16) {
+    let mut tmp = [0u8; 5];
+    let mut idx = 5;
+    loop {
+        idx -= 1;
+        tmp[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    let slice = &tmp[idx..];
+    buf[*pos..*pos + slice.len()].copy_from_slice(slice);
+    *pos += slice.len();
+}
+
 fn write_cursor_position(writer: &mut impl Write, (x, y): (u16, u16)) {
-    // CUP: move cursor to (row+1, col+1) — 1-based.
-    let _ = write!(writer, "\x1b[{};{}H", y + 1, x + 1);
+    let mut buf = [0u8; 16];
+    buf[0] = b'\x1b';
+    buf[1] = b'[';
+    let mut pos = 2;
+    write_u16_stack(&mut buf, &mut pos, y.saturating_add(1));
+    buf[pos] = b';';
+    pos += 1;
+    write_u16_stack(&mut buf, &mut pos, x.saturating_add(1));
+    buf[pos] = b'H';
+    pos += 1;
+    let _ = writer.write_all(&buf[..pos]);
 }
 
 fn write_host_cursor_state(writer: &mut impl Write, cursor: HostCursorState, last_shape: &mut u8) {
@@ -859,20 +1020,18 @@ fn write_ime_anchor_cursor_state(writer: &mut impl Write, cursor: HostCursorStat
 }
 
 fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
-    let mut last_sgr = String::new();
-    let mut last_style = None;
-    let mut active_hyperlink = None;
+    let mut state = AnsiWriteState::new();
     for row in 0..frame.height {
         let mut to_skip = 0usize;
         let mut next_inline_col = None;
+        let row_start = usize::from(row) * usize::from(frame.width);
         for col in 0..frame.width {
             if to_skip > 0 {
                 to_skip -= 1;
                 continue;
             }
 
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
+            let cell = &frame.cells[row_start + usize::from(col)];
 
             if cell.skip {
                 next_inline_col = None;
@@ -880,15 +1039,7 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
             }
 
             let cursor_position = (next_inline_col != Some(col)).then_some((col, row));
-            write_cell(
-                writer,
-                cursor_position,
-                cell,
-                &mut last_sgr,
-                &mut last_style,
-                &mut active_hyperlink,
-                frame,
-            );
+            write_cell(writer, cursor_position, cell, &mut state, frame);
             let width = cell_width(cell);
             next_inline_col =
                 (cell.symbol.is_ascii() && width == 1).then_some(col.saturating_add(1));
@@ -896,7 +1047,7 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
         }
     }
 
-    close_hyperlink(writer, &mut active_hyperlink);
+    close_hyperlink(writer, &mut state.active_hyperlink);
 
     // Reset style at the end.
     let _ = writer.write_all(b"\x1b[0m");
@@ -956,13 +1107,29 @@ fn close_hyperlink(writer: &mut impl Write, active: &mut Option<String>) {
     }
 }
 
+struct AnsiWriteState {
+    last_sgr: Vec<u8>,
+    sgr_scratch: Vec<u8>,
+    last_style: Option<(u32, u32, u16)>,
+    active_hyperlink: Option<String>,
+}
+
+impl AnsiWriteState {
+    fn new() -> Self {
+        Self {
+            last_sgr: Vec::with_capacity(48),
+            sgr_scratch: Vec::with_capacity(48),
+            last_style: None,
+            active_hyperlink: None,
+        }
+    }
+}
+
 fn write_cell(
     writer: &mut impl Write,
     cursor_position: Option<(u16, u16)>,
     cell: &CellData,
-    last_sgr: &mut String,
-    last_style: &mut Option<(u32, u32, u16)>,
-    active_hyperlink: &mut Option<String>,
+    state: &mut AnsiWriteState,
     frame: &FrameData,
 ) {
     if cell.skip {
@@ -974,16 +1141,22 @@ fn write_cell(
     }
 
     let style = (cell.fg, cell.bg, cell.modifier);
-    if *last_style != Some(style) {
-        let sgr = build_sgr(cell.fg, cell.bg, cell.modifier);
-        if sgr != *last_sgr {
-            let _ = writer.write_all(sgr.as_bytes());
-            *last_sgr = sgr;
+    if state.last_style != Some(style) {
+        write_sgr_into(&mut state.sgr_scratch, cell.fg, cell.bg, cell.modifier);
+        if state.sgr_scratch != state.last_sgr {
+            let _ = writer.write_all(&state.sgr_scratch);
+            std::mem::swap(&mut state.last_sgr, &mut state.sgr_scratch);
         }
-        *last_style = Some(style);
+        state.last_style = Some(style);
     }
 
-    write_hyperlink_if_changed(writer, active_hyperlink, cell_hyperlink_uri(frame, cell));
+    if state.active_hyperlink.is_some() || cell.hyperlink.is_some() {
+        write_hyperlink_if_changed(
+            writer,
+            &mut state.active_hyperlink,
+            cell_hyperlink_uri(frame, cell),
+        );
+    }
     let _ = writer.write_all(cell.symbol.as_bytes());
 }
 
@@ -1004,58 +1177,63 @@ fn cells_visually_equal(
 }
 
 fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameData) {
-    let mut last_sgr = String::new(); // Track last SGR to avoid redundant style changes.
-    let mut last_style = None;
-    let mut active_hyperlink = None;
-    let sanitized_hyperlinks = sanitized_frame_hyperlinks(frame);
-    let prev_sanitized_hyperlinks = sanitized_frame_hyperlinks(prev);
+    let mut state = AnsiWriteState::new();
+    let has_hyperlinks = !frame.hyperlinks.is_empty() || !prev.hyperlinks.is_empty();
+    let sanitized_hyperlinks = if has_hyperlinks {
+        sanitized_frame_hyperlinks(frame)
+    } else {
+        Vec::new()
+    };
+    let prev_sanitized_hyperlinks = if has_hyperlinks {
+        sanitized_frame_hyperlinks(prev)
+    } else {
+        Vec::new()
+    };
 
     for row in 0..frame.height {
         let mut invalidated = 0usize;
         let mut to_skip = 0usize;
-        // Herdr clients disable host autowrap, so safe cells can advance inline
-        // without spilling into adjacent rows during a resize race.
         let mut next_inline_col = None;
+        let row_start = usize::from(row) * usize::from(frame.width);
 
         for col in 0..frame.width {
-            let idx = (row as usize) * (frame.width as usize) + (col as usize);
+            let idx = row_start + usize::from(col);
             let cell = &frame.cells[idx];
             let prev_cell = &prev.cells[idx];
-
-            if !cell.skip
-                && (!cells_visually_equal(
+            let equal = if has_hyperlinks {
+                cells_visually_equal(
                     &sanitized_hyperlinks,
                     cell,
                     &prev_sanitized_hyperlinks,
                     prev_cell,
-                ) || invalidated > 0)
-                && to_skip == 0
-            {
+                )
+            } else {
+                cell.fg == prev_cell.fg
+                    && cell.bg == prev_cell.bg
+                    && cell.modifier == prev_cell.modifier
+                    && cell.symbol == prev_cell.symbol
+            };
+
+            let cur_w = cell_width(cell);
+            let prev_w = if equal { cur_w } else { cell_width(prev_cell) };
+            if !cell.skip && (!equal || invalidated > 0) && to_skip == 0 {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row));
-                write_cell(
-                    writer,
-                    cursor_position,
-                    cell,
-                    &mut last_sgr,
-                    &mut last_style,
-                    &mut active_hyperlink,
-                    frame,
-                );
-                next_inline_col = (cell.symbol.is_ascii() && cell_width(cell) == 1)
-                    .then_some(col.saturating_add(1));
+                write_cell(writer, cursor_position, cell, &mut state, frame);
+                next_inline_col =
+                    (cell.symbol.is_ascii() && cur_w == 1).then_some(col.saturating_add(1));
             }
 
-            to_skip = cell_width(cell).saturating_sub(1);
-            let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
+            to_skip = cur_w.saturating_sub(1);
+            let affected_width = cmp::max(cur_w, prev_w);
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
         }
     }
 
-    close_hyperlink(writer, &mut active_hyperlink);
+    close_hyperlink(writer, &mut state.active_hyperlink);
 
     // Reset style if we wrote anything.
-    if !last_sgr.is_empty() {
+    if !state.last_sgr.is_empty() {
         let _ = writer.write_all(b"\x1b[0m");
     }
 }
@@ -1074,7 +1252,7 @@ mod tests {
 
     fn make_cell(symbol: &str, fg: u32, bg: u32, modifier: u16) -> CellData {
         CellData {
-            symbol: symbol.to_owned(),
+            symbol: symbol.into(),
             fg,
             bg,
             modifier,

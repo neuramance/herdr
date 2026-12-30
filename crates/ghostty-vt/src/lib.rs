@@ -3398,10 +3398,26 @@ impl<'a> RowIter<'a> {
         }
     }
 
-    pub fn populate_cells<'b>(
-        &'b mut self,
-        cells: &'b mut RowCells,
-    ) -> Result<RowCellIter<'b>, Error> {
+    pub fn raw_cells(&self) -> Result<&[u64], Error> {
+        let mut view = ffi::GhosttyCellsView {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        unsafe {
+            ffi::ghostty_render_state_row_get(
+                self.iterator.raw,
+                ffi::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                (&mut view as *mut ffi::GhosttyCellsView).cast(),
+            )
+            .into_result()?;
+        }
+        if view.len == 0 || view.ptr.is_null() {
+            return Ok(&[]);
+        }
+        Ok(unsafe { std::slice::from_raw_parts(view.ptr, view.len) })
+    }
+
+    pub fn populate_cells<'b>(&'b self, cells: &'b mut RowCells) -> Result<RowCellIter<'b>, Error> {
         // SAFETY: cells raw handle is valid and will not outlive the current row borrow.
         unsafe {
             ffi::ghostty_render_state_row_get(
@@ -3413,6 +3429,235 @@ impl<'a> RowIter<'a> {
         }
         Ok(RowCellIter { cells })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellContentTag {
+    Codepoint,
+    CodepointGrapheme,
+    BgColorPalette,
+    BgColorRgb,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BitField {
+    lsb: u8,
+    mask: u64,
+}
+
+impl BitField {
+    fn from_lsb_width(lsb: u8, width: u8) -> Option<Self> {
+        if width == 0 || u16::from(lsb) + u16::from(width) > 64 {
+            return None;
+        }
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        Some(Self { lsb, mask })
+    }
+
+    #[inline]
+    fn get(self, raw: u64) -> u64 {
+        (raw >> self.lsb) & self.mask
+    }
+
+    #[inline]
+    fn positioned_mask(self) -> u64 {
+        self.mask << self.lsb
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PackedCellLayout {
+    content_tag: BitField,
+    content: BitField,
+    codepoint: BitField,
+    palette_index: BitField,
+    rgb_r: BitField,
+    rgb_g: BitField,
+    rgb_b: BitField,
+    style_id: BitField,
+    wide: BitField,
+    hyperlink: BitField,
+    presentation_mask: u64,
+}
+
+impl PackedCellLayout {
+    #[inline]
+    pub fn is_default_blank(&self, raw: u64) -> bool {
+        (raw & self.presentation_mask) == 0
+    }
+
+    #[inline]
+    pub fn content_tag(&self, raw: u64) -> CellContentTag {
+        match self.content_tag.get(raw) as u32 {
+            x if x == ffi::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT as u32 => {
+                CellContentTag::Codepoint
+            }
+            x if x == ffi::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME as u32 => {
+                CellContentTag::CodepointGrapheme
+            }
+            x if x == ffi::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE as u32 => {
+                CellContentTag::BgColorPalette
+            }
+            _ => CellContentTag::BgColorRgb,
+        }
+    }
+
+    #[inline]
+    pub fn codepoint(&self, raw: u64) -> u32 {
+        let content = self.content.get(raw);
+        self.codepoint.get(content) as u32
+    }
+
+    #[inline]
+    pub fn color_palette(&self, raw: u64) -> u8 {
+        let content = self.content.get(raw);
+        self.palette_index.get(content) as u8
+    }
+
+    #[inline]
+    pub fn color_rgb(&self, raw: u64) -> RgbColor {
+        let content = self.content.get(raw);
+        RgbColor {
+            r: self.rgb_r.get(content) as u8,
+            g: self.rgb_g.get(content) as u8,
+            b: self.rgb_b.get(content) as u8,
+        }
+    }
+
+    #[inline]
+    pub fn style_id(&self, raw: u64) -> u16 {
+        self.style_id.get(raw) as u16
+    }
+
+    #[inline]
+    pub fn wide(&self, raw: u64) -> CellWide {
+        CellWide::from_raw(self.wide.get(raw) as ffi::GhosttyCellWide)
+    }
+
+    #[inline]
+    pub fn has_hyperlink(&self, raw: u64) -> bool {
+        self.hyperlink.get(raw) != 0
+    }
+}
+
+pub fn packed_cell_layout() -> Option<&'static PackedCellLayout> {
+    static LAYOUT: std::sync::OnceLock<Option<PackedCellLayout>> = std::sync::OnceLock::new();
+    LAYOUT.get_or_init(parse_packed_cell_layout).as_ref()
+}
+
+fn json_object_slice<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0usize;
+    while let Some(pos) = text[offset..].find(&needle) {
+        let after_key = offset + pos + needle.len();
+        let rest = text[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let value = after_colon.trim_start();
+            if value.starts_with('{') {
+                let mut depth = 0usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                for (i, b) in value.bytes().enumerate() {
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_string = false;
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(&value[..=i]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+        }
+        offset = after_key;
+    }
+    None
+}
+
+fn json_u8_field(obj: &str, key: &str) -> Option<u8> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = obj[pos + needle.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    rest[..end].parse::<u8>().ok()
+}
+
+fn json_bit_field(obj: &str, key: &str) -> Option<BitField> {
+    let field = json_object_slice(obj, key)?;
+    let lsb = json_u8_field(field, "lsb")?;
+    let width = json_u8_field(field, "width")?;
+    BitField::from_lsb_width(lsb, width)
+}
+
+fn parse_packed_cell_layout() -> Option<PackedCellLayout> {
+    let ptr = unsafe { ffi::ghostty_type_json() };
+    if ptr.is_null() {
+        return None;
+    }
+    let json = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?;
+    let types = json_object_slice(json, "types")?;
+    let cell = json_object_slice(types, "GhosttyCell")?;
+    let bits = json_object_slice(cell, "bits")?;
+    let content_tag = json_bit_field(bits, "content_tag")?;
+    let content_obj = json_object_slice(bits, "content")?;
+    let content = BitField::from_lsb_width(
+        json_u8_field(content_obj, "lsb")?,
+        json_u8_field(content_obj, "width")?,
+    )?;
+    let arms = json_object_slice(content_obj, "arms")?;
+    let codepoint_arm = json_object_slice(arms, "CODEPOINT")?;
+    let codepoint_bits = json_object_slice(codepoint_arm, "bits")?;
+    let codepoint = json_bit_field(codepoint_bits, "codepoint")?;
+    let palette_arm = json_object_slice(arms, "BG_COLOR_PALETTE")?;
+    let palette_bits = json_object_slice(palette_arm, "bits")?;
+    let palette_index = json_bit_field(palette_bits, "index")?;
+    let rgb_arm = json_object_slice(arms, "BG_COLOR_RGB")?;
+    let rgb_bits = json_object_slice(rgb_arm, "bits")?;
+    let rgb_r = json_bit_field(rgb_bits, "r")?;
+    let rgb_g = json_bit_field(rgb_bits, "g")?;
+    let rgb_b = json_bit_field(rgb_bits, "b")?;
+    let style_id = json_bit_field(bits, "style_id")?;
+    let wide = json_bit_field(bits, "wide")?;
+    let hyperlink = json_bit_field(bits, "hyperlink")?;
+    let presentation_mask = content_tag.positioned_mask()
+        | content.positioned_mask()
+        | style_id.positioned_mask()
+        | wide.positioned_mask()
+        | hyperlink.positioned_mask();
+    Some(PackedCellLayout {
+        content_tag,
+        content,
+        codepoint,
+        palette_index,
+        rgb_r,
+        rgb_g,
+        rgb_b,
+        style_id,
+        wide,
+        hyperlink,
+        presentation_mask,
+    })
 }
 
 pub struct RowCells {
@@ -3427,6 +3672,10 @@ impl RowCells {
             ffi::ghostty_render_state_row_cells_new(ptr::null(), &mut raw).into_result()?;
         }
         Ok(Self { raw })
+    }
+
+    pub fn as_iter_mut(&mut self) -> RowCellIter<'_> {
+        RowCellIter { cells: self }
     }
 }
 
@@ -3714,11 +3963,11 @@ impl<'a> RowCellIter<'a> {
 
     pub fn grapheme_text_into(&self, bytes: &mut Vec<u8>, text: &mut String) -> Result<(), Error> {
         text.clear();
-        bytes.clear();
 
+        let mut stack = [0u8; 64];
         let mut buffer = ffi::GhosttyBuffer {
-            ptr: ptr::null_mut(),
-            cap: 0,
+            ptr: stack.as_mut_ptr(),
+            cap: stack.len(),
             len: 0,
         };
         let result = unsafe {
@@ -3729,11 +3978,19 @@ impl<'a> RowCellIter<'a> {
             )
         };
         match result {
-            ffi::GhosttyResult_GHOSTTY_SUCCESS if buffer.len == 0 => {
-                return self.raw_cell_text_into(text);
-            }
             ffi::GhosttyResult_GHOSTTY_SUCCESS => {
-                return Err(Error(ffi::GhosttyResult_GHOSTTY_INVALID_VALUE));
+                if buffer.len == 0 {
+                    return Ok(());
+                }
+                if buffer.len > stack.len() {
+                    return Err(Error(ffi::GhosttyResult_GHOSTTY_OUT_OF_SPACE));
+                }
+                let slice = &stack[..buffer.len];
+                match std::str::from_utf8(slice) {
+                    Ok(value) => text.push_str(value),
+                    Err(_) => text.push_str(&String::from_utf8_lossy(slice)),
+                }
+                return Ok(());
             }
             ffi::GhosttyResult_GHOSTTY_OUT_OF_SPACE => {}
             other => return Err(Error(other)),
