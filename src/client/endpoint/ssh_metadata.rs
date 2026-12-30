@@ -20,7 +20,11 @@ impl SshMachineMetadata {
             return false;
         }
         match self.os.as_str() {
-            "linux" | "macos" => path.starts_with('/') && !path.ends_with("/mise/shims/herdr"),
+            "linux" | "macos" => {
+                path.starts_with('/')
+                    && !path.ends_with("/mise/shims/herdr")
+                    && !path.ends_with("/mise/shims/nerdr")
+            }
             "windows" => {
                 let bytes = path.as_bytes();
                 path.starts_with(r"\\")

@@ -1,4 +1,4 @@
-<svg role="img" aria-label="NEURAMANCE / HERDR — custom fork of herdrdev/herdr" xmlns="http://www.w3.org/2000/svg" width="1200" height="312" viewBox="0 0 1200 312">
+<svg role="img" aria-label="NEURAMANCE / NERDR — custom fork of herdrdev/herdr" xmlns="http://www.w3.org/2000/svg" width="1200" height="312" viewBox="0 0 1200 312">
   <defs>
     <clipPath id="ramClip">
       <rect x="850" y="0" width="350" height="312"/>
@@ -20,10 +20,10 @@
   <text x="98" y="77" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" letter-spacing="2.4">
     <tspan fill="#ffffff" font-weight="600">NEURAMANCE</tspan>
     <tspan fill="#666666" dx="10">/</tspan>
-    <tspan fill="#bbbbbb" font-weight="500" dx="10">HERDR</tspan>
+    <tspan fill="#bbbbbb" font-weight="500" dx="10">NERDR</tspan>
   </text>
   <text x="56" y="152" font-family="ui-sans-serif, system-ui, -apple-system, Helvetica Neue, Arial, sans-serif">
-    <tspan fill="#ffffff" font-size="54" font-weight="600" letter-spacing="-1.4">herdr</tspan>
+    <tspan fill="#ffffff" font-size="54" font-weight="600" letter-spacing="-1.4">nerdr</tspan>
     <tspan fill="#888888" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="500" letter-spacing="1.4" dx="22">CUSTOM FORK</tspan>
   </text>
   <text x="56" y="196" fill="#cccccc" font-family="ui-sans-serif, system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400">Multi-machine two-row tab bar, live agent titles, one-click SSH controls,</text>

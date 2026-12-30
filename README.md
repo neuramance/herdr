@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="NEURAMANCE / HERDR — custom fork of herdrdev/herdr" width="100%" />
+  <img src="assets/banner.svg" alt="NEURAMANCE / NERDR — custom fork of herdrdev/herdr" width="100%" />
 </p>
 
 <p align="center">
@@ -13,13 +13,13 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?labelColor=050506" alt="Apache 2.0 license" /></a>
   <a href="https://github.com/herdrdev/herdr"><img src="https://img.shields.io/badge/upstream-herdrdev%2Fherdr-111111?labelColor=050506" alt="Upstream herdrdev/herdr" /></a>
-  <a href="https://github.com/herdrdev/herdr/compare/e8d7d970...neuramance:herdr:master"><img src="https://img.shields.io/badge/diff-vs%20upstream-111111?labelColor=050506&logo=github" alt="Compare fork diff against upstream" /></a>
+  <a href="https://github.com/herdrdev/herdr/compare/e8d7d970...neuramance:nerdr:master"><img src="https://img.shields.io/badge/diff-vs%20upstream-111111?labelColor=050506&logo=github" alt="Compare fork diff against upstream" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.96.1-111111?labelColor=050506" alt="Rust 1.96.1" /></a>
 </p>
 
 ---
 
-Personal custom fork of **[herdr](https://github.com/herdrdev/herdr)** — the single-binary Rust terminal workspace manager for AI coding agents — built around a high-density, multi-machine tab workflow, faster SSH machine control, hardened Antigravity (`agy`) and Claude Code detection, and reliable macOS image drops.
+**nerdr** — personal custom fork of **[herdr](https://github.com/herdrdev/herdr)** — the single-binary Rust terminal workspace manager for AI coding agents — built around a high-density, multi-machine tab workflow, faster SSH machine control, hardened Antigravity (`agy`) and Claude Code detection, and reliable macOS image drops.
 
 All customizations preserve upstream wire protocol and endpoint codec compatibility, default cleanly to upstream behavior until enabled, and track `master` as the production branch.
 
@@ -95,12 +95,12 @@ subtext0 = "#cccccc"
 overlay1 = "#a0a0a8"
 overlay0 = "#777777"
 mauve = "#888888"
-red = "#ff6a3d"
-yellow = "#ff8e00"
-teal = "#a6e3a1"
-green = "#a6e3a1"
-blue = "#89b4fa"
-peach = "#ff8e00"
+red = "#f87171"
+yellow = "#facc15"
+teal = "#4ade80"
+green = "#4ade80"
+blue = "#60a5fa"
+peach = "#facc15"
 
 [ui]
 status_indicators = "symbols"
@@ -123,25 +123,25 @@ rows = [["state_icon", "workspace"]]
 Building the vendored `libghostty-vt` requires **Rust 1.96.1** (see [`rust-toolchain.toml`](./rust-toolchain.toml)) and **Zig 0.16.0** (`ZIG=/path/to/zig`).
 
 ```bash
-git clone https://github.com/neuramance/herdr.git
-cd herdr
+git clone https://github.com/neuramance/nerdr.git
+cd nerdr
 cargo build --release --locked
-install -m 755 target/release/herdr ~/.local/bin/herdr
+install -m 755 target/release/herdr ~/.local/bin/nerdr
 ```
 
-If a Herdr server is already running with live handoff enabled, upgrade it in place without killing your panes:
+If a nerdr/herdr server is already running with live handoff enabled, upgrade it in place without killing your panes:
 
 ```bash
-herdr server live-handoff --import-exe ~/.local/bin/herdr
+nerdr server live-handoff --import-exe ~/.local/bin/nerdr
 ```
 
 Or build with Nix:
 
 ```bash
-nix build github:neuramance/herdr
+nix build github:neuramance/nerdr
 ```
 
-> **Note on updates:** Do not run `herdr update` if you want to stay on this fork — it fetches official releases from upstream `herdrdev/herdr`. Pull `master` and rebuild instead.
+> **Note on updates:** Do not run `nerdr update` if you want to stay on this fork — it fetches official releases from upstream `herdrdev/herdr`. Pull `master` and rebuild instead.
 
 ## Upstream herdr
 

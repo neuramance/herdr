@@ -57,7 +57,7 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let local_socket = local_forward_socket_path(&remote.target, &session_name);
     let program = std::env::args()
         .next()
-        .unwrap_or_else(|| "herdr".to_string());
+        .unwrap_or_else(|| "nerdr".to_string());
     let reattach_command = reattach_command(
         &program,
         &remote.target,
@@ -1928,19 +1928,23 @@ emit() {
     fi
 }
 if [ -n "$home" ]; then
+    emit "$home/.local/bin/nerdr"
     emit "$home/.local/bin/herdr"
 fi
 "#,
     );
     if platform.os == "macos" {
         script.push_str(
-            r#"    emit "/opt/homebrew/bin/herdr"
+            r#"    emit "/opt/homebrew/bin/nerdr"
+    emit "/usr/local/bin/nerdr"
+    emit "/opt/homebrew/bin/herdr"
     emit "/usr/local/bin/herdr"
 "#,
         );
     } else if platform.os == "linux" {
         script.push_str(
-            r#"    emit "/home/linuxbrew/.linuxbrew/bin/herdr"
+            r#"    emit "/home/linuxbrew/.linuxbrew/bin/nerdr"
+    emit "/home/linuxbrew/.linuxbrew/bin/herdr"
 "#,
         );
     }
@@ -1966,23 +1970,29 @@ fn remote_binary_on_path_any(
     ssh: &RemoteSsh,
     remote_herdr: &RemoteHerdr,
 ) -> io::Result<Option<RemoteHerdr>> {
-    let output = ssh.posix_user_shell_output("command -v herdr")?;
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(candidate) = remote_herdr_from_path_discovery(remote_herdr, &stdout) {
-            return Ok(Some(candidate));
+    for bin in ["nerdr", "herdr"] {
+        let cmd = format!("command -v {bin}");
+        let output = ssh.posix_user_shell_output(&cmd)?;
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(candidate) = remote_herdr_from_path_discovery(remote_herdr, &stdout) {
+                return Ok(Some(candidate));
+            }
         }
     }
 
-    // Non-POSIX login shells such as xonsh reject `command -v`; retry through
-    // /bin/sh while retaining the login-shell probe for shell-initialized PATHs.
-    let output = ssh.sh_output("command -v herdr\n")?;
-    if !output.status.success() {
-        return Ok(None);
+    for bin in ["nerdr", "herdr"] {
+        let cmd = format!("command -v {bin}\n");
+        let output = ssh.sh_output(&cmd)?;
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(candidate) = remote_herdr_from_path_discovery(remote_herdr, &stdout) {
+                return Ok(Some(candidate));
+            }
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(remote_herdr_from_path_discovery(remote_herdr, &stdout))
+    Ok(None)
 }
 
 fn remote_herdrs_from_path_discovery(remote_herdr: &RemoteHerdr, stdout: &str) -> Vec<RemoteHerdr> {

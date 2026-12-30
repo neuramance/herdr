@@ -1,12 +1,13 @@
-# herdr
+# nerdr (custom fork of herdr)
 
 Terminal based agent runtime for coding agents.
 
-## Fork Scope (`neuramance/herdr`)
+## Fork Scope (`neuramance/nerdr`)
 
-This repository is `neuramance/herdr`, a personal custom fork of [`herdrdev/herdr`](https://github.com/herdrdev/herdr).
+This repository is `neuramance/nerdr`, a personal custom fork of [`herdrdev/herdr`](https://github.com/herdrdev/herdr).
 
-- `master` is the canonical production branch (`origin` = `neuramance/herdr`, `upstream` = `herdrdev/herdr`).
+- `master` is the canonical production branch (`origin` = `neuramance/nerdr`, `upstream` = `herdrdev/herdr`).
+- User-facing CLI, TUI, docs, and installed binary are branded `nerdr` while internal Rust crate/protocol/env/config paths (`herdr`, `HERDR_*`, `~/.config/herdr`, `herdr.sock`) stay unchanged so merges from `upstream/master` remain clean.
 - Fork-owned customizations cover: the multi-machine two-row tab bar (agent status glyphs, live OSC 0/2 agent titles, configurable padding/blocked icon/new-tab button, `[all tabs]` toggle, unique slot numbering, palette-native local/remote heading and active-tab colors), one-click SSH `[connect]`/`[disconnect]` sidebar controls, hardened `agy` (OSC titles, `OSC 9;4` gating, blue `◎` idle background-activity tracking, hook filtering) and Claude background-subagent detection, live-handoff title preservation, 1-click `[copy]` code-block pills backed by live agent transcripts (`agy`, `claude`, `codex`), and macOS `TemporaryItems` local image-drop bridging.
 - Keep all universal Herdr engineering rules, wire/codec compatibility contracts, and config-reference sync (`docs/next/website/src/data/config-reference.json` + `src/main.rs` `DEFAULT_CONFIG`) strictly green so merges from `upstream/master` remain clean.
 

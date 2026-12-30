@@ -3546,7 +3546,7 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
-            err.contains("herdr session stop work"),
+            err.contains("nerdr session stop work"),
             "unexpected error: {err}"
         );
     }

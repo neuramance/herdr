@@ -163,7 +163,7 @@ pub(crate) fn group_request(
 ) -> Result<Request, ParseError> {
     let group_name = group.get_name().to_owned();
     parse(
-        group.bin_name(format!("herdr {group_name}")),
+        group.bin_name(format!("nerdr {group_name}")),
         args,
         |matches| {
             let (name, matches) = matches
