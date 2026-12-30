@@ -3135,27 +3135,27 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     let w = usize::from(local_frame.frame.width);
     let tab1 = state.hits.tabs[0].rect;
     let tab2 = state.hits.tabs[1].rect;
-    let black = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x00, 0x00, 0x00));
-    let white = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xff, 0xff, 0xff));
-    let active_sub = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x88, 0x88, 0x88));
-    let inactive_sub = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x8a, 0x8a, 0x92));
-    let light_yellow = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a));
+    let active_bg = crate::protocol::color_to_u32(state.config.palette.panel_bg);
+    let local_text = crate::protocol::color_to_u32(state.config.palette.text);
+    let active_sub = crate::protocol::color_to_u32(state.config.palette.overlay0);
+    let inactive_sub = crate::protocol::color_to_u32(state.config.palette.overlay1);
+    let remote_yellow = crate::protocol::color_to_u32(state.config.palette.yellow);
     let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
 
     let tab1_icon = &local_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x)];
     assert_eq!(tab1_icon.symbol, "○");
-    assert_eq!(tab1_icon.bg, black);
-    assert_eq!(tab1_icon.fg, white);
+    assert_eq!(tab1_icon.bg, active_bg);
+    assert_eq!(tab1_icon.fg, local_text);
     let tab1_num = &local_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x + 2)];
     assert_eq!(tab1_num.symbol, "1");
-    assert_eq!(tab1_num.fg, white);
-    assert_eq!(tab1_num.bg, black);
+    assert_eq!(tab1_num.fg, local_text);
+    assert_eq!(tab1_num.bg, active_bg);
     let tab1_name = &local_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x + 4)];
     assert_eq!(tab1_name.symbol, "l");
-    assert_eq!(tab1_name.fg, white);
-    assert_eq!(tab1_name.bg, black);
+    assert_eq!(tab1_name.fg, local_text);
+    assert_eq!(tab1_name.bg, active_bg);
     let tab1_sub = &local_frame.frame.cells[usize::from(tab1.y + 1) * w + usize::from(tab1.x)];
-    assert_eq!(tab1_sub.bg, black);
+    assert_eq!(tab1_sub.bg, active_bg);
     assert_eq!(tab1_sub.fg, active_sub);
 
     let tab2_icon = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x)];
@@ -3167,10 +3167,10 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     assert_eq!(tab2_icon.bg, inactive_bg);
     let tab2_num = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 2)];
     assert_eq!(tab2_num.symbol, "2");
-    assert_eq!(tab2_num.fg, white);
+    assert_eq!(tab2_num.fg, local_text);
     let tab2_name = &local_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 4)];
     assert_eq!(tab2_name.symbol, "s");
-    assert_eq!(tab2_name.fg, white);
+    assert_eq!(tab2_name.fg, local_text);
     assert_eq!(tab2_name.bg, inactive_bg);
     let tab2_sub = &local_frame.frame.cells[usize::from(tab2.y + 1) * w + usize::from(tab2.x)];
     assert_eq!(tab2_sub.bg, inactive_bg);
@@ -3179,31 +3179,31 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     state.set_remote_client(true);
     let remote_client_frame = state.compose(100, 28).expect("remote client frame");
     let r1_icon = &remote_client_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x)];
-    assert_eq!(r1_icon.bg, black);
-    assert_eq!(r1_icon.fg, white);
+    assert_eq!(r1_icon.bg, active_bg);
+    assert_eq!(r1_icon.fg, local_text);
     let r1_num =
         &remote_client_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x + 2)];
     assert_eq!(r1_num.symbol, "1");
-    assert_eq!(r1_num.fg, white);
-    assert_eq!(r1_num.bg, black);
+    assert_eq!(r1_num.fg, local_text);
+    assert_eq!(r1_num.bg, active_bg);
     let r1_name =
         &remote_client_frame.frame.cells[usize::from(tab1.y) * w + usize::from(tab1.x + 4)];
     assert_eq!(r1_name.symbol, "l");
-    assert_eq!(r1_name.fg, light_yellow);
-    assert_eq!(r1_name.bg, black);
+    assert_eq!(r1_name.fg, remote_yellow);
+    assert_eq!(r1_name.bg, active_bg);
     let r1_sub =
         &remote_client_frame.frame.cells[usize::from(tab1.y + 1) * w + usize::from(tab1.x)];
-    assert_eq!(r1_sub.bg, black);
+    assert_eq!(r1_sub.bg, active_bg);
     assert_eq!(r1_sub.fg, active_sub);
 
     let r2_num =
         &remote_client_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 2)];
     assert_eq!(r2_num.symbol, "2");
-    assert_eq!(r2_num.fg, white);
+    assert_eq!(r2_num.fg, local_text);
     let r2_name =
         &remote_client_frame.frame.cells[usize::from(tab2.y) * w + usize::from(tab2.x + 4)];
     assert_eq!(r2_name.symbol, "s");
-    assert_eq!(r2_name.fg, light_yellow);
+    assert_eq!(r2_name.fg, remote_yellow);
     assert_eq!(r2_name.bg, inactive_bg);
 
     state.set_remote_client(false);
@@ -3219,18 +3219,18 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     let rtab2 = state.hits.tabs[1].rect;
     let fr1_num =
         &federated_remote_frame.frame.cells[usize::from(rtab1.y) * w + usize::from(rtab1.x + 2)];
-    assert_eq!(fr1_num.bg, black);
-    assert_eq!(fr1_num.fg, white);
+    assert_eq!(fr1_num.bg, active_bg);
+    assert_eq!(fr1_num.fg, local_text);
     let fr1_name =
         &federated_remote_frame.frame.cells[usize::from(rtab1.y) * w + usize::from(rtab1.x + 4)];
-    assert_eq!(fr1_name.bg, black);
-    assert_eq!(fr1_name.fg, light_yellow);
+    assert_eq!(fr1_name.bg, active_bg);
+    assert_eq!(fr1_name.fg, remote_yellow);
     let fr2_num =
         &federated_remote_frame.frame.cells[usize::from(rtab2.y) * w + usize::from(rtab2.x + 2)];
-    assert_eq!(fr2_num.fg, white);
+    assert_eq!(fr2_num.fg, local_text);
     let fr2_name =
         &federated_remote_frame.frame.cells[usize::from(rtab2.y) * w + usize::from(rtab2.x + 4)];
-    assert_eq!(fr2_name.fg, light_yellow);
+    assert_eq!(fr2_name.fg, remote_yellow);
     assert_eq!(fr2_name.bg, inactive_bg);
 }
 
@@ -3427,10 +3427,9 @@ fn all_tabs_sidebar_toggle_switches_between_current_and_all_machines() {
         ]
     );
 
-    let active_bg = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0x00, 0x00, 0x00));
-    let local_heading = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xff, 0xff, 0xff));
-    let remote_heading =
-        crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a));
+    let active_bg = crate::protocol::color_to_u32(state.config.palette.panel_bg);
+    let local_heading = crate::protocol::color_to_u32(state.config.palette.text);
+    let remote_heading = crate::protocol::color_to_u32(state.config.palette.yellow);
     let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
     for (idx, hit) in state.hits.tabs.iter().enumerate() {
         let first = &on_frame.frame.cells[usize::from(hit.rect.y) * w + usize::from(hit.rect.x)];

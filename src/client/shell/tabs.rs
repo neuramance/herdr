@@ -1,18 +1,5 @@
 use super::*;
 
-const ACTIVE_TAB_BG_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(0x00, 0x00, 0x00);
-const LOCAL_TAB_HEADING_COLOR: ratatui::style::Color = ratatui::style::Color::Rgb(0xff, 0xff, 0xff);
-const REMOTE_TAB_HEADING_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0xfe, 0xf0, 0x8a);
-const REMOTE_TAB_HEADING_LIGHT_BG_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0x85, 0x4d, 0x0e);
-const ACTIVE_TAB_SUBTITLE_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0x88, 0x88, 0x88);
-const INACTIVE_TAB_SUBTITLE_DARK_BG_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0x8a, 0x8a, 0x92);
-const INACTIVE_TAB_SUBTITLE_LIGHT_BG_COLOR: ratatui::style::Color =
-    ratatui::style::Color::Rgb(0x52, 0x52, 0x5b);
-
 fn decimal_digit_count(mut n: usize) -> u16 {
     let mut count = 1u16;
     while n >= 10 {
@@ -22,64 +9,40 @@ fn decimal_digit_count(mut n: usize) -> u16 {
     count
 }
 
-fn is_light_color(color: ratatui::style::Color) -> bool {
-    match color {
-        ratatui::style::Color::Rgb(r, g, b) => {
-            u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 >= 128_000
-        }
-        ratatui::style::Color::White
-        | ratatui::style::Color::Gray
-        | ratatui::style::Color::Yellow
-        | ratatui::style::Color::LightYellow
-        | ratatui::style::Color::LightGreen
-        | ratatui::style::Color::LightCyan
-        | ratatui::style::Color::LightMagenta
-        | ratatui::style::Color::LightRed
-        | ratatui::style::Color::LightBlue => true,
-        _ => false,
-    }
-}
-
-fn tab_endpoint_styles(base: Style, focused: bool, remote: bool, enabled: bool) -> (Style, Style) {
+fn tab_endpoint_styles(
+    base: Style,
+    palette: &Palette,
+    focused: bool,
+    remote: bool,
+    enabled: bool,
+) -> (Style, Style) {
     if !enabled {
         return (base, base);
     }
+    let heading_fg = if remote { palette.yellow } else { palette.text };
     if focused {
-        let body = base.bg(ACTIVE_TAB_BG_COLOR).fg(LOCAL_TAB_HEADING_COLOR);
-        let heading_fg = if remote {
-            REMOTE_TAB_HEADING_COLOR
-        } else {
-            LOCAL_TAB_HEADING_COLOR
-        };
+        let body = base.bg(palette.panel_bg).fg(palette.text);
         return (body, body.fg(heading_fg).add_modifier(Modifier::BOLD));
     }
-    let light_bg = base.bg.is_some_and(is_light_color);
-    let heading = if light_bg {
-        if remote {
-            base.fg(REMOTE_TAB_HEADING_LIGHT_BG_COLOR)
-        } else {
-            base
-        }
-    } else if remote {
-        base.fg(REMOTE_TAB_HEADING_COLOR)
-    } else {
-        base.fg(LOCAL_TAB_HEADING_COLOR)
-    };
-    (base, heading)
+    (base, base.fg(heading_fg))
 }
 
-fn tab_subtitle_style(body_style: Style, focused: bool, stale: bool, enabled: bool) -> Style {
+fn tab_subtitle_style(
+    body_style: Style,
+    palette: &Palette,
+    focused: bool,
+    stale: bool,
+    enabled: bool,
+) -> Style {
     if !enabled {
         return body_style
             .remove_modifier(Modifier::BOLD)
             .add_modifier(Modifier::DIM);
     }
     let fg = if focused {
-        ACTIVE_TAB_SUBTITLE_COLOR
-    } else if body_style.bg.is_some_and(is_light_color) {
-        INACTIVE_TAB_SUBTITLE_LIGHT_BG_COLOR
+        palette.overlay0
     } else {
-        INACTIVE_TAB_SUBTITLE_DARK_BG_COLOR
+        palette.overlay1
     };
     let style = body_style.fg(fg).remove_modifier(Modifier::BOLD);
     if stale && !focused {
@@ -417,6 +380,7 @@ pub(crate) fn render_tab_bar(
         }
         let (body_style, heading_style) = tab_endpoint_styles(
             base_style,
+            palette,
             entry.focused,
             entry.remote,
             config.show_endpoint_indicator_on_tabs,
@@ -428,6 +392,7 @@ pub(crate) fn render_tab_bar(
         if rect.height > 1 {
             let subtitle_style = tab_subtitle_style(
                 body_style,
+                palette,
                 entry.focused,
                 entry.stale,
                 config.show_endpoint_indicator_on_tabs,
@@ -445,7 +410,7 @@ pub(crate) fn render_tab_bar(
             let icon_rect = Rect::new(text_x, rect.y, icon_width, 1).intersection(rect);
             if entry.focused {
                 if config.show_endpoint_indicator_on_tabs {
-                    buffer.set_style(icon_rect, Style::default().fg(LOCAL_TAB_HEADING_COLOR));
+                    buffer.set_style(icon_rect, Style::default().fg(palette.text));
                 }
             } else {
                 let color = if entry.stale {
@@ -464,7 +429,7 @@ pub(crate) fn render_tab_bar(
                 .saturating_add(u16::from(icon_width > 0));
             let slot_rect =
                 Rect::new(slot_x, rect.y, decimal_digit_count(index + 1), 1).intersection(rect);
-            buffer.set_style(slot_rect, Style::default().fg(LOCAL_TAB_HEADING_COLOR));
+            buffer.set_style(slot_rect, Style::default().fg(palette.text));
         }
         hits.tabs.push(TabHit {
             rect,
