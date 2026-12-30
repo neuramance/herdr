@@ -242,7 +242,7 @@ impl ClientRenderState {
                 let ServerMessage::PaneSurface(mut owned) = message else {
                     unreachable!("prepared surface message is always PaneSurface");
                 };
-                owned.graphics.assets.clear();
+                owned.graphics.assets = Vec::new();
                 (compact, owned)
             }
             None => {

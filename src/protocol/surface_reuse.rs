@@ -149,12 +149,11 @@ impl Decoder {
                 base.width = surface.frame.width;
                 base.height = surface.frame.height;
                 base.cells.clone_from(&surface.frame.cells);
-                base.has_hyperlinks = !surface.frame.hyperlinks.is_empty()
-                    && surface
-                        .frame
-                        .cells
-                        .iter()
-                        .any(|cell| cell.hyperlink.is_some());
+                base.has_hyperlinks = surface
+                    .frame
+                    .cells
+                    .iter()
+                    .any(|cell| cell.hyperlink.is_some());
                 if self.surface_delta {
                     base.popup = popup_baseline(surface);
                 }
@@ -197,6 +196,14 @@ impl Decoder {
             return Err("surface scroll does not match its baseline".into());
         }
         let patch = super::surface_scroll::apply(&mut base.cells, base.width, base.height, scroll)?;
+        if !base.has_hyperlinks
+            && patch
+                .rows
+                .iter()
+                .any(|row| row.cells.iter().any(|cell| cell.hyperlink.is_some()))
+        {
+            base.has_hyperlinks = true;
+        }
         base.surface_revision = patch.surface_revision;
         Ok(patch)
     }
@@ -277,5 +284,96 @@ impl Decoder {
         base.projection_revision = surface.projection_revision;
         base.surface_revision = surface.surface_revision;
         Ok(surface)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{CellData, FrameData, PaneSurfacePatch, PaneSurfacePatchRow};
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+
+    fn blank_surface(width: u16, height: u16) -> PaneSurfaceFrame {
+        PaneSurfaceFrame {
+            boot_id: "boot-1".into(),
+            projection_revision: 1,
+            surface_revision: 1,
+            frame: FrameData {
+                cells: vec![
+                    CellData {
+                        symbol: " ".into(),
+                        fg: 0,
+                        bg: 0,
+                        modifier: 0,
+                        skip: false,
+                        hyperlink: None,
+                    };
+                    usize::from(width) * usize::from(height)
+                ],
+                width,
+                height,
+                cursor: None,
+                hyperlinks: Vec::new(),
+                graphics: Default::default(),
+            },
+            panes: Vec::new(),
+            splits: Vec::new(),
+            popup: None,
+            graphics: Default::default(),
+        }
+    }
+
+    #[test]
+    fn decode_scroll_and_dangling_baseline_enforce_delta_hyperlink_bounds() {
+        let base_surface = blank_surface(4, 2);
+        let mut decoder = Decoder::new(true, true);
+        decoder
+            .decode(ServerMessage::PaneSurface(base_surface.clone()))
+            .unwrap();
+
+        let mut linked_cell = base_surface.frame.cells[0].clone();
+        linked_cell.symbol = "L".into();
+        linked_cell.hyperlink = Some(0);
+        let scroll_patch = PaneSurfacePatch {
+            boot_id: "boot-1".into(),
+            projection_revision: 1,
+            base_surface_revision: 1,
+            surface_revision: 2,
+            cursor: None,
+            panes: Vec::new(),
+            rows: vec![PaneSurfacePatchRow {
+                x: 0,
+                y: 0,
+                cells: vec![linked_cell.clone()],
+            }],
+        };
+        let mut raw_scroll = vec![1u8, 0, 0, 0, 0, 4, 0, 2, 0, 1, 0];
+        crate::protocol::write_message(
+            &mut raw_scroll,
+            &ServerMessage::PaneSurfacePatch(scroll_patch),
+        )
+        .unwrap();
+        let scroll_msg = ServerMessage::EndpointControl {
+            kind: super::super::surface_scroll::MESSAGE_KIND.into(),
+            data: STANDARD_NO_PAD.encode(raw_scroll),
+        };
+        decoder.decode(scroll_msg).unwrap();
+
+        let mut last = base_surface.clone();
+        last.surface_revision = 2;
+        last.frame.cells[0] = linked_cell;
+        let mut next = last.clone();
+        next.surface_revision = 3;
+        let mut msg = ServerMessage::PaneSurface(next);
+        let delta_msg = super::super::surface_delta::message(&last, &mut msg)
+            .unwrap()
+            .unwrap();
+        assert!(decoder.decode(delta_msg.clone()).is_err());
+
+        let mut dangling_decoder = Decoder::new(true, true);
+        dangling_decoder
+            .decode(ServerMessage::PaneSurface(last))
+            .unwrap();
+        assert!(dangling_decoder.decode(delta_msg).is_err());
     }
 }

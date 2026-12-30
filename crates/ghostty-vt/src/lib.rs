@@ -3429,6 +3429,32 @@ impl<'a> RowIter<'a> {
         }
         Ok(RowCellIter { cells })
     }
+
+    #[inline]
+    pub fn cell_cursor<'b>(&'b self, cells: &'b mut RowCells) -> RowCellCursor<'b, 'a> {
+        RowCellCursor {
+            rows: self,
+            cells,
+            populated: false,
+        }
+    }
+}
+
+pub struct RowCellCursor<'a, 'b> {
+    rows: &'a RowIter<'b>,
+    cells: &'a mut RowCells,
+    populated: bool,
+}
+
+impl<'a, 'b> RowCellCursor<'a, 'b> {
+    #[inline]
+    pub fn populate(&mut self) -> Result<RowCellIter<'_>, Error> {
+        if !self.populated {
+            self.rows.populate_cells(self.cells)?;
+            self.populated = true;
+        }
+        Ok(RowCellIter { cells: self.cells })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3442,12 +3468,13 @@ pub enum CellContentTag {
 #[derive(Clone, Copy, Debug)]
 struct BitField {
     lsb: u8,
+    width: u8,
     mask: u64,
 }
 
 impl BitField {
-    fn from_lsb_width(lsb: u8, width: u8) -> Option<Self> {
-        if width == 0 || u16::from(lsb) + u16::from(width) > 64 {
+    fn from_lsb_width(lsb: u8, width: u8, container_bits: u8) -> Option<Self> {
+        if width == 0 || u16::from(lsb) + u16::from(width) > u16::from(container_bits) {
             return None;
         }
         let mask = if width == 64 {
@@ -3455,7 +3482,7 @@ impl BitField {
         } else {
             (1u64 << width) - 1
         };
-        Some(Self { lsb, mask })
+        Some(Self { lsb, width, mask })
     }
 
     #[inline]
@@ -3549,97 +3576,180 @@ pub fn packed_cell_layout() -> Option<&'static PackedCellLayout> {
     LAYOUT.get_or_init(parse_packed_cell_layout).as_ref()
 }
 
-fn json_object_slice<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let mut offset = 0usize;
-    while let Some(pos) = text[offset..].find(&needle) {
-        let after_key = offset + pos + needle.len();
-        let rest = text[after_key..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let value = after_colon.trim_start();
-            if value.starts_with('{') {
-                let mut depth = 0usize;
-                let mut in_string = false;
-                let mut escaped = false;
-                for (i, b) in value.bytes().enumerate() {
-                    if in_string {
-                        if escaped {
-                            escaped = false;
-                        } else if b == b'\\' {
-                            escaped = true;
-                        } else if b == b'"' {
-                            in_string = false;
-                        }
-                        continue;
-                    }
-                    match b {
-                        b'"' => in_string = true,
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Some(&value[..=i]);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                return None;
-            }
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(i + 1);
         }
-        offset = after_key;
+        i += 1;
     }
     None
 }
 
-fn json_u8_field(obj: &str, key: &str) -> Option<u8> {
-    let needle = format!("\"{key}\"");
-    let pos = obj.find(&needle)?;
-    let rest = obj[pos + needle.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    rest[..end].parse::<u8>().ok()
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let i = skip_json_ws(bytes, start);
+    let first = *bytes.get(i)?;
+    match first {
+        b'"' => parse_json_string_end(bytes, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut idx = i;
+            while idx < bytes.len() {
+                match bytes[idx] {
+                    b'"' => idx = parse_json_string_end(bytes, idx)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        idx += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        idx += 1;
+                        if depth == 0 {
+                            return Some(idx);
+                        }
+                    }
+                    _ => idx += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut idx = i;
+            while idx < bytes.len()
+                && !matches!(
+                    bytes[idx],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                idx += 1;
+            }
+            (idx > i).then_some(idx)
+        }
+    }
 }
 
-fn json_bit_field(obj: &str, key: &str) -> Option<BitField> {
+fn json_member_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_json_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b'}') | None => return None,
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b'"') => {}
+            Some(_) => return None,
+        }
+        let key_end = parse_json_string_end(bytes, i)?;
+        let raw_key = &obj[i + 1..key_end - 1];
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(bytes, i + 1);
+        let val_end = skip_json_value(bytes, val_start)?;
+        if raw_key == key {
+            return Some(&obj[val_start..val_end]);
+        }
+        i = val_end;
+    }
+}
+
+fn json_object_slice<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let val = json_member_value(obj, key)?;
+    val.starts_with('{').then_some(val)
+}
+
+fn json_str_field<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let val = json_member_value(obj, key)?;
+    val.strip_prefix('"')?.strip_suffix('"')
+}
+
+fn json_u8_field(obj: &str, key: &str) -> Option<u8> {
+    json_member_value(obj, key)?.parse::<u8>().ok()
+}
+
+fn json_bit_field(obj: &str, key: &str, container_bits: u8) -> Option<BitField> {
     let field = json_object_slice(obj, key)?;
     let lsb = json_u8_field(field, "lsb")?;
     let width = json_u8_field(field, "width")?;
-    BitField::from_lsb_width(lsb, width)
+    BitField::from_lsb_width(lsb, width, container_bits)
 }
 
-fn parse_packed_cell_layout() -> Option<PackedCellLayout> {
-    let ptr = unsafe { ffi::ghostty_type_json() };
-    if ptr.is_null() {
+fn parse_packed_cell_layout_from_json(json: &str) -> Option<PackedCellLayout> {
+    if ffi::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT != 0
+        || ffi::GhosttyCellWide_GHOSTTY_CELL_WIDE_NARROW != 0
+    {
         return None;
     }
-    let json = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?;
     let types = json_object_slice(json, "types")?;
     let cell = json_object_slice(types, "GhosttyCell")?;
+    if json_str_field(cell, "kind") != Some("packed")
+        || json_str_field(cell, "underlying") != Some("u64")
+        || json_u8_field(cell, "size") != Some(8)
+    {
+        return None;
+    }
     let bits = json_object_slice(cell, "bits")?;
-    let content_tag = json_bit_field(bits, "content_tag")?;
+    let content_tag = json_bit_field(bits, "content_tag", 64)?;
     let content_obj = json_object_slice(bits, "content")?;
+    if json_str_field(content_obj, "tag") != Some("content_tag") {
+        return None;
+    }
     let content = BitField::from_lsb_width(
         json_u8_field(content_obj, "lsb")?,
         json_u8_field(content_obj, "width")?,
+        64,
     )?;
     let arms = json_object_slice(content_obj, "arms")?;
     let codepoint_arm = json_object_slice(arms, "CODEPOINT")?;
     let codepoint_bits = json_object_slice(codepoint_arm, "bits")?;
-    let codepoint = json_bit_field(codepoint_bits, "codepoint")?;
+    let codepoint = json_bit_field(codepoint_bits, "codepoint", content.width)?;
     let palette_arm = json_object_slice(arms, "BG_COLOR_PALETTE")?;
     let palette_bits = json_object_slice(palette_arm, "bits")?;
-    let palette_index = json_bit_field(palette_bits, "index")?;
+    let palette_index = json_bit_field(palette_bits, "index", content.width)?;
     let rgb_arm = json_object_slice(arms, "BG_COLOR_RGB")?;
     let rgb_bits = json_object_slice(rgb_arm, "bits")?;
-    let rgb_r = json_bit_field(rgb_bits, "r")?;
-    let rgb_g = json_bit_field(rgb_bits, "g")?;
-    let rgb_b = json_bit_field(rgb_bits, "b")?;
-    let style_id = json_bit_field(bits, "style_id")?;
-    let wide = json_bit_field(bits, "wide")?;
-    let hyperlink = json_bit_field(bits, "hyperlink")?;
+    let rgb_r = json_bit_field(rgb_bits, "r", content.width)?;
+    let rgb_g = json_bit_field(rgb_bits, "g", content.width)?;
+    let rgb_b = json_bit_field(rgb_bits, "b", content.width)?;
+    let style_id = json_bit_field(bits, "style_id", 64)?;
+    let wide = json_bit_field(bits, "wide", 64)?;
+    let hyperlink = json_bit_field(bits, "hyperlink", 64)?;
+    if codepoint.width > 32
+        || palette_index.width > 8
+        || rgb_r.width > 8
+        || rgb_g.width > 8
+        || rgb_b.width > 8
+        || style_id.width > 16
+        || wide.width > 8
+        || hyperlink.width != 1
+    {
+        return None;
+    }
     let presentation_mask = content_tag.positioned_mask()
         | content.positioned_mask()
         | style_id.positioned_mask()
@@ -3660,6 +3770,15 @@ fn parse_packed_cell_layout() -> Option<PackedCellLayout> {
     })
 }
 
+fn parse_packed_cell_layout() -> Option<PackedCellLayout> {
+    let ptr = unsafe { ffi::ghostty_type_json() };
+    if ptr.is_null() {
+        return None;
+    }
+    let json = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?;
+    parse_packed_cell_layout_from_json(json)
+}
+
 pub struct RowCells {
     raw: ffi::GhosttyRenderStateRowCells,
 }
@@ -3672,10 +3791,6 @@ impl RowCells {
             ffi::ghostty_render_state_row_cells_new(ptr::null(), &mut raw).into_result()?;
         }
         Ok(Self { raw })
-    }
-
-    pub fn as_iter_mut(&mut self) -> RowCellIter<'_> {
-        RowCellIter { cells: self }
     }
 }
 
@@ -3729,11 +3844,11 @@ impl<'a> RowCellIter<'a> {
     /// narrow, and no hyperlink. One read replaces the style and text lookups
     /// for the blank cells that fill most wide panes.
     pub fn is_default_blank(&self) -> Result<bool, Error> {
-        // Packed cell bits 0..44 hold content, style id, and width; bit 45 is
-        // the hyperlink flag. Protection (44) and OSC 133 semantic marks
-        // (46..48) do not change how a cell renders.
         const PRESENTATION_BITS: u64 = ((1 << 44) - 1) | (1 << 45);
-        Ok(self.raw_cell()? & PRESENTATION_BITS == 0)
+        let mask = packed_cell_layout()
+            .map(|layout| layout.presentation_mask)
+            .unwrap_or(PRESENTATION_BITS);
+        Ok(self.raw_cell()? & mask == 0)
     }
 
     fn raw_cell(&self) -> Result<ffi::GhosttyCell, Error> {
@@ -5332,5 +5447,69 @@ mod tests {
         assert!(basic.has_styling);
         assert_eq!(basic.style.fg_color, Some(CellColor::Palette(1)));
         assert!(!basic.has_hyperlink);
+    }
+
+    #[test]
+    fn packed_cell_layout_matches_ffi_and_ignores_nested_shadow_keys() {
+        let layout = packed_cell_layout().expect("vendor type json should parse");
+        let mut terminal = Terminal::new(24, 2, 100).unwrap();
+        terminal.write(
+            b"\x1b[31;1mA\x1b[0m\x1b[48;5;42m\x1b[1X\x1b[C\x1b[48;2;10;20;30m\x1b[1X\x1b[C\x1b[0m\xe4\xb8\xad\x1b]8;;https://example.com\x07L\x1b]8;;\x07",
+        );
+
+        let mut render_state = RenderState::new().unwrap();
+        render_state.update(&terminal).unwrap();
+
+        let mut row_iterator = RowIterator::new().unwrap();
+        let mut rows = render_state
+            .populate_row_iterator(&mut row_iterator)
+            .unwrap();
+        assert!(rows.next());
+
+        let raw_slice = rows.raw_cells().unwrap().to_vec();
+        let mut row_cells = RowCells::new().unwrap();
+        let mut cells = rows.populate_cells(&mut row_cells).unwrap();
+        let mut col = 0usize;
+        while cells.next() {
+            let raw = raw_slice[col];
+            assert_eq!(
+                layout.is_default_blank(raw),
+                cells.is_default_blank().unwrap()
+            );
+            let basic = cells.basic_data().unwrap();
+            assert_eq!(layout.wide(raw), basic.wide);
+            assert_eq!(layout.has_hyperlink(raw), basic.has_hyperlink);
+            assert_eq!(layout.style_id(raw) != 0, basic.has_styling);
+            col += 1;
+        }
+        assert_eq!(col, 24);
+        assert_eq!(layout.codepoint(raw_slice[0]), 'A' as u32);
+        assert_eq!(
+            layout.content_tag(raw_slice[1]),
+            CellContentTag::BgColorPalette
+        );
+        assert_eq!(layout.color_palette(raw_slice[1]), 42);
+        assert_eq!(layout.content_tag(raw_slice[2]), CellContentTag::BgColorRgb);
+        assert_eq!(
+            layout.color_rgb(raw_slice[2]),
+            RgbColor {
+                r: 10,
+                g: 20,
+                b: 30
+            }
+        );
+        assert_eq!(layout.wide(raw_slice[3]), CellWide::Wide);
+        assert_eq!(layout.wide(raw_slice[4]), CellWide::SpacerTail);
+        assert!(layout.has_hyperlink(raw_slice[5]));
+        assert!(layout.is_default_blank(raw_slice[23]));
+
+        let reordered = r#"{"types":{"GhosttyCell":{"kind":"packed","underlying":"u64","size":8,"bits":{"content":{"arms":{"CODEPOINT":{"bits":{"codepoint":{"lsb":0,"width":21}}},"BG_COLOR_PALETTE":{"bits":{"index":{"lsb":0,"width":8}}},"BG_COLOR_RGB":{"bits":{"r":{"lsb":0,"width":8},"g":{"lsb":8,"width":8},"b":{"lsb":16,"width":8}}}},"lsb":2,"width":24,"tag":"content_tag"},"content_tag":{"lsb":0,"width":2},"style_id":{"lsb":26,"width":16},"wide":{"lsb":42,"width":2},"hyperlink":{"lsb":45,"width":1}}}}}"#;
+        let parsed = parse_packed_cell_layout_from_json(reordered).expect("reordered keys");
+        assert_eq!(parsed.content.lsb, 2);
+        assert_eq!(parsed.content.width, 24);
+        assert_eq!(parsed.presentation_mask, layout.presentation_mask);
+
+        let wrong_underlying = reordered.replace(r#""underlying":"u64""#, r#""underlying":"u32""#);
+        assert!(parse_packed_cell_layout_from_json(&wrong_underlying).is_none());
     }
 }

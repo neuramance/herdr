@@ -320,6 +320,26 @@ pub(crate) fn message(
             rows,
             popup_cells,
         };
+        if !delta.surface.graphics.assets.is_empty() {
+            let delta_raw_size = encoded_size(&delta)?;
+            let encoded_len =
+                base64::encoded_len(delta_raw_size, false).ok_or("surface delta size overflow")?;
+            let message_size = delta_control_encoded_len(encoded_len);
+            if encoded_len > max || message_size > max {
+                return Ok(None);
+            }
+            let full_size = match cached_full_size {
+                Some(v) => v,
+                None => {
+                    let v = compute_full_size()?;
+                    cached_full_size = Some(v);
+                    v
+                }
+            };
+            if encoded_len >= full_size || message_size >= full_size {
+                return Ok(None);
+            }
+        }
         let bytes = bincode::serde::encode_to_vec(&delta, bincode::config::standard())
             .map_err(|error| error.to_string())?;
         let encoded_len =

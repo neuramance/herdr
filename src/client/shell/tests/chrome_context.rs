@@ -527,3 +527,63 @@ fn close_confirmation_error_becomes_client_owned_overlay_and_stable_workspace_cl
             if params.workspace_id == "ws_1" && !params.close_group
     ));
 }
+
+#[test]
+fn compose_buffer_reuse_clears_mode_bar_bold_and_uncovered_chrome() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+
+    state.mode = ClientShellMode::Prefix;
+    let prefix_frame = state.compose(106, 20).expect("prefix mode");
+    let bottom_row = frame_rows(&prefix_frame)[19].clone();
+    assert!(bottom_row.contains("PREFIX"));
+
+    state.mode = ClientShellMode::Terminal;
+    let terminal_frame = state.compose(106, 20).expect("terminal mode");
+    let cleared_bottom = frame_rows(&terminal_frame)[19].clone();
+    assert!(
+        !cleared_bottom.contains("PREFIX"),
+        "stale mode bar bled through uncovered pane_surface row: {cleared_bottom:?}"
+    );
+
+    state.mode = ClientShellMode::Prefix;
+    state.compose(106, 20).expect("prefix mode again");
+    state.mode = ClientShellMode::Copy;
+    state.copy_mode = Some(ClientCopyModeState {
+        pane_id: "pane_1".into(),
+        content_revision: 1,
+        geometry: (4, 2),
+        alternate_screen_active: false,
+        cursor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
+        offset_from_bottom: 0,
+        max_offset_from_bottom: 0,
+        entry_offset_from_bottom: 0,
+        selection: None,
+        search_prompt: Some(ClientCopySearchPrompt {
+            direction: crate::api::schema::PaneCopySearchDirection::Forward,
+            query: crate::client::shell::text_editor::TextEditor::new("hello world", false),
+        }),
+        search_query: String::new(),
+        search_direction: None,
+        search_matches: Vec::new(),
+        search_total: 0,
+        search_current: None,
+        search_current_global: None,
+        search_generation: 0,
+        copy_after_search: false,
+    });
+    let copy_frame = state.compose(106, 20).expect("copy search mode");
+    let bar_y = 19usize;
+    let pane_x = state.layout(106, 20).pane_surface.x as usize;
+    let bold_bit = crate::protocol::modifier_to_u16(Modifier::BOLD);
+    for col in (pane_x + 8)..(pane_x + 19) {
+        let cell = &copy_frame.cells[bar_y * 106 + col];
+        assert_eq!(
+            cell.modifier & bold_bit,
+            0,
+            "stale BOLD leaked onto search input cell at col {col} ({:?})",
+            cell.symbol
+        );
+    }
+}

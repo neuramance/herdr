@@ -3598,16 +3598,21 @@ impl PaneRuntime {
         self.terminal.render_to_buffer(buf, area, show_cursor)
     }
 
-    pub(crate) fn render_to_frame_cells(
+    pub(crate) fn render_to_cleared_frame_cells(
         &self,
         cells: &mut [crate::protocol::CellData],
         frame_width: u16,
         area: Rect,
         show_cursor: bool,
         hyperlinks: &mut Vec<String>,
-    ) -> Option<(u16, u16)> {
-        self.terminal
-            .render_to_frame_cells(cells, frame_width, area, show_cursor, hyperlinks)
+    ) {
+        self.terminal.render_to_cleared_frame_cells(
+            cells,
+            frame_width,
+            area,
+            show_cursor,
+            hyperlinks,
+        );
     }
 
     pub(crate) fn surface_pane_meta(&self) -> PaneSurfaceMeta {

@@ -97,7 +97,10 @@ impl BlitEncoder {
             crate::render_prof::enabled().then(|| compute_prof_blit_stats(frame, prev, full));
         let prof_started = crate::render_prof::timer();
         let initial_cap = if full {
-            (usize::from(frame.width) * usize::from(frame.height))
+            frame
+                .cells
+                .len()
+                .min(usize::from(frame.width) * usize::from(frame.height))
                 .saturating_mul(4)
                 .max(256)
         } else {

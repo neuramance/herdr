@@ -180,3 +180,55 @@ pub(crate) fn render_pane_scrollbar_buffer(
         thumb_symbol,
     );
 }
+
+pub(crate) fn render_pane_scrollbar_frame(
+    frame: &mut crate::protocol::FrameData,
+    metrics: crate::pane::ScrollMetrics,
+    track: Rect,
+    palette: &crate::app::state::Palette,
+    focused: bool,
+) {
+    if metrics.max_offset_from_bottom == 0 || track.x >= frame.width {
+        return;
+    }
+    let Some(thumb) = scrollbar_thumb(metrics, track) else {
+        return;
+    };
+    let (track_color, thumb_color, thumb_symbol) = if focused {
+        (palette.overlay0, palette.overlay1, "▐")
+    } else {
+        (palette.surface_dim, palette.overlay0, "▕")
+    };
+    let track_fg = crate::protocol::color_to_u32(track_color);
+    let thumb_fg = crate::protocol::color_to_u32(thumb_color);
+    let fw = usize::from(frame.width);
+    let tx = usize::from(track.x);
+    let track_end = track.y.saturating_add(track.height).min(frame.height);
+    for y in track.y..track_end {
+        let idx = usize::from(y) * fw + tx;
+        if let Some(cell) = frame.cells.get_mut(idx) {
+            *cell = crate::protocol::CellData {
+                symbol: compact_str::CompactString::const_new("▕"),
+                fg: track_fg,
+                bg: 0,
+                modifier: 0,
+                skip: false,
+                hyperlink: None,
+            };
+        }
+    }
+    let thumb_end = thumb.top.saturating_add(thumb.len).min(frame.height);
+    for y in thumb.top..thumb_end {
+        let idx = usize::from(y) * fw + tx;
+        if let Some(cell) = frame.cells.get_mut(idx) {
+            *cell = crate::protocol::CellData {
+                symbol: compact_str::CompactString::const_new(thumb_symbol),
+                fg: thumb_fg,
+                bg: 0,
+                modifier: 0,
+                skip: false,
+                hyperlink: None,
+            };
+        }
+    }
+}

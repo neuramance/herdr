@@ -53,6 +53,7 @@ pub(super) fn render_mode_bar(
     );
     let base = Style::default().fg(palette.overlay0).bg(palette.panel_bg);
     for x in bar.x..bar.x + bar.width {
+        buffer[(x, bar.y)].reset();
         buffer[(x, bar.y)].set_symbol(" ").set_style(base);
     }
 

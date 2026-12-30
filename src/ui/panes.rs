@@ -7,7 +7,9 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
 
-use super::scrollbar::{pane_scrollbar_rect, render_pane_scrollbar_buffer, should_show_scrollbar};
+#[cfg(test)]
+use super::scrollbar::render_pane_scrollbar_buffer;
+use super::scrollbar::{pane_scrollbar_rect, render_pane_scrollbar_frame, should_show_scrollbar};
 #[cfg(test)]
 use super::text::display_width;
 use super::text::truncate_end;
@@ -566,7 +568,7 @@ pub(super) fn render_panes_to_frame(
             let show_cursor = info.is_focused
                 && !pane_is_scrolled_back(rt)
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
-            rt.render_to_frame_cells(
+            rt.render_to_cleared_frame_cells(
                 &mut frame.cells,
                 frame.width,
                 info.inner_rect,
@@ -574,21 +576,7 @@ pub(super) fn render_panes_to_frame(
                 &mut frame.hyperlinks,
             );
             if let (Some(metrics), Some(track)) = (rt.scroll_metrics(), pane_scrollbar_rect(info)) {
-                let mut sb_buf = Buffer::empty(Rect::new(0, 0, 1, track.height));
-                render_pane_scrollbar_buffer(
-                    &mut sb_buf,
-                    metrics,
-                    Rect::new(0, 0, 1, track.height),
-                    &app.palette,
-                    info.is_focused,
-                );
-                for (dy, cell) in sb_buf.content.iter().enumerate() {
-                    let y = usize::from(track.y) + dy;
-                    let idx = y * fw + usize::from(track.x);
-                    if let Some(dst) = frame.cells.get_mut(idx) {
-                        *dst = crate::protocol::CellData::from_ratatui_cell(cell);
-                    }
-                }
+                render_pane_scrollbar_frame(frame, metrics, track, &app.palette, info.is_focused);
             }
         } else if let Some(reason) = ws
             .tabs
@@ -597,19 +585,25 @@ pub(super) fn render_panes_to_frame(
             .and_then(|id| app.terminals.get(id))
             .and_then(|terminal| terminal.restore_error.as_deref())
         {
+            if info.inner_rect.x >= frame.width || info.inner_rect.y >= frame.height {
+                continue;
+            }
             let local_rect = Rect::new(0, 0, info.inner_rect.width, info.inner_rect.height);
             let mut err_buf = Buffer::empty(local_rect);
             Paragraph::new(reason)
                 .wrap(Wrap { trim: false })
                 .render(local_rect, &mut err_buf);
             let w = usize::from(info.inner_rect.width);
-            for dy in 0..usize::from(info.inner_rect.height) {
+            let copy_w = usize::from(frame.width.saturating_sub(info.inner_rect.x)).min(w);
+            let copy_h = usize::from(frame.height.saturating_sub(info.inner_rect.y))
+                .min(usize::from(info.inner_rect.height));
+            for dy in 0..copy_h {
                 let dst_start =
                     (usize::from(info.inner_rect.y) + dy) * fw + usize::from(info.inner_rect.x);
                 let src_start = dy * w;
                 if let (Some(dst), Some(src)) = (
-                    frame.cells.get_mut(dst_start..dst_start + w),
-                    err_buf.content.get(src_start..src_start + w),
+                    frame.cells.get_mut(dst_start..dst_start + copy_w),
+                    err_buf.content.get(src_start..src_start + copy_w),
                 ) {
                     for (d, s) in dst.iter_mut().zip(src) {
                         *d = crate::protocol::CellData::from_ratatui_cell(s);
@@ -698,16 +692,12 @@ fn render_pane_borders_to_frame(
         if info.is_focused {
             style = style.add_modifier(Modifier::BOLD);
         }
-        line_buf.set_stringn(0, 0, title, usize::from(width), style);
+        let (written_end, _) = line_buf.set_stringn(0, 0, title, usize::from(width), style);
+        let written = usize::from(written_end).min(usize::from(width));
         let row_start = usize::from(y) * fw + usize::from(start_x);
-        if let Some(dst) = frame
-            .cells
-            .get_mut(row_start..row_start + usize::from(width))
-        {
-            for (d, s) in dst.iter_mut().zip(&line_buf.content) {
-                if s.symbol() != " " || s.fg != Color::Reset || !s.modifier.is_empty() {
-                    *d = crate::protocol::CellData::from_ratatui_cell(s);
-                }
+        if let Some(dst) = frame.cells.get_mut(row_start..row_start + written) {
+            for (d, s) in dst.iter_mut().zip(&line_buf.content[..written]) {
+                *d = crate::protocol::CellData::from_ratatui_cell(s);
             }
         }
     }
@@ -1851,5 +1841,58 @@ mod tests {
                 fallback
             );
         }
+    }
+
+    #[test]
+    fn render_pane_borders_to_frame_preserves_cjk_wide_cells_and_reset_spaces() {
+        let mut app = AppState::test_new();
+        app.pane_borders = PaneBordersConfig::Always;
+        app.palette.overlay0 = Color::Reset;
+        let ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        let pane_infos = vec![PaneInfo {
+            id: pane_id,
+            rect: Rect::new(0, 0, 14, 3),
+            inner_rect: Rect::default(),
+            scrollbar_rect: None,
+            borders: Borders::ALL,
+            is_focused: false,
+        }];
+        let terminal_id = ws.tabs[0].panes[&pane_id].attached_terminal_id.clone();
+        let mut terminal_state = TerminalState::new(terminal_id.clone(), "/tmp".into());
+        terminal_state.set_manual_label("1 模块 a b".into());
+        app.terminals.insert(terminal_id, terminal_state);
+
+        let mut frame = crate::protocol::FrameData {
+            cells: vec![
+                crate::protocol::CellData {
+                    symbol: " ".into(),
+                    fg: 0,
+                    bg: 0,
+                    modifier: 0,
+                    skip: false,
+                    hyperlink: None,
+                };
+                14 * 3
+            ],
+            width: 14,
+            height: 3,
+            cursor: None,
+            hyperlinks: Vec::new(),
+            graphics: Vec::new(),
+        };
+        render_pane_borders_to_frame(&app, &ws, &pane_infos, &[], &mut frame);
+
+        assert_eq!(frame.cells[1].symbol, " ");
+        assert_eq!(frame.cells[2].symbol, "1");
+        assert_eq!(frame.cells[3].symbol, " ");
+        assert_eq!(frame.cells[4].symbol, "模");
+        assert_eq!(frame.cells[5].symbol, " ");
+        assert_eq!(frame.cells[6].symbol, "块");
+        assert_eq!(frame.cells[7].symbol, " ");
+        assert_eq!(frame.cells[8].symbol, " ");
+        assert_eq!(frame.cells[9].symbol, "a");
+        assert_eq!(frame.cells[10].symbol, " ");
+        assert_eq!(frame.cells[11].symbol, "b");
     }
 }

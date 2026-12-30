@@ -714,7 +714,9 @@ impl<Context> bincode::Decode<Context> for CellData {
         decoder: &mut D,
     ) -> Result<Self, bincode::error::DecodeError> {
         use bincode::de::read::Reader as _;
-        let len = usize::decode(decoder)?;
+        let raw_len = u64::decode(decoder)?;
+        let len = usize::try_from(raw_len)
+            .map_err(|_| bincode::error::DecodeError::OutsideUsizeRange(raw_len))?;
         decoder.claim_bytes_read(len)?;
         let symbol = if len <= 24 {
             let mut stack = [0u8; 24];
@@ -1717,41 +1719,68 @@ impl bincode::enc::write::Writer for VecEncodeWriter<'_> {
     }
 }
 
+struct ScratchVec {
+    buf: Vec<u8>,
+    tls: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl ScratchVec {
+    const MAX_RETAINED: usize = 256 * 1024;
+
+    fn take(tls: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>) -> Self {
+        let buf = tls
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut slot| std::mem::take(&mut *slot))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Self { buf, tls }
+    }
+}
+
+impl Drop for ScratchVec {
+    fn drop(&mut self) {
+        if self.buf.capacity() <= Self::MAX_RETAINED {
+            let mut returned = std::mem::take(&mut self.buf);
+            returned.clear();
+            let _ = self.tls.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.capacity() < returned.capacity() {
+                        *slot = returned;
+                    }
+                }
+            });
+        }
+    }
+}
+
 pub fn write_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Result<(), FramingError> {
-    const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
     thread_local! {
         static WRITE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    WRITE_SCRATCH.with(|scratch| {
-        let mut buf = scratch.borrow_mut();
-        buf.clear();
-        buf.resize(LENGTH_PREFIX_BYTES, 0);
-        bincode::serde::encode_into_writer(
-            msg,
-            VecEncodeWriter(&mut buf),
-            bincode::config::standard(),
-        )
-        .map_err(|e| FramingError::Bincode(e.to_string()))?;
+    let mut scratch = ScratchVec::take(&WRITE_SCRATCH);
+    scratch.buf.clear();
+    scratch.buf.resize(LENGTH_PREFIX_BYTES, 0);
+    bincode::serde::encode_into_writer(
+        msg,
+        VecEncodeWriter(&mut scratch.buf),
+        bincode::config::standard(),
+    )
+    .map_err(|e| FramingError::Bincode(e.to_string()))?;
 
-        let len = buf.len() - LENGTH_PREFIX_BYTES;
-        if len > u32::MAX as usize {
-            if buf.capacity() > MAX_RETAINED_SCRATCH {
-                *buf = Vec::new();
-            }
-            return Err(FramingError::Bincode(format!(
-                "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
-                u32::MAX
-            )));
-        }
+    let len = scratch.buf.len() - LENGTH_PREFIX_BYTES;
+    if len > u32::MAX as usize {
+        return Err(FramingError::Bincode(format!(
+            "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
+            u32::MAX
+        )));
+    }
 
-        buf[..LENGTH_PREFIX_BYTES].copy_from_slice(&(len as u32).to_le_bytes());
-        let write_result = writer.write_all(&buf).and_then(|()| writer.flush());
-        if buf.capacity() > MAX_RETAINED_SCRATCH {
-            *buf = Vec::new();
-        }
-        write_result?;
-        Ok(())
-    })
+    scratch.buf[..LENGTH_PREFIX_BYTES].copy_from_slice(&(len as u32).to_le_bytes());
+    writer.write_all(&scratch.buf)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Reads and deserializes a length-prefixed frame from a reader.
@@ -1763,7 +1792,6 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     reader: &mut R,
     max_frame_size: usize,
 ) -> Result<M, FramingError> {
-    const MAX_RETAINED_SCRATCH: usize = 256 * 1024;
     thread_local! {
         static READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1778,34 +1806,22 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
         });
     }
 
-    READ_SCRATCH.with(|scratch| {
-        let mut payload = scratch.borrow_mut();
-        payload.resize(claimed_len, 0);
-        let read_res = read_exact_or_eof(reader, &mut payload[..claimed_len]);
-        if let Err(err) = read_res {
-            if payload.capacity() > MAX_RETAINED_SCRATCH {
-                *payload = Vec::new();
-            }
-            return Err(err);
-        }
+    let mut scratch = ScratchVec::take(&READ_SCRATCH);
+    scratch.buf.resize(claimed_len, 0);
+    read_exact_or_eof(reader, &mut scratch.buf[..claimed_len])?;
 
-        let decoded =
-            bincode::serde::decode_from_slice(&payload[..claimed_len], bincode::config::standard())
-                .map_err(|e| FramingError::Bincode(e.to_string()));
-        if payload.capacity() > MAX_RETAINED_SCRATCH {
-            *payload = Vec::new();
-        }
-        let (msg, consumed) = decoded?;
+    let (msg, consumed) =
+        bincode::serde::decode_from_slice(&scratch.buf[..claimed_len], bincode::config::standard())
+            .map_err(|e| FramingError::Bincode(e.to_string()))?;
 
-        if consumed != claimed_len {
-            return Err(FramingError::Bincode(format!(
-                "decoded {} bytes but payload length was {claimed_len}; trailing bytes are not allowed",
-                consumed
-            )));
-        }
+    if consumed != claimed_len {
+        return Err(FramingError::Bincode(format!(
+            "decoded {} bytes but payload length was {claimed_len}; trailing bytes are not allowed",
+            consumed
+        )));
+    }
 
-        Ok(msg)
-    })
+    Ok(msg)
 }
 
 /// Like `Read::read_exact`, but returns `FramingError::UnexpectedEof`

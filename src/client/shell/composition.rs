@@ -1,5 +1,27 @@
 use super::*;
 
+fn covered_pane_surface_rect(chrome_area: Rect, surface: &FrameData, area: Rect) -> Rect {
+    let copy_width = surface.width.min(area.width);
+    let copy_height = surface.height.min(area.height);
+    let pane_x0 = area.x.min(chrome_area.width);
+    let pane_x1 = area.x.saturating_add(copy_width).min(chrome_area.width);
+    let pane_y0 = area.y.min(chrome_area.height);
+    let pane_y1 = area.y.saturating_add(copy_height).min(chrome_area.height);
+    let width = pane_x1.saturating_sub(pane_x0);
+    let height = pane_y1.saturating_sub(pane_y0);
+    if width == 0 || height == 0 {
+        return Rect::default();
+    }
+    let needed_cells = usize::from(height - 1)
+        .saturating_mul(usize::from(surface.width))
+        .saturating_add(usize::from(width));
+    if surface.cells.len() < needed_cells {
+        Rect::default()
+    } else {
+        Rect::new(pane_x0, pane_y0, width, height)
+    }
+}
+
 fn reset_buffer_outside_rect(buffer: &mut Buffer, skip: Rect) {
     let width = usize::from(buffer.area.width);
     let height = usize::from(buffer.area.height);
@@ -311,7 +333,8 @@ impl ClientShellState {
         if self.compose_buffer.area != target_area {
             self.compose_buffer = Buffer::empty(target_area);
         } else {
-            reset_buffer_outside_rect(&mut self.compose_buffer, layout.pane_surface);
+            let skip = covered_pane_surface_rect(target_area, &surface.frame, layout.pane_surface);
+            reset_buffer_outside_rect(&mut self.compose_buffer, skip);
         }
         let buffer = &mut self.compose_buffer;
         self.hits = render::render_shell(

@@ -574,16 +574,21 @@ impl PaneTerminal {
         self.ghostty.render_to_buffer(buf, area, show_cursor)
     }
 
-    pub(crate) fn render_to_frame_cells(
+    pub(crate) fn render_to_cleared_frame_cells(
         &self,
         cells: &mut [CellData],
         frame_width: u16,
         area: Rect,
         show_cursor: bool,
         hyperlinks: &mut Vec<String>,
-    ) -> Option<(u16, u16)> {
-        self.ghostty
-            .render_to_frame_cells(cells, frame_width, area, show_cursor, hyperlinks)
+    ) {
+        self.ghostty.render_to_cleared_frame_cells(
+            cells,
+            frame_width,
+            area,
+            show_cursor,
+            hyperlinks,
+        );
     }
 
     pub fn collect_dirty_patch(
@@ -2500,7 +2505,7 @@ impl GhosttyPaneTerminal {
                 if let (Some(packed), Ok(raw_slice)) = (packed_layout, rows.raw_cells()) {
                     let row_len = raw_slice.len().min(usize::from(area.width));
                     let mut style_cache = RowStyleCache::new();
-                    let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+                    let mut cell_cursor = rows.cell_cursor(row_cells);
                     for (x_idx, &raw) in raw_slice.iter().take(row_len).enumerate() {
                         let cell = &mut buf[(area.x + x_idx as u16, area.y + y)];
                         if packed.is_default_blank(raw) {
@@ -2609,26 +2614,30 @@ impl GhosttyPaneTerminal {
         None
     }
 
-    pub(crate) fn render_to_frame_cells(
+    pub(crate) fn render_to_cleared_frame_cells(
         &self,
         frame_cells: &mut [CellData],
         frame_width: u16,
         area: Rect,
         show_cursor: bool,
         hyperlinks: &mut Vec<String>,
-    ) -> Option<(u16, u16)> {
-        if area.width == 0 || area.height == 0 || frame_width == 0 {
-            return None;
+    ) {
+        if area.width == 0
+            || area.height == 0
+            || frame_width == 0
+            || area.x.saturating_add(area.width) > frame_width
+        {
+            return;
         }
         let Ok(mut core) = self.core.lock() else {
-            return None;
+            return;
         };
         if core
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false)
         {
-            return None;
+            return;
         }
         let host_theme = core.host_terminal_theme;
         let initial_default_foreground = core.initial_default_foreground;
@@ -2642,7 +2651,7 @@ impl GhosttyPaneTerminal {
             ..
         } = &mut *core;
         if render_state.update(terminal).is_err() {
-            return None;
+            return;
         }
         let colors = render_state.colors().ok();
         let default_bg = colors
@@ -2668,7 +2677,7 @@ impl GhosttyPaneTerminal {
         let Ok((row_iterator, row_cells)) =
             ensure_render_iters(cached_row_iterator, cached_row_cells)
         else {
-            return None;
+            return;
         };
         let packed_layout = crate::ghostty::packed_cell_layout();
         let fw = usize::from(frame_width);
@@ -2677,9 +2686,8 @@ impl GhosttyPaneTerminal {
         let aw = usize::from(area.width);
         let mut hyperlink_map: Option<std::collections::HashMap<String, u32>> = None;
         {
-            let mut rows = match render_state.populate_row_iterator(row_iterator) {
-                Ok(rows) => rows,
-                Err(_) => return None,
+            let Ok(mut rows) = render_state.populate_row_iterator(row_iterator) else {
+                return;
             };
             let mut symbol_scratch = SymbolScratch::new();
             let mut y = 0u16;
@@ -2699,18 +2707,11 @@ impl GhosttyPaneTerminal {
                         row_len
                     };
                     let mut style_cache = RowStyleCache::new();
-                    let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+                    let mut cell_cursor = rows.cell_cursor(row_cells);
                     for (x_idx, &raw) in raw_slice.iter().take(active_len).enumerate() {
                         if packed.is_default_blank(raw) {
                             if !default_is_reset {
-                                dst_row[x_idx] = CellData {
-                                    symbol: compact_str::CompactString::const_new(" "),
-                                    fg: blank.fg,
-                                    bg: blank.bg,
-                                    modifier: blank.modifier,
-                                    skip: false,
-                                    hyperlink: None,
-                                };
+                                dst_row[x_idx] = blank.clone();
                             }
                             continue;
                         }
@@ -2732,27 +2733,13 @@ impl GhosttyPaneTerminal {
                             &mut symbol_scratch,
                         ));
                         let hyperlink = if packed.has_hyperlink(raw) {
-                            terminal
-                                .viewport_hyperlink_uri(x_idx as u16, u32::from(y))
-                                .ok()
-                                .flatten()
-                                .map(|uri| {
-                                    let map = hyperlink_map.get_or_insert_with(|| {
-                                        hyperlinks
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i, u)| (u.clone(), i as u32))
-                                            .collect()
-                                    });
-                                    if let Some(&idx) = map.get(&uri) {
-                                        idx
-                                    } else {
-                                        let idx = hyperlinks.len() as u32;
-                                        hyperlinks.push(uri.clone());
-                                        map.insert(uri, idx);
-                                        idx
-                                    }
-                                })
+                            intern_viewport_hyperlink(
+                                terminal,
+                                x_idx as u16,
+                                u32::from(y),
+                                hyperlinks,
+                                &mut hyperlink_map,
+                            )
                         } else {
                             None
                         };
@@ -2767,14 +2754,7 @@ impl GhosttyPaneTerminal {
                     }
                     if !default_is_reset {
                         for cell in &mut dst_row[active_len..] {
-                            *cell = CellData {
-                                symbol: compact_str::CompactString::const_new(" "),
-                                fg: blank.fg,
-                                bg: blank.bg,
-                                modifier: blank.modifier,
-                                skip: false,
-                                hyperlink: None,
-                            };
+                            *cell = blank.clone();
                         }
                     }
                 } else {
@@ -2786,14 +2766,7 @@ impl GhosttyPaneTerminal {
                     while x < aw && cells.next() {
                         if cells.is_default_blank().unwrap_or(false) {
                             if !default_is_reset {
-                                dst_row[x] = CellData {
-                                    symbol: compact_str::CompactString::const_new(" "),
-                                    fg: blank.fg,
-                                    bg: blank.bg,
-                                    modifier: blank.modifier,
-                                    skip: false,
-                                    hyperlink: None,
-                                };
+                                dst_row[x] = blank.clone();
                             }
                             x += 1;
                             continue;
@@ -2821,27 +2794,13 @@ impl GhosttyPaneTerminal {
                             ),
                         };
                         let hyperlink = if basic.has_hyperlink {
-                            terminal
-                                .viewport_hyperlink_uri(x as u16, u32::from(y))
-                                .ok()
-                                .flatten()
-                                .map(|uri| {
-                                    let map = hyperlink_map.get_or_insert_with(|| {
-                                        hyperlinks
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i, u)| (u.clone(), i as u32))
-                                            .collect()
-                                    });
-                                    if let Some(&idx) = map.get(&uri) {
-                                        idx
-                                    } else {
-                                        let idx = hyperlinks.len() as u32;
-                                        hyperlinks.push(uri.clone());
-                                        map.insert(uri, idx);
-                                        idx
-                                    }
-                                })
+                            intern_viewport_hyperlink(
+                                terminal,
+                                x as u16,
+                                u32::from(y),
+                                hyperlinks,
+                                &mut hyperlink_map,
+                            )
                         } else {
                             None
                         };
@@ -2852,14 +2811,7 @@ impl GhosttyPaneTerminal {
                     }
                     if !default_is_reset {
                         for cell in &mut dst_row[x..] {
-                            *cell = CellData {
-                                symbol: compact_str::CompactString::const_new(" "),
-                                fg: blank.fg,
-                                bg: blank.bg,
-                                modifier: blank.modifier,
-                                skip: false,
-                                hyperlink: None,
-                            };
+                            *cell = blank.clone();
                         }
                     }
                 }
@@ -2870,14 +2822,7 @@ impl GhosttyPaneTerminal {
                     let row_start = (ay + usize::from(y)) * fw + ax;
                     if let Some(dst_row) = frame_cells.get_mut(row_start..row_start + aw) {
                         for cell in dst_row {
-                            *cell = CellData {
-                                symbol: compact_str::CompactString::const_new(" "),
-                                fg: blank.fg,
-                                bg: blank.bg,
-                                modifier: blank.modifier,
-                                skip: false,
-                                hyperlink: None,
-                            };
+                            *cell = blank.clone();
                         }
                     }
                     y += 1;
@@ -2889,15 +2834,8 @@ impl GhosttyPaneTerminal {
 
         let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
         if show_cursor {
-            if let Some(cursor) =
-                effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
-            {
-                if cursor.x < area.width && cursor.y < area.height {
-                    return Some((area.x + cursor.x, area.y + cursor.y));
-                }
-            }
+            let _ = effective_cursor_state(&mut core, current_cursor);
         }
-        None
     }
 
     pub fn collect_dirty_patch(
@@ -3070,34 +3008,28 @@ fn ensure_render_iters<'a>(
     Ok((iter, cells))
 }
 
-struct RowCellCursor<'a, 'b> {
-    rows: &'a crate::ghostty::RowIter<'b>,
-    row_cells: &'a mut crate::ghostty::RowCells,
-    populated: bool,
-}
-
-impl<'a, 'b> RowCellCursor<'a, 'b> {
-    #[inline]
-    fn new(
-        rows: &'a crate::ghostty::RowIter<'b>,
-        row_cells: &'a mut crate::ghostty::RowCells,
-    ) -> Self {
-        Self {
-            rows,
-            row_cells,
-            populated: false,
-        }
-    }
-
-    #[inline]
-    fn populate(&mut self) -> Result<crate::ghostty::RowCellIter<'_>, crate::ghostty::Error> {
-        if !self.populated {
-            let iter = self.rows.populate_cells(self.row_cells)?;
-            self.populated = true;
-            Ok(iter)
-        } else {
-            Ok(self.row_cells.as_iter_mut())
-        }
+fn intern_viewport_hyperlink(
+    terminal: &crate::ghostty::Terminal,
+    x: u16,
+    y: u32,
+    hyperlinks: &mut Vec<String>,
+    hyperlink_map: &mut Option<std::collections::HashMap<String, u32>>,
+) -> Option<u32> {
+    let uri = terminal.viewport_hyperlink_uri(x, y).ok().flatten()?;
+    let map = hyperlink_map.get_or_insert_with(|| {
+        hyperlinks
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.clone(), i as u32))
+            .collect()
+    });
+    if let Some(&idx) = map.get(&uri) {
+        Some(idx)
+    } else {
+        let idx = hyperlinks.len() as u32;
+        hyperlinks.push(uri.clone());
+        map.insert(uri, idx);
+        Some(idx)
     }
 }
 
@@ -3153,7 +3085,6 @@ impl<'a> RowStylePalette<'a> {
 #[derive(Clone, Copy)]
 struct CachedRowStyle {
     id: u16,
-    raw: crate::ghostty::CellStyle,
     style: Style,
     fg: u32,
     bg: u32,
@@ -3174,7 +3105,7 @@ impl RowStyleCache {
         style_id: u16,
         x: u16,
         palette: &RowStylePalette<'_>,
-        cursor: &mut RowCellCursor<'_, '_>,
+        cursor: &mut crate::ghostty::RowCellCursor<'_, '_>,
     ) -> Result<CachedRowStyle, crate::ghostty::Error> {
         let slot = (style_id as usize) & 15;
         if let Some(entry) = self.0[slot] {
@@ -3197,7 +3128,6 @@ impl RowStyleCache {
         );
         let entry = CachedRowStyle {
             id: style_id,
-            raw: fetched,
             style,
             fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),
             bg: crate::protocol::color_to_u32(style.bg.unwrap_or(Color::Reset)),
@@ -3214,47 +3144,20 @@ impl RowStyleCache {
         content_bg: Option<crate::ghostty::CellColor>,
         x: u16,
         palette: &RowStylePalette<'_>,
-        cursor: &mut RowCellCursor<'_, '_>,
+        cursor: &mut crate::ghostty::RowCellCursor<'_, '_>,
     ) -> Style {
-        if style_id == 0 {
-            return if let Some(bg_color) = content_bg {
-                ghostty_default_style(
-                    palette.default_fg,
-                    Some(ghostty_cell_color(bg_color, palette.palette_overrides)),
-                )
-            } else {
-                palette.default_style
-            };
-        }
-        let entry = match self.fetch_entry(style_id, x, palette, cursor) {
-            Ok(entry) => entry,
-            Err(_) => {
-                let raw = crate::ghostty::CellStyle::default();
-                let style = ghostty_style_from_cell_style(
-                    &raw,
-                    content_bg,
-                    palette.default_fg,
-                    palette.default_bg,
-                    palette.resolved_fg,
-                    palette.resolved_bg,
-                    palette.palette_overrides,
-                );
-                return style;
-            }
-        };
-        if content_bg.is_some() {
-            ghostty_style_from_cell_style(
-                &entry.raw,
-                content_bg,
+        if let Some(bg_color) = content_bg {
+            return ghostty_default_style(
                 palette.default_fg,
-                palette.default_bg,
-                palette.resolved_fg,
-                palette.resolved_bg,
-                palette.palette_overrides,
-            )
-        } else {
-            entry.style
+                Some(ghostty_cell_color(bg_color, palette.palette_overrides)),
+            );
         }
+        if style_id == 0 {
+            return palette.default_style;
+        }
+        self.fetch_entry(style_id, x, palette, cursor)
+            .map(|entry| entry.style)
+            .unwrap_or(palette.default_style)
     }
 
     #[inline]
@@ -3264,45 +3167,27 @@ impl RowStyleCache {
         content_bg: Option<crate::ghostty::CellColor>,
         x: u16,
         palette: &RowStylePalette<'_>,
-        cursor: &mut RowCellCursor<'_, '_>,
+        cursor: &mut crate::ghostty::RowCellCursor<'_, '_>,
     ) -> Result<(u32, u32, u16), crate::ghostty::Error> {
+        if let Some(bg_color) = content_bg {
+            return Ok((
+                palette.default_fg_u32,
+                crate::protocol::color_to_u32(ghostty_cell_color(
+                    bg_color,
+                    palette.palette_overrides,
+                )),
+                palette.default_mod_u16,
+            ));
+        }
         if style_id == 0 {
-            return Ok(if let Some(bg_color) = content_bg {
-                (
-                    palette.default_fg_u32,
-                    crate::protocol::color_to_u32(ghostty_cell_color(
-                        bg_color,
-                        palette.palette_overrides,
-                    )),
-                    palette.default_mod_u16,
-                )
-            } else {
-                (
-                    palette.default_fg_u32,
-                    palette.default_bg_u32,
-                    palette.default_mod_u16,
-                )
-            });
+            return Ok((
+                palette.default_fg_u32,
+                palette.default_bg_u32,
+                palette.default_mod_u16,
+            ));
         }
         let entry = self.fetch_entry(style_id, x, palette, cursor)?;
-        if content_bg.is_some() {
-            let st = ghostty_style_from_cell_style(
-                &entry.raw,
-                content_bg,
-                palette.default_fg,
-                palette.default_bg,
-                palette.resolved_fg,
-                palette.resolved_bg,
-                palette.palette_overrides,
-            );
-            Ok((
-                crate::protocol::color_to_u32(st.fg.unwrap_or(Color::Reset)),
-                crate::protocol::color_to_u32(st.bg.unwrap_or(Color::Reset)),
-                crate::protocol::modifier_to_u16(st.add_modifier),
-            ))
-        } else {
-            Ok((entry.fg, entry.bg, entry.modifier))
-        }
+        Ok((entry.fg, entry.bg, entry.modifier))
     }
 
     #[inline]
@@ -3312,7 +3197,7 @@ impl RowStyleCache {
         content_bg: Option<crate::ghostty::CellColor>,
         x: u16,
         palette: &RowStylePalette<'_>,
-        cursor: &mut RowCellCursor<'_, '_>,
+        cursor: &mut crate::ghostty::RowCellCursor<'_, '_>,
     ) -> (u32, u32, u16) {
         self.resolve_u32_checked(style_id, content_bg, x, palette, cursor)
             .unwrap_or((
@@ -3353,7 +3238,7 @@ fn packed_buffer_symbol<'a>(
     raw: u64,
     x: u16,
     hide_kitty_placeholders: bool,
-    cursor: &mut RowCellCursor<'_, '_>,
+    cursor: &mut crate::ghostty::RowCellCursor<'_, '_>,
     scratch: &'a mut SymbolScratch,
 ) -> &'a str {
     let wide = packed.wide(raw);
@@ -3519,7 +3404,7 @@ fn ghostty_collect_dirty_patch(
                     .rposition(|&raw| !packed.is_default_blank(raw))
                     .map_or(0, |last| last + 1);
                 let mut style_cache = RowStyleCache::new();
-                let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+                let mut cell_cursor = rows.cell_cursor(row_cells);
                 for (x_idx, &raw) in raw_slice.iter().take(active_len).enumerate() {
                     if packed.is_default_blank(raw) {
                         patch_cells.push(blank.clone());
@@ -3684,7 +3569,7 @@ fn ghostty_visible_hyperlinks(
                 y += 1;
                 continue;
             }
-            let mut cell_cursor = RowCellCursor::new(&rows, row_cells);
+            let mut cell_cursor = rows.cell_cursor(row_cells);
             for (x_idx, &raw) in raw_slice[..row_len].iter().enumerate() {
                 if !packed.has_hyperlink(raw) {
                     continue;
@@ -3693,19 +3578,26 @@ fn ghostty_visible_hyperlinks(
                 if let Some(uri) = terminal.viewport_hyperlink_uri(x, y.into())? {
                     let symbol = if packed.wide(raw) == crate::ghostty::CellWide::SpacerTail {
                         String::new()
-                    } else if packed.content_tag(raw) == crate::ghostty::CellContentTag::Codepoint {
-                        let cp = packed.codepoint(raw);
-                        if cp == 0 || cp == crate::ghostty::KITTY_UNICODE_PLACEHOLDER {
-                            " ".to_owned()
-                        } else if let Some(ch) = char::from_u32(cp) {
-                            ch.to_string()
-                        } else {
-                            " ".to_owned()
-                        }
                     } else {
-                        let mut cells = cell_cursor.populate()?;
-                        cells.select(x)?;
-                        ghostty_cell_symbol(&cells)?
+                        match packed.content_tag(raw) {
+                            crate::ghostty::CellContentTag::BgColorPalette
+                            | crate::ghostty::CellContentTag::BgColorRgb => " ".to_owned(),
+                            crate::ghostty::CellContentTag::Codepoint => {
+                                let cp = packed.codepoint(raw);
+                                if cp == 0 || cp == crate::ghostty::KITTY_UNICODE_PLACEHOLDER {
+                                    " ".to_owned()
+                                } else if let Some(ch) = char::from_u32(cp) {
+                                    ch.to_string()
+                                } else {
+                                    " ".to_owned()
+                                }
+                            }
+                            crate::ghostty::CellContentTag::CodepointGrapheme => {
+                                let mut cells = cell_cursor.populate()?;
+                                cells.select(x)?;
+                                ghostty_cell_symbol(&cells)?
+                            }
+                        }
                     };
                     links.push(((area.x + x, area.y + y), symbol, uri));
                 }
