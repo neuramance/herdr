@@ -269,27 +269,45 @@ impl ClientShellState {
     }
 
     pub(super) fn request_selection_copy(&mut self, outcome: &mut ClientShellInput, live: bool) {
+        self.request_selection_copy_with_mode(
+            outcome,
+            live,
+            crate::selection::smart::CopyNormalizationMode::SmartDrag,
+        );
+    }
+
+    pub(super) fn request_selection_copy_with_mode(
+        &mut self,
+        outcome: &mut ClientShellInput,
+        live: bool,
+        mode: crate::selection::smart::CopyNormalizationMode,
+    ) {
         let Some(selection) = self.selection.as_ref() else {
             return;
         };
         let pane_id = selection.pane_id.clone();
-        let content_revision = self
+        let pane = self
             .pane_surface
             .as_ref()
-            .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == pane_id))
+            .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == pane_id));
+        let pane_width = pane.map_or(0, |pane| pane.inner_rect.width);
+        let content_revision = pane
             .map(|pane| pane.content_revision)
             // Read an explicit selection atomically from the live terminal. Output
             // between the displayed frame and this request must not reject the copy.
             .filter(|_| !live);
         let (anchor, cursor) = selection.ordered_cells();
+        let anchor_point = crate::api::schema::PaneTextPoint {
+            row: anchor.0,
+            col: anchor.1,
+        };
+        let anchor_leading_blank =
+            self.anchor_prefix_is_blank_or_gutter(&pane_id, anchor.0, anchor.1);
         self.push_endpoint_method_with_kind(
             crate::api::schema::Method::PaneSelectionRead(
                 crate::api::schema::PaneSelectionReadParams {
                     pane_id,
-                    anchor: crate::api::schema::PaneTextPoint {
-                        row: anchor.0,
-                        col: anchor.1,
-                    },
+                    anchor: anchor_point,
                     cursor: crate::api::schema::PaneTextPoint {
                         row: cursor.0,
                         col: cursor.1,
@@ -297,7 +315,12 @@ impl ClientShellState {
                     content_revision,
                 },
             ),
-            PendingEndpointKind::SelectionCopy,
+            PendingEndpointKind::SelectionCopy {
+                anchor: anchor_point,
+                pane_width,
+                anchor_leading_blank,
+                mode,
+            },
             outcome,
         );
     }
@@ -633,15 +656,31 @@ impl ClientShellState {
                 let repaint = self.complete_pane_scroll(pane_id, serial, result, &mut outcome);
                 return (repaint, outcome.actions);
             }
-            PendingEndpointKind::SelectionCopy => {
+            PendingEndpointKind::SelectionCopy {
+                anchor,
+                pane_width,
+                anchor_leading_blank,
+                mode,
+            } => {
                 return match result {
                     Ok(crate::api::schema::ResponseResult::PaneSelection { text, .. })
                         if !text.is_empty() =>
                     {
-                        (
-                            false,
-                            vec![ClientShellAction::ClipboardWrite(text.into_bytes())],
-                        )
+                        let normalized = crate::selection::smart::normalize_copied_selection(
+                            &text,
+                            anchor.col,
+                            pane_width,
+                            anchor_leading_blank,
+                            mode,
+                        );
+                        if normalized.is_empty() {
+                            (false, Vec::new())
+                        } else {
+                            (
+                                false,
+                                vec![ClientShellAction::ClipboardWrite(normalized.into_bytes())],
+                            )
+                        }
                     }
                     Ok(crate::api::schema::ResponseResult::PaneSelection { .. }) => {
                         (false, Vec::new())
@@ -659,6 +698,16 @@ impl ClientShellState {
                 generation,
             } => {
                 return self.complete_word_selection_row(pane_id, absolute_row, generation, result);
+            }
+            PendingEndpointKind::LineSelection {
+                pane_id,
+                win_start,
+                win_end,
+                generation,
+            } => {
+                return self.complete_line_selection_window(
+                    pane_id, win_start, win_end, generation, result,
+                );
             }
             PendingEndpointKind::PaneLinkActivate {
                 pane_id,

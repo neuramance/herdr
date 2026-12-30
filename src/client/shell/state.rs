@@ -659,7 +659,12 @@ pub(super) enum PendingEndpointKind {
     WorktreeRemove {
         forced: bool,
     },
-    SelectionCopy,
+    SelectionCopy {
+        anchor: crate::api::schema::PaneTextPoint,
+        pane_width: u16,
+        anchor_leading_blank: bool,
+        mode: crate::selection::smart::CopyNormalizationMode,
+    },
     PaneScroll {
         pane_id: String,
         serial: u64,
@@ -667,6 +672,12 @@ pub(super) enum PendingEndpointKind {
     WordSelection {
         pane_id: String,
         absolute_row: u32,
+        generation: u64,
+    },
+    LineSelection {
+        pane_id: String,
+        win_start: u32,
+        win_end: u32,
         generation: u64,
     },
     PaneLinkResolve {
@@ -789,14 +800,20 @@ pub(super) struct ClientPaneClick {
     pub(super) viewport_row: u16,
     pub(super) col: u16,
     pub(super) at: std::time::Instant,
+    pub(super) count: u8,
 }
 
 impl ClientPaneClick {
-    pub(super) fn is_double_click_for(&self, next: &Self) -> bool {
-        self.pane_id == next.pane_id
+    pub(super) fn next_click_count(&self, next: &Self) -> Option<u8> {
+        (self.pane_id == next.pane_id
             && next.at.duration_since(self.at) <= std::time::Duration::from_millis(350)
             && self.viewport_row.abs_diff(next.viewport_row) <= 1
-            && self.col.abs_diff(next.col) <= 1
+            && self.col.abs_diff(next.col) <= 1)
+            .then_some(match self.count {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            })
     }
 }
 
@@ -945,6 +962,9 @@ pub(crate) struct ClientShellState {
     pub(super) selection_highlight_clear_deadline: Option<std::time::Instant>,
     pub(super) word_selection_gesture: Option<ClientWordSelection>,
     pub(super) word_selection_generation: u64,
+    pub(super) line_selection_gesture: Option<ClientLineSelection>,
+    pub(super) line_selection_generation: u64,
+    pub(super) suppress_pane_clipboard_until: Option<std::time::Instant>,
     pub(super) copy_mode: Option<ClientCopyModeState>,
     pub(super) copy_session_generation: u64,
     pub(super) copy_operation_in_flight: bool,
@@ -1120,6 +1140,9 @@ impl ClientShellState {
             selection_highlight_clear_deadline: None,
             word_selection_gesture: None,
             word_selection_generation: 0,
+            line_selection_gesture: None,
+            line_selection_generation: 0,
+            suppress_pane_clipboard_until: None,
             copy_mode: None,
             copy_session_generation: 0,
             copy_operation_in_flight: false,
@@ -1312,6 +1335,8 @@ impl ClientShellState {
         self.selection_autoscroll_deadline = None;
         self.selection_highlight_clear_deadline = None;
         self.word_selection_gesture = None;
+        self.line_selection_gesture = None;
+        self.suppress_pane_clipboard_until = None;
         self.copy_mode = None;
         if self.mode == ClientShellMode::Copy {
             self.mode = ClientShellMode::Terminal;
@@ -1477,6 +1502,15 @@ impl ClientShellState {
                 .any(|pane| pane.pane_id == gesture.pane_id)
                 || (gesture.focus_confirmed
                     && focused_pane.is_some_and(|pane_id| pane_id != gesture.pane_id))
+        } else if let Some(gesture) = self.line_selection_gesture.as_mut() {
+            let focused_pane = snapshot.focused_pane_id.as_deref();
+            gesture.focus_confirmed |= focused_pane == Some(gesture.pane_id.as_str());
+            !snapshot
+                .panes
+                .iter()
+                .any(|pane| pane.pane_id == gesture.pane_id)
+                || (gesture.focus_confirmed
+                    && focused_pane.is_some_and(|pane_id| pane_id != gesture.pane_id))
         } else {
             self.selection.as_ref().is_some_and(|selection| {
                 snapshot.focused_pane_id.as_deref() != Some(selection.pane_id.as_str())
@@ -1492,6 +1526,7 @@ impl ClientShellState {
             self.selection_autoscroll_deadline = None;
             self.selection_highlight_clear_deadline = None;
             self.word_selection_gesture = None;
+            self.line_selection_gesture = None;
             self.last_pane_click = None;
         }
         if let Some(copy_pane_id) = self
@@ -1637,6 +1672,19 @@ impl ClientShellState {
         self.pane_surface.is_some()
     }
 
+    pub(crate) fn should_suppress_pane_clipboard(&self, now: std::time::Instant) -> bool {
+        self.line_selection_gesture.is_some()
+            || self
+                .suppress_pane_clipboard_until
+                .is_some_and(|until| now < until)
+    }
+
+    pub(super) fn pane_has_agent(&self, pane_id: &str) -> bool {
+        self.snapshot
+            .as_deref()
+            .is_some_and(|snapshot| snapshot.agents.iter().any(|agent| agent.pane_id == pane_id))
+    }
+
     pub(crate) fn set_pane_surface(&mut self, surface: PaneSurfaceFrame) {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
@@ -1720,6 +1768,7 @@ impl ClientShellState {
             self.selection_autoscroll_deadline = None;
             self.selection_highlight_clear_deadline = None;
             self.word_selection_gesture = None;
+            self.line_selection_gesture = None;
             self.copy_mode = None;
             self.reset_copy_pipeline();
             self.chrome_drag = None;
@@ -1738,9 +1787,10 @@ impl ClientShellState {
             self.popup_pending = false;
             self.popup_pending_deadline = None;
         }
-        let selection_pane = match &self.word_selection_gesture {
-            Some(gesture) => Some(&gesture.pane_id),
-            None => self.selection.as_ref().map(|selection| &selection.pane_id),
+        let selection_pane = match (&self.word_selection_gesture, &self.line_selection_gesture) {
+            (Some(gesture), _) => Some(&gesture.pane_id),
+            (None, Some(gesture)) => Some(&gesture.pane_id),
+            (None, None) => self.selection.as_ref().map(|selection| &selection.pane_id),
         };
         let selection_invalidated = selection_pane.is_some_and(|pane_id| {
             let Some(previous_surface) = self.pane_surface.as_ref() else {
@@ -1764,6 +1814,7 @@ impl ClientShellState {
         });
         if selection_invalidated {
             self.word_selection_gesture = None;
+            self.line_selection_gesture = None;
             self.selection = None;
             self.stop_selection_autoscroll();
             self.selection_highlight_clear_deadline = None;

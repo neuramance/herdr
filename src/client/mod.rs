@@ -2082,7 +2082,10 @@ async fn run_client_loop(
                         }
                     }
                     ServerMessage::Clipboard { data } => {
-                        if forward_clipboard(&data) {
+                        let suppressed = state.shell.as_ref().is_some_and(|shell| {
+                            shell.should_suppress_pane_clipboard(std::time::Instant::now())
+                        });
+                        if !suppressed && forward_clipboard(&data) {
                             let (width, height) = state.reported_size;
                             let frame = state.shell.as_mut().and_then(|shell| {
                                 shell
