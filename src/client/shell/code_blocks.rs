@@ -384,12 +384,46 @@ impl ClientShellState {
         }
         let anchored = self
             .visible_pane_rows(&pane_id)
-            .map(|(_, rows)| {
+            .map(|rows| {
                 anchor_visible_code_blocks(&rows, &self.code_blocks.blocks, inner_rect.width)
             })
             .unwrap_or_default();
         self.code_blocks.anchored_cache = anchored;
         self.code_blocks.anchor_cache_key = Some(key);
+    }
+
+    fn visible_pane_rows(&self, pane_id: &str) -> Option<Vec<String>> {
+        let surface = self.pane_surface.as_ref()?;
+        let pane = surface.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+        let width = usize::from(pane.inner_rect.width);
+        let height = usize::from(pane.inner_rect.height);
+        let frame_width = usize::from(surface.frame.width);
+        if width == 0 || height == 0 || frame_width == 0 {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(height);
+        for vrow in 0..height {
+            let y = usize::from(pane.inner_rect.y).saturating_add(vrow);
+            let row_offset = y.saturating_mul(frame_width);
+            let start_col = usize::from(pane.inner_rect.x);
+            let mut line = String::with_capacity(width);
+            for col in 0..width {
+                let idx = row_offset.saturating_add(start_col).saturating_add(col);
+                let Some(cell) = surface.frame.cells.get(idx) else {
+                    break;
+                };
+                if cell.skip {
+                    continue;
+                }
+                if cell.symbol.is_empty() {
+                    line.push(' ');
+                } else {
+                    line.push_str(&cell.symbol);
+                }
+            }
+            rows.push(line);
+        }
+        Some(rows)
     }
 
     pub(super) fn render_code_block_copy_buttons(

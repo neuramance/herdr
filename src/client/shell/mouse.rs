@@ -167,11 +167,6 @@ impl ClientShellState {
                 return None;
             }
             &gesture.pane_id
-        } else if let Some(gesture) = self.line_selection_gesture.as_ref() {
-            if gesture.released {
-                return None;
-            }
-            &gesture.pane_id
         } else {
             &self
                 .selection
@@ -203,12 +198,6 @@ impl ClientShellState {
                 .min(hit.inner_rect.width.saturating_sub(1));
             let absolute_row = crate::selection::absolute_row_for_viewport(viewport_row, metrics);
             self.drag_word_selection((absolute_row, col), outcome);
-        } else if self.line_selection_gesture.is_some() {
-            let viewport_row = row
-                .saturating_sub(hit.inner_rect.y)
-                .min(hit.inner_rect.height.saturating_sub(1));
-            let absolute_row = crate::selection::absolute_row_for_viewport(viewport_row, metrics);
-            self.drag_line_selection(absolute_row, outcome);
         } else if let Some(selection) = self.selection.as_mut() {
             selection.drag(column, row, hit.inner_rect, metrics);
         }
@@ -231,13 +220,10 @@ impl ClientShellState {
             anchor_row != row || anchor_col != column
         });
         self.update_selection_cursor_with_metrics(hit, column, row, metrics, outcome);
-        let is_dragging = if let Some(gesture) = self.word_selection_gesture.as_ref() {
-            gesture.dragged
-        } else if let Some(gesture) = self.line_selection_gesture.as_ref() {
-            gesture.dragged
-        } else {
-            was_dragging || moved_from_anchor
-        };
+        let is_dragging = self
+            .word_selection_gesture
+            .as_ref()
+            .map_or(was_dragging || moved_from_anchor, |gesture| gesture.dragged);
         if is_dragging {
             if let Some(selection) = self.selection.as_mut() {
                 if selection.is_just_click() {
@@ -381,15 +367,14 @@ impl ClientShellState {
             self.selection_autoscroll_deadline = None;
             return outcome;
         };
-        let dragging = if let Some(gesture) = self.word_selection_gesture.as_ref() {
-            gesture.pane_id == autoscroll.pane_id && gesture.dragged && !gesture.released
-        } else if let Some(gesture) = self.line_selection_gesture.as_ref() {
-            gesture.pane_id == autoscroll.pane_id && gesture.dragged && !gesture.released
-        } else {
-            self.selection.as_ref().is_some_and(|selection| {
-                selection.pane_id == autoscroll.pane_id && selection.is_dragging()
-            })
-        };
+        let dragging = self.word_selection_gesture.as_ref().map_or_else(
+            || {
+                self.selection.as_ref().is_some_and(|selection| {
+                    selection.pane_id == autoscroll.pane_id && selection.is_dragging()
+                })
+            },
+            |gesture| gesture.pane_id == autoscroll.pane_id && gesture.dragged && !gesture.released,
+        );
         if !dragging {
             self.stop_selection_autoscroll();
             return outcome;
@@ -944,9 +929,6 @@ impl ClientShellState {
                 if let Some(gesture) = self.pane_mouse_gesture.as_mut() {
                     gesture.last_event = mouse;
                     gesture.last_position = position;
-                }
-                if matches!(mouse.kind, MouseEventKind::Drag(_)) {
-                    self.last_pane_click = None;
                 }
                 self.push_pane_mouse_event(&hit, mouse, modifiers, outcome);
                 if mouse.kind == MouseEventKind::Up(button) {
@@ -1810,13 +1792,6 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         }
-        if mouse.kind == MouseEventKind::Up(MouseButton::Left)
-            && self.line_selection_gesture.is_some()
-        {
-            self.finish_line_selection(outcome);
-            outcome.repaint = true;
-            return;
-        }
         if mouse.kind == MouseEventKind::Up(MouseButton::Left) && self.selection.is_some() {
             self.stop_selection_autoscroll();
             let copied = self
@@ -2001,7 +1976,6 @@ impl ClientShellState {
                 self.stop_selection_autoscroll();
                 self.selection_highlight_clear_deadline = None;
                 self.word_selection_gesture = None;
-                self.line_selection_gesture = None;
                 let previous_pane_click = self.last_pane_click.take();
                 self.workspace_press = None;
                 self.tab_press = None;
@@ -2285,69 +2259,27 @@ impl ClientShellState {
                     .find(|hit| super::contains(hit.rect, point))
                     .cloned();
                 if let Some(hit) = pane_hit {
-                    let is_agent_pane = self.pane_has_agent(&hit.pane_id);
-                    let shift_selection_override =
-                        is_agent_pane && mouse.modifiers == crossterm::event::KeyModifiers::SHIFT;
-                    let selection_modifiers =
-                        mouse.modifiers.is_empty() || shift_selection_override;
-                    if hit.mouse_reporting
-                        && super::contains(hit.inner_rect, point)
-                        && !shift_selection_override
-                    {
-                        let viewport_row = mouse.row.saturating_sub(hit.inner_rect.y);
-                        let col = mouse.column.saturating_sub(hit.inner_rect.x);
-                        let mut click = ClientPaneClick {
-                            pane_id: hit.pane_id.clone(),
-                            viewport_row,
-                            col,
-                            at: std::time::Instant::now(),
-                            count: 1,
-                        };
-                        let click_count = if mouse.modifiers.is_empty() && is_agent_pane {
-                            previous_pane_click
-                                .as_ref()
-                                .and_then(|previous| previous.next_click_count(&click))
-                                .unwrap_or(1)
-                        } else {
-                            1
-                        };
-                        if click_count == 3 && mouse.modifiers.is_empty() && is_agent_pane {
-                            self.request_line_selection(&hit, viewport_row, true, outcome);
-                        } else {
-                            if mouse.modifiers.is_empty() && is_agent_pane {
-                                click.count = click_count;
-                                self.last_pane_click = Some(click);
-                            }
-                            self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
-                            self.pane_mouse_gesture = Some(ClientPaneMouseGesture {
-                                last_position: self.pane_mouse_position(&hit, mouse),
-                                hit: hit.clone(),
-                                button: MouseButton::Left,
-                                stripped_modifiers: crossterm::event::KeyModifiers::empty(),
-                                last_event: mouse,
-                            });
-                        }
+                    if hit.mouse_reporting && super::contains(hit.inner_rect, point) {
+                        self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                        self.pane_mouse_gesture = Some(ClientPaneMouseGesture {
+                            last_position: self.pane_mouse_position(&hit, mouse),
+                            hit: hit.clone(),
+                            button: MouseButton::Left,
+                            stripped_modifiers: crossterm::event::KeyModifiers::empty(),
+                            last_event: mouse,
+                        });
                     } else if super::contains(hit.inner_rect, point) {
-                        let mut click = ClientPaneClick {
+                        let click = ClientPaneClick {
                             pane_id: hit.pane_id.clone(),
                             viewport_row: mouse.row.saturating_sub(hit.inner_rect.y),
                             col: mouse.column.saturating_sub(hit.inner_rect.x),
                             at: std::time::Instant::now(),
-                            count: 1,
                         };
-                        let click_count = if selection_modifiers {
-                            previous_pane_click
+                        if mouse.modifiers.is_empty()
+                            && previous_pane_click
                                 .as_ref()
-                                .and_then(|previous| previous.next_click_count(&click))
-                                .unwrap_or(1)
-                        } else {
-                            1
-                        };
-                        if selection_modifiers && click_count == 3 {
-                            self.request_line_selection(&hit, click.viewport_row, false, outcome);
-                        } else if selection_modifiers && click_count == 2 {
-                            click.count = 2;
-                            self.last_pane_click = Some(click.clone());
+                                .is_some_and(|previous| previous.is_double_click_for(&click))
+                        {
                             self.request_word_selection(
                                 &hit,
                                 click.viewport_row,
@@ -2355,7 +2287,7 @@ impl ClientShellState {
                                 outcome,
                             );
                         } else {
-                            if selection_modifiers {
+                            if mouse.modifiers.is_empty() {
                                 self.last_pane_click = Some(click);
                             }
                             self.selection = Some(crate::selection::Selection::anchor(

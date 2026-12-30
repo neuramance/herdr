@@ -52,11 +52,9 @@ All customizations preserve upstream wire protocol and endpoint codec compatibil
 - **Claude Code background subagents** — stays `working` while the Claude agents panel lists active background subagents (including subagents waiting on shells), so `agent wait` returns only after they finish; background shells alone do not keep it `working`.
 - **Live-handoff terminal titles** — seeds and flushes pane terminal titles across live handoffs so tab and sidebar titles persist uninterrupted across binary reloads.
 
-### Smart triple-click & wrapped command copy
+### 1-click code block copy pills
 
-- **Logical-line triple-click & triple-click-drag** — triple-clicking any line selects the complete logical command across native terminal soft-wraps, TUI-indented wrapped lines (`agy`, `claude`, `codex`), Unicode box borders, and shell `\` line continuations, strips TUI margins/gutters and safe `$ ` prompts, and copies without a trailing newline.
-- **Smart drag unwrapping** — dragging across TUI-wrapped commands unwraps hard line breaks and mid-token splits (`/`, `-`, `.`, `=`, long unbroken tokens) into a single runnable command while preserving intentional newlines and indentation in multi-line code, configs, heredocs, tables, and column-0 terminal output.
-- **Agent-pane triple-click ownership** — intercepts plain triple-click on mouse-reporting coding-agent panes (`claude`, `codex`) so wrapped commands copy whole instead of truncating to one visual row or appending a trailing newline, while keeping single clicks, scroll wheel, and non-agent mouse apps (`nvim`, `tmux`) 100% transparent.
+- **Transcript-backed `[copy]` overlay** — overlays clickable monochrome `[copy]` buttons (flashing `[✓ ok]` on copy) over visible fenced code blocks from live `agy`, `claude`, and `codex` session transcripts via an optional Generation-1-compatible `pane.code_blocks` RPC, copying the exact unwrapped source text in one click without forwarding mouse events to the underlying agent.
 
 ### macOS ephemeral image drops
 

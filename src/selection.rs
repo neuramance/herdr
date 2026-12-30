@@ -12,8 +12,6 @@
 //! Rows are stored in screen-buffer coordinates instead of viewport-relative
 //! coordinates. That keeps selection stable while the pane scrolls.
 
-pub(crate) mod smart;
-
 use ratatui::layout::Rect;
 use std::{ffi::OsStr, io::Write};
 

@@ -22,7 +22,6 @@ mod global_menu;
 mod graphics;
 mod input;
 mod input_source;
-mod line_selection;
 mod link_hover;
 mod mobile;
 mod mouse;
@@ -39,7 +38,6 @@ mod text_editor;
 mod word_selection;
 mod worktrees;
 use code_blocks::{ClientCodeBlocksState, CopyButtonHit};
-use line_selection::ClientLineSelection;
 use text_editor::TextEditor;
 use word_selection::ClientWordSelection;
 

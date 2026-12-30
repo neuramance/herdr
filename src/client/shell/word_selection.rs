@@ -147,12 +147,7 @@ impl ClientShellState {
             }
             self.word_selection_gesture = None;
             if self.config.copy_on_select {
-                let mode = if dragged {
-                    crate::selection::smart::CopyNormalizationMode::SmartDrag
-                } else {
-                    crate::selection::smart::CopyNormalizationMode::Exact
-                };
-                self.request_selection_copy_with_mode(outcome, false, mode);
+                self.request_selection_copy(outcome, false);
                 if dragged {
                     self.selection = None;
                 } else {

@@ -1231,34 +1231,25 @@ fn context_menu_keyboard_and_outside_click_are_client_owned() {
     assert!(state.overlay.is_none());
 }
 
-fn line_selection_state(
-    copy_on_select: bool,
-    lines: &[&str],
-    mouse_reporting: bool,
-    with_agent: bool,
-) -> ClientShellState {
-    let mut config = Config::default();
-    config.ui.copy_on_select = copy_on_select;
-    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+fn code_blocks_state(lines: &[&str], mouse_reporting: bool) -> ClientShellState {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut projected = snapshot();
-    if with_agent {
-        projected.agents.push(crate::protocol::ClientShellAgent {
-            pane_id: "pane_1".into(),
-            workspace_id: "ws_1".into(),
-            tab_id: "tab_1".into(),
-            name: None,
-            display_agent: Some("claude".into()),
-            agent: Some("claude".into()),
-            title: None,
-            terminal_title: None,
-            terminal_title_stripped: None,
-            agent_status: crate::api::schema::AgentStatus::Idle,
-            state_change_seq: 1,
-            state_labels: Vec::new(),
-            tokens: Vec::new(),
-            focused: true,
-        });
-    }
+    projected.agents.push(crate::protocol::ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: None,
+        display_agent: Some("claude".into()),
+        agent: Some("claude".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: crate::api::schema::AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+    });
     state.set_snapshot(Box::new(projected));
     let width = lines.iter().map(|line| line.len()).max().unwrap_or(60) as u16;
     let height = lines.len().max(1) as u16;
@@ -1275,287 +1266,6 @@ fn line_selection_state(
         .expect("composed frame");
     state
 }
-
-#[test]
-fn triple_click_selects_full_wrapped_agy_command_and_copies_unwrapped() {
-    let rows = [
-        "  Run this command:                                                             ",
-        "                                                                                ",
-        "    sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe     ",
-        "    nvidia nvidia_uvm && sudo nvidia-smi --query-gpu=name --format=csv          ",
-        "                                                                                ",
-    ];
-    let mut state = line_selection_state(true, &rows, false, false);
-    word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 2, 10);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 10);
-    let second = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 2, 10);
-    let second_id = word_read_id(&second.actions);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 10);
-
-    let third = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 2, 10);
-    let third_id = word_read_id(&third.actions);
-    assert!(
-        word_row_reply(&mut state, &second_id, rows[2].trim_end()).is_empty(),
-        "stale double-click reply must be ignored once triple-click starts"
-    );
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 10);
-
-    let server_window = rows
-        .iter()
-        .map(|row| row.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let copied = word_row_reply(&mut state, &third_id, &server_window);
-    let expected = b"sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe nvidia nvidia_uvm && sudo nvidia-smi --query-gpu=name --format=csv";
-    assert!(matches!(
-        &copied[..],
-        [ClientShellAction::ClipboardWrite(bytes)] if bytes.as_slice() == expected
-    ));
-    assert_eq!(
-        state.selection.as_ref().unwrap().ordered_cells(),
-        ((2, 4), (3, 69))
-    );
-    assert!(state.selection.as_ref().unwrap().is_finalized());
-    assert!(state.tick_copy_feedback(state.selection_highlight_clear_deadline.unwrap()));
-    assert!(state.selection.is_none());
-}
-
-#[test]
-fn drag_select_across_wrapped_agy_command_unwraps_cleanly() {
-    let rows = [
-        "    sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe     ",
-        "    nvidia nvidia_uvm                                                           ",
-    ];
-    let mut state = line_selection_state(true, &rows, false, false);
-    word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 4);
-    word_drag_mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 1, 20);
-    let release = word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 1, 20);
-    let read_id = word_read_id(&release.actions);
-    let raw = "sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe\n    nvidia nvidia_uvm";
-    let copied = word_row_reply(&mut state, &read_id, raw);
-    assert!(matches!(
-        &copied[..],
-        [ClientShellAction::ClipboardWrite(bytes)]
-            if bytes == b"sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe nvidia nvidia_uvm"
-    ));
-}
-
-#[test]
-fn triple_click_intercepts_mouse_reporting_agent_pane_and_suppresses_stale_osc52() {
-    let rows = [
-        "  Run this locally on the Mac:                              ",
-        "                                                            ",
-        "  security add-generic-password -U -a \"$USER\" -s            ",
-        "  codex-tfy-api-key -w \"$(jq -r                             ",
-        "  '.env.ANTHROPIC_CUSTOM_HEADERS' ~/.claude/settings.json | ",
-        "  sed 's/^x-tfy-api-key: //')\"                              ",
-    ];
-    let mut state = line_selection_state(true, &rows, true, true);
-
-    let click1_down = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 2, 10);
-    assert!(!click1_down.requests.is_empty());
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 10);
-
-    let click2_down = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 2, 10);
-    assert!(!click2_down.requests.is_empty());
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 10);
-
-    let click3_down = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 2, 10);
-    assert!(
-        click3_down.requests.is_empty(),
-        "triple-click on mouse-reporting agent pane must be owned by Herdr"
-    );
-    let read_id = word_read_id(&click3_down.actions);
-    assert!(state.should_suppress_pane_clipboard(std::time::Instant::now()));
-
-    let mut repainted = state.pane_surface.as_ref().unwrap().clone();
-    repainted.surface_revision += 1;
-    repainted.panes[0].content_revision += 2;
-    state.set_pane_surface(repainted);
-    assert!(
-        state.line_selection_gesture.is_some(),
-        "Click-2 highlight repaint must not cancel in-flight Click-3 line selection"
-    );
-
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 10);
-    let server_window = rows
-        .iter()
-        .map(|row| row.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let copied = word_row_reply(&mut state, &read_id, &server_window);
-    let expected = b"security add-generic-password -U -a \"$USER\" -s codex-tfy-api-key -w \"$(jq -r '.env.ANTHROPIC_CUSTOM_HEADERS' ~/.claude/settings.json | sed 's/^x-tfy-api-key: //')\"";
-    assert!(matches!(
-        &copied[..],
-        [ClientShellAction::ClipboardWrite(bytes)] if bytes.as_slice() == expected
-    ));
-    assert_eq!(
-        state.selection.as_ref().unwrap().ordered_cells(),
-        ((2, 2), (5, 29))
-    );
-    assert!(state.should_suppress_pane_clipboard(std::time::Instant::now()));
-    assert!(!state.should_suppress_pane_clipboard(
-        std::time::Instant::now() + std::time::Duration::from_secs(1)
-    ));
-}
-
-#[test]
-fn non_agent_mouse_reporting_pane_stays_transparent_while_agent_shift_drag_selects() {
-    let rows = [
-        "    sudo apt update && sudo apt install -y build-essential  ",
-        "    pkg-config libssl-dev                                   ",
-    ];
-    let mut non_agent = line_selection_state(true, &rows, true, false);
-    for _ in 0..3 {
-        let down = word_drag_mouse(
-            &mut non_agent,
-            MouseEventKind::Down(MouseButton::Left),
-            0,
-            10,
-        );
-        assert!(
-            !down.requests.is_empty(),
-            "non-agent mouse-reporting apps keep plain triple-click"
-        );
-        word_drag_mouse(&mut non_agent, MouseEventKind::Up(MouseButton::Left), 0, 10);
-    }
-    assert!(non_agent.line_selection_gesture.is_none());
-
-    let mut agent = line_selection_state(true, &rows, true, true);
-    let pane = agent.hits.panes[0].clone();
-    let shift_mouse = |state: &mut ClientShellState, kind, row, col| {
-        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
-            kind,
-            column: pane.inner_rect.x + col,
-            row: pane.inner_rect.y + row,
-            modifiers: KeyModifiers::SHIFT,
-        })])
-    };
-    let shift_down = shift_mouse(&mut agent, MouseEventKind::Down(MouseButton::Left), 0, 4);
-    assert!(shift_down.requests.is_empty());
-    shift_mouse(&mut agent, MouseEventKind::Drag(MouseButton::Left), 0, 18);
-    let shift_up = shift_mouse(&mut agent, MouseEventKind::Up(MouseButton::Left), 0, 18);
-    assert!(matches!(
-        &shift_up.actions[..],
-        [ClientShellAction::Endpoint { request, .. }]
-            if matches!(request.method, crate::api::schema::Method::PaneSelectionRead(_))
-    ));
-}
-
-#[test]
-fn triple_click_drag_extends_selection_across_logical_lines() {
-    let rows = [
-        "    sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe     ",
-        "    nvidia nvidia_uvm                                                           ",
-        "    sudo nvidia-smi                                                             ",
-    ];
-    let mut state = line_selection_state(true, &rows, false, false);
-    word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
-    word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
-    let third = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    let third_id = word_read_id(&third.actions);
-    let server_window = rows
-        .iter()
-        .map(|row| row.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(word_row_reply(&mut state, &third_id, &server_window).is_empty());
-    assert_eq!(
-        state.selection.as_ref().unwrap().ordered_cells(),
-        ((0, 4), (1, 20))
-    );
-
-    word_drag_mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 2, 8);
-    assert_eq!(
-        state.selection.as_ref().unwrap().ordered_cells(),
-        ((0, 4), (2, 18))
-    );
-    let release = word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 2, 8);
-    let copy_id = word_read_id(&release.actions);
-    let raw = "sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe\n    nvidia nvidia_uvm\n    sudo nvidia-smi";
-    let copied = word_row_reply(&mut state, &copy_id, raw);
-    assert!(matches!(
-        &copied[..],
-        [ClientShellAction::ClipboardWrite(bytes)]
-            if bytes == b"sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe nvidia nvidia_uvm\nsudo nvidia-smi"
-    ));
-}
-
-#[test]
-fn triple_click_respects_manual_copy_mode_and_resets_click_cycle() {
-    let rows = [
-        "    sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe     ",
-        "    nvidia nvidia_uvm                                                           ",
-    ];
-    let mut state = line_selection_state(false, &rows, false, false);
-    for _ in 0..2 {
-        word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-        word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
-    }
-    let third = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    let third_id = word_read_id(&third.actions);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
-    let server_window = rows
-        .iter()
-        .map(|row| row.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        word_row_reply(&mut state, &third_id, &server_window).is_empty(),
-        "copy_on_select=false must retain logical line selection without auto-copy"
-    );
-    assert_eq!(
-        state.selection.as_ref().unwrap().ordered_cells(),
-        ((0, 4), (1, 20))
-    );
-
-    let copy = state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
-        KeyCode::Char('c'),
-        KeyModifiers::CONTROL,
-    ))]);
-    let copy_id = word_read_id(&copy.actions);
-    let copied = word_row_reply(
-        &mut state,
-        &copy_id,
-        "sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe\n    nvidia nvidia_uvm",
-    );
-    assert!(matches!(
-        &copied[..],
-        [ClientShellAction::ClipboardWrite(bytes)]
-            if bytes == b"sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia && sudo modprobe nvidia nvidia_uvm"
-    ));
-
-    let fourth = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    assert!(
-        fourth.actions.iter().all(|action| !matches!(
-            action,
-            ClientShellAction::Endpoint { request, .. }
-                if matches!(request.method, crate::api::schema::Method::PaneSelectionRead(_))
-        )),
-        "fourth click must start a fresh single-click cycle"
-    );
-}
-
-#[test]
-fn agent_pane_drag_clears_click_count_so_subsequent_click_is_not_triple_click() {
-    let rows = [
-        "  security add-generic-password -U -a \"$USER\" -s            ",
-        "  codex-tfy-api-key -w \"$(jq -r                             ",
-    ];
-    let mut state = line_selection_state(true, &rows, true, true);
-    word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 8);
-    word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    word_drag_mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 0, 14);
-    word_drag_mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 14);
-
-    let next_click = word_drag_mouse(&mut state, MouseEventKind::Down(MouseButton::Left), 0, 8);
-    assert!(!next_click.requests.is_empty());
-    assert!(state.line_selection_gesture.is_none());
-}
-
 #[test]
 fn code_block_copy_pill_fetches_renders_hovers_and_copies_without_forwarding_to_agent() {
     let lines = [
@@ -1568,7 +1278,7 @@ fn code_block_copy_pill_fetches_renders_hovers_and_copies_without_forwarding_to_
         "                                                            ",
         "  prompt>                                                   ",
     ];
-    let mut state = line_selection_state(true, &lines, true, true);
+    let mut state = code_blocks_state(&lines, true);
     state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
 
     let mut tick = ClientShellInput::default();
@@ -1652,7 +1362,7 @@ fn code_block_copy_pill_fetches_renders_hovers_and_copies_without_forwarding_to_
 #[test]
 fn code_block_copy_pills_skip_rpc_when_server_does_not_advertise_method() {
     let lines = ["    sudo apt update                                         "];
-    let mut state = line_selection_state(true, &lines, false, true);
+    let mut state = code_blocks_state(&lines, false);
     state.set_endpoint_methods(Some(vec!["pane.selection.read".into()]));
 
     let mut tick = ClientShellInput::default();
@@ -1671,7 +1381,7 @@ fn code_block_refresh_runs_immediately_when_agent_turn_settles() {
         "                                                            ",
         "  sudo apt update                                           ",
     ];
-    let mut state = line_selection_state(true, &lines, true, true);
+    let mut state = code_blocks_state(&lines, true);
     state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
     let mut working = state.snapshot.as_deref().unwrap().clone();
     working.agents[0].agent_status = crate::api::schema::AgentStatus::Working;
@@ -1719,7 +1429,7 @@ fn code_block_patch_keeps_small_edits_fast_and_falls_back_on_scroll_or_alt_scree
         "                                                            ",
         "  prompt>                                                   ",
     ];
-    let mut state = line_selection_state(true, &lines, true, true);
+    let mut state = code_blocks_state(&lines, true);
     state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
     let mut tick = ClientShellInput::default();
     state.tick_code_blocks(
@@ -1797,7 +1507,7 @@ fn code_block_copy_badge_only_marks_the_clicked_pill_for_duplicate_blocks() {
         "                                                            ",
         "  sudo apt update                                           ",
     ];
-    let mut state = line_selection_state(true, &lines, true, true);
+    let mut state = code_blocks_state(&lines, true);
     state.set_endpoint_methods(Some(vec!["pane.code_blocks".into()]));
     let mut tick = ClientShellInput::default();
     state.tick_code_blocks(

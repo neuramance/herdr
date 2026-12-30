@@ -200,7 +200,6 @@ impl ClientShellState {
             return true;
         }
         self.word_selection_gesture = None;
-        self.line_selection_gesture = None;
         if self.copy_or_terminal_mode() != ClientShellMode::Copy && self.selection.take().is_some()
         {
             self.stop_selection_autoscroll();
@@ -639,7 +638,6 @@ impl ClientShellState {
             return None;
         }
         self.word_selection_gesture = None;
-        self.line_selection_gesture = None;
         if self.mode != ClientShellMode::Copy
             && self.copy_or_terminal_mode() != ClientShellMode::Copy
             && !self.config.copy_on_select
