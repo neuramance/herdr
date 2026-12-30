@@ -3137,8 +3137,8 @@ fn tab_bar_colors_tab_title_heading_for_local_and_remote_sessions() {
     let tab2 = state.hits.tabs[1].rect;
     let active_bg = crate::protocol::color_to_u32(state.config.palette.panel_bg);
     let local_text = crate::protocol::color_to_u32(state.config.palette.text);
-    let active_sub = crate::protocol::color_to_u32(state.config.palette.overlay0);
-    let inactive_sub = crate::protocol::color_to_u32(state.config.palette.overlay1);
+    let active_sub = crate::protocol::color_to_u32(state.config.palette.overlay1);
+    let inactive_sub = crate::protocol::color_to_u32(state.config.palette.overlay0);
     let remote_yellow = crate::protocol::color_to_u32(state.config.palette.yellow);
     let inactive_bg = crate::protocol::color_to_u32(state.config.palette.surface0);
 

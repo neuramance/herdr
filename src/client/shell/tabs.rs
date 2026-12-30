@@ -40,9 +40,9 @@ fn tab_subtitle_style(
             .add_modifier(Modifier::DIM);
     }
     let fg = if focused {
-        palette.overlay0
-    } else {
         palette.overlay1
+    } else {
+        palette.overlay0
     };
     let style = body_style.fg(fg).remove_modifier(Modifier::BOLD);
     if stale && !focused {
