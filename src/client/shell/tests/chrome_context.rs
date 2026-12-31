@@ -779,50 +779,120 @@ fn sidebar_soundboard_renders_buttons_tracks_hover_and_triggers_sounds() {
     state.enable_i9_metrics();
     state.set_snapshot(Box::new(snapshot()));
     state.set_pane_surface(surface());
-    let frame = state.compose(120, 30).expect("initial compose");
+    let frame = state.compose(120, 40).expect("initial compose");
 
-    let first_button_y = state.hits.soundboard_buttons[0]
-        .expect("soundboard hit")
-        .0
-        .y;
-    assert_eq!(first_button_y + 2, state.hits.i9_metrics_toggle.y);
-    assert!(state.hits.agent_body.bottom() < first_button_y);
-    let soundboard_row: String = frame
-        .cells
-        .chunks(frame.width as usize)
-        .nth(first_button_y as usize)
-        .unwrap()[..25]
-        .iter()
-        .map(|cell| cell.symbol.as_str())
-        .collect();
-    assert!(soundboard_row.contains("orb tap woop res chd"));
+    let row0_pad = state.hits.soundboard_buttons[0]
+        .expect("row0 soundboard hit")
+        .0;
+    let row1_pad = state.hits.soundboard_buttons[3]
+        .expect("row1 soundboard hit")
+        .0;
+    let row2_pad = state.hits.soundboard_buttons[6]
+        .expect("row2 soundboard hit")
+        .0;
+    assert_eq!(row0_pad.height, 2);
+    assert_eq!(row1_pad.height, 2);
+    assert_eq!(row2_pad.height, 2);
+    assert_eq!(row0_pad.bottom(), row1_pad.y);
+    assert_eq!(row1_pad.bottom(), row2_pad.y);
+    assert_eq!(row2_pad.bottom() + 1, state.hits.i9_metrics_toggle.y);
+    assert!(state.hits.agent_body.bottom() < row0_pad.y);
+
+    let row_text = |y: u16| -> String {
+        frame
+            .cells
+            .chunks(frame.width as usize)
+            .nth(y as usize)
+            .unwrap()[..25]
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect()
+    };
+    let header_row = row_text(row0_pad.y - 1);
+    assert!(header_row.starts_with(" ▾ chimes"));
+    assert_eq!(state.hits.soundboard_section_toggle.y, row0_pad.y - 1);
+    assert!(state.hits.soundboard_section_toggle.width >= 9);
+    let row0 = row_text(row0_pad.y);
+    let row1 = row_text(row1_pad.y);
+    let row2 = row_text(row2_pad.y);
+    assert!(row0.contains("✦ orb"));
+    assert!(row0.contains("◇ tap"));
+    assert!(row0.contains("◈ woop"));
+    assert!(row1.contains("★ tink"));
+    assert!(row1.contains("◆ bell"));
+    assert!(row1.contains("❖ chime"));
+    assert!(row2.contains("✧ crystal"));
+    assert!(row2.contains("♪ chord"));
 
     for (index, expected) in crate::sound::SoundboardSound::ALL.into_iter().enumerate() {
         let (rect, sound) = state.hits.soundboard_buttons[index].expect("soundboard hit");
         assert_eq!(sound, expected);
-        assert_eq!(rect.height, 1);
-        assert_eq!(rect.y, first_button_y);
+        assert_eq!(rect.height, 2);
+        assert!(rect.width >= 7);
 
         let hovered =
             state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Moved,
-                column: rect.x,
-                row: rect.y,
+                column: rect.x + 1,
+                row: rect.y + 1,
                 modifiers: KeyModifiers::empty(),
             })]);
         assert_eq!(state.hovered_soundboard_button, Some(index));
         assert!(hovered.repaint);
+        assert_eq!(hovered.prewarm_sound, index == 0);
 
         let clicked =
             state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: rect.x,
-                row: rect.y,
+                column: rect.x + 1,
+                row: rect.y + 1,
                 modifiers: KeyModifiers::empty(),
             })]);
         assert_eq!(clicked.soundboard_sound, Some(expected));
         assert_eq!(clicked.ui_sound, None);
-        assert!(!clicked.repaint);
+        assert!(clicked.repaint);
+        assert!(state.soundboard_pressed_until[index].is_some());
         assert!(!state.sidebar_collapsed);
     }
+
+    let after = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    assert!(state.tick_soundboard_press(after));
+    assert!(state.soundboard_pressed_until.iter().all(Option::is_none));
+
+    let toggle_rect = state.hits.soundboard_section_toggle;
+    let collapsed =
+        state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle_rect.x + 1,
+            row: toggle_rect.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(state.soundboard_collapsed);
+    assert_eq!(collapsed.ui_sound, Some(crate::sound::UiSound::Navigation));
+    assert!(collapsed.repaint);
+    let collapsed_frame = state.compose(120, 40).expect("collapsed sounds compose");
+    assert!(state.hits.soundboard_buttons.iter().all(Option::is_none));
+    let collapsed_toggle = state.hits.soundboard_section_toggle;
+    assert_eq!(collapsed_toggle.y + 2, state.hits.i9_metrics_toggle.y);
+    let collapsed_header: String = collapsed_frame
+        .cells
+        .chunks(collapsed_frame.width as usize)
+        .nth(collapsed_toggle.y as usize)
+        .unwrap()[..25]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(collapsed_header.starts_with(" ▸ chimes"));
+
+    let expanded =
+        state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: collapsed_toggle.x + 1,
+            row: collapsed_toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(!state.soundboard_collapsed);
+    assert_eq!(expanded.ui_sound, Some(crate::sound::UiSound::Navigation));
+    state.compose(120, 40).expect("re-expanded sounds compose");
+    assert!(state.hits.soundboard_buttons.iter().all(Option::is_some));
 }

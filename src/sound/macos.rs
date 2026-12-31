@@ -16,12 +16,14 @@ const CHANNELS: u32 = 2;
 const NUM_BUFFERS: usize = 3;
 const MAX_VOICES: usize = 8;
 const MAX_DECODE_FRAMES: usize = 48_000 * 10;
-const IDLE_SILENT_FRAMES: u64 = 48_000 * 12;
+const IDLE_SILENT_FRAMES: u64 = 48_000 * 60;
 const WORKER_IDLE_POLL: Duration = Duration::from_millis(200);
 const STALE_UI_CLICK: Duration = Duration::from_millis(250);
 const CALLBACK_STALL_MS: u64 = 2_000;
 const CUSTOM_STAT_TTL: Duration = Duration::from_secs(5);
 const CUSTOM_CACHE_SLOTS: usize = 4;
+const LEADING_SILENCE_THRESHOLD: f32 = 1e-4;
+const LEADING_PREROLL_SAMPLES: usize = 24 * CHANNELS as usize;
 const SILENCE_THRESHOLD: f32 = 1e-5;
 const SILENCE_TAIL_SAMPLES: usize = 2_400 * CHANNELS as usize;
 
@@ -75,10 +77,13 @@ enum BuiltinSound {
     DivineOrb,
     CrystalTap,
     TradeWoop,
+    DivineTink,
+    CurrencyBell,
+    CrispChime,
 }
 
 impl BuiltinSound {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::UiNavigation,
         Self::UiButton,
         Self::Done,
@@ -86,6 +91,9 @@ impl BuiltinSound {
         Self::DivineOrb,
         Self::CrystalTap,
         Self::TradeWoop,
+        Self::DivineTink,
+        Self::CurrencyBell,
+        Self::CrispChime,
     ];
 
     fn from_ui(sound: UiSound) -> Self {
@@ -107,6 +115,9 @@ impl BuiltinSound {
             SoundboardSound::DivineOrb => Self::DivineOrb,
             SoundboardSound::CrystalTap => Self::CrystalTap,
             SoundboardSound::TradeWoop => Self::TradeWoop,
+            SoundboardSound::DivineTink => Self::DivineTink,
+            SoundboardSound::CurrencyBell => Self::CurrencyBell,
+            SoundboardSound::CrispChime => Self::CrispChime,
             SoundboardSound::CrystalResonance => Self::UiNavigation,
             SoundboardSound::CrystalChord => Self::UiButton,
         }
@@ -121,6 +132,9 @@ impl BuiltinSound {
             Self::DivineOrb => 4,
             Self::CrystalTap => 5,
             Self::TradeWoop => 6,
+            Self::DivineTink => 7,
+            Self::CurrencyBell => 8,
+            Self::CrispChime => 9,
         }
     }
 
@@ -133,6 +147,9 @@ impl BuiltinSound {
             Self::DivineOrb => SoundboardSound::DivineOrb.bytes(),
             Self::CrystalTap => SoundboardSound::CrystalTap.bytes(),
             Self::TradeWoop => SoundboardSound::TradeWoop.bytes(),
+            Self::DivineTink => SoundboardSound::DivineTink.bytes(),
+            Self::CurrencyBell => SoundboardSound::CurrencyBell.bytes(),
+            Self::CrispChime => SoundboardSound::CrispChime.bytes(),
         }
     }
 }
@@ -434,7 +451,18 @@ pub(super) fn decode_mp3_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(pcm)
 }
 
-fn trim_trailing_silence(mut pcm: Vec<f32>) -> Vec<f32> {
+fn trim_silence(mut pcm: Vec<f32>) -> Vec<f32> {
+    if let Some(first_audible) = pcm
+        .iter()
+        .position(|&s| s.abs() >= LEADING_SILENCE_THRESHOLD)
+    {
+        let start = first_audible.saturating_sub(LEADING_PREROLL_SAMPLES);
+        let aligned_start = start - (start % CHANNELS as usize);
+        if aligned_start > 0 && pcm.len().saturating_sub(aligned_start) >= CHANNELS as usize * 1024
+        {
+            pcm.drain(..aligned_start);
+        }
+    }
     if let Some(last_audible) = pcm.iter().rposition(|&s| s.abs() >= SILENCE_THRESHOLD) {
         let target = last_audible
             .saturating_add(1)
@@ -734,6 +762,32 @@ impl OutputUnit {
         Ok(())
     }
 
+    fn prewarm(&mut self) -> Result<(), String> {
+        let (_retired, was_running) = {
+            let mut mixer = self
+                .mixer()
+                .lock()
+                .map_err(|_| "ui audio mixer mutex poisoned".to_owned())?;
+            let retired = mixer.take_retired();
+            mixer.silent_frames = 0;
+            let was_running = mixer.running;
+            mixer.running = true;
+            (retired, was_running)
+        };
+
+        if !was_running {
+            LAST_CALLBACK_MS.store(monotonic_ms(), Ordering::Relaxed);
+            let status = unsafe { AudioOutputUnitStart(self.unit) };
+            if status != 0 {
+                if let Ok(mut mixer) = self.mixer().lock() {
+                    mixer.running = false;
+                }
+                return Err(format!("AudioOutputUnitStart failed ({status})"));
+            }
+        }
+        Ok(())
+    }
+
     fn is_running(&self) -> bool {
         self.mixer().lock().is_ok_and(|mixer| mixer.running)
     }
@@ -796,6 +850,7 @@ enum WorkerCommand {
     Warmup {
         custom_paths: Vec<PathBuf>,
     },
+    PrewarmOutput,
     Play {
         builtin: BuiltinSound,
         custom_path: Option<PathBuf>,
@@ -807,7 +862,7 @@ enum WorkerCommand {
 
 struct SoundWorker {
     output: Option<OutputUnit>,
-    builtin_pcm: [Option<Arc<Vec<f32>>>; 7],
+    builtin_pcm: [Option<Arc<Vec<f32>>>; 10],
     custom_cache: Vec<CachedCustomEntry>,
 }
 
@@ -825,7 +880,7 @@ impl SoundWorker {
         if let Some(pcm) = slot.as_ref() {
             return Ok(Arc::clone(pcm));
         }
-        let pcm = Arc::new(trim_trailing_silence(decode_mp3_bytes(sound.bytes())?));
+        let pcm = Arc::new(trim_silence(decode_mp3_bytes(sound.bytes())?));
         *slot = Some(Arc::clone(&pcm));
         Ok(pcm)
     }
@@ -856,7 +911,7 @@ impl SoundWorker {
         let decoded = std::fs::read(path)
             .and_then(|bytes| decode_mp3_bytes(&bytes).map_err(std::io::Error::other));
         let pcm = match decoded {
-            Ok(samples) => Some(Arc::new(trim_trailing_silence(samples))),
+            Ok(samples) => Some(Arc::new(trim_silence(samples))),
             Err(err) => {
                 warn!(path = %path.display(), err = %err, "custom sound decode failed, falling back to built-in sound");
                 None
@@ -902,6 +957,32 @@ impl SoundWorker {
             match OutputUnit::new() {
                 Ok(unit) => self.output = Some(unit),
                 Err(err) => warn!(err = %err, "audio unit warmup failed"),
+            }
+        }
+        self.handle_prewarm();
+    }
+
+    fn handle_prewarm(&mut self) {
+        if !self.is_running() && OUTPUT_DEVICE_CHANGED.swap(false, Ordering::AcqRel) {
+            self.output = None;
+        }
+        if self.output.is_none() {
+            match OutputUnit::new() {
+                Ok(unit) => self.output = Some(unit),
+                Err(err) => {
+                    warn!(err = %err, "audio unit prewarm init failed");
+                    return;
+                }
+            }
+        }
+        if let Some(output) = self.output.as_mut() {
+            if output.prewarm().is_err() {
+                self.output = None;
+                if let Ok(mut unit) = OutputUnit::new() {
+                    if unit.prewarm().is_ok() {
+                        self.output = Some(unit);
+                    }
+                }
             }
         }
     }
@@ -1004,13 +1085,20 @@ fn worker_sender() -> &'static SyncSender<WorkerCommand> {
                     }
 
                     let mut latest_ui: Option<(BuiltinSound, Option<PathBuf>, Instant)> = None;
+                    let mut prewarm_requested = false;
+                    let mut played = false;
                     for cmd in batch {
                         match cmd {
                             WorkerCommand::Warmup { custom_paths } => {
                                 worker.handle_warmup(custom_paths);
+                                prewarm_requested = false;
+                            }
+                            WorkerCommand::PrewarmOutput => {
+                                prewarm_requested = true;
                             }
                             WorkerCommand::ResetOutput => {
                                 worker.handle_reset();
+                                prewarm_requested = false;
                             }
                             WorkerCommand::Play {
                                 builtin,
@@ -1027,11 +1115,16 @@ fn worker_sender() -> &'static SyncSender<WorkerCommand> {
                                 drop_if_stale: false,
                             } => {
                                 worker.handle_play(builtin, custom_path, triggered_at, false);
+                                played = true;
                             }
                         }
                     }
                     if let Some((builtin, custom_path, triggered_at)) = latest_ui {
                         worker.handle_play(builtin, custom_path, triggered_at, true);
+                        played = true;
+                    }
+                    if prewarm_requested && !played {
+                        worker.handle_prewarm();
                     }
                 }
             })
@@ -1057,6 +1150,10 @@ pub(super) fn warmup(config: &crate::config::SoundConfig) {
         }
     }
     let _ = worker_sender().try_send(WorkerCommand::Warmup { custom_paths });
+}
+
+pub(super) fn prewarm() {
+    let _ = worker_sender().try_send(WorkerCommand::PrewarmOutput);
 }
 
 pub(super) fn play_ui_sound(sound: UiSound, custom_path: Option<PathBuf>) {
@@ -1114,9 +1211,20 @@ mod tests {
     #[test]
     fn decodes_embedded_soundboard_mp3s() {
         for sound in SoundboardSound::ALL {
-            let pcm = decode_mp3_bytes(sound.bytes()).expect("embedded soundboard mp3 decodes");
+            let pcm = trim_silence(
+                decode_mp3_bytes(sound.bytes()).expect("embedded soundboard mp3 decodes"),
+            );
             assert!(pcm.len() > 48_000);
             assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
+            let first_onset_frames = pcm
+                .iter()
+                .position(|sample| sample.abs() >= 0.08)
+                .map(|i| i / CHANNELS as usize)
+                .expect("soundboard mp3 has audible onset");
+            assert!(
+                first_onset_frames <= 480,
+                "expected onset within 10ms, got {first_onset_frames} frames for {sound:?}"
+            );
         }
     }
 

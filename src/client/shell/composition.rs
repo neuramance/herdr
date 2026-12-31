@@ -222,7 +222,10 @@ impl ClientShellState {
             i9_metrics: &self.i9_metrics,
             i9_metrics_collapsed: self.i9_metrics_collapsed,
             i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+            soundboard_collapsed: self.soundboard_collapsed,
+            soundboard_toggle_hovered: self.soundboard_toggle_hovered,
             hovered_soundboard_button: self.hovered_soundboard_button,
+            soundboard_pressed: std::array::from_fn(|i| self.soundboard_pressed_until[i].is_some()),
             collapsed_endpoints: &self.collapsed_endpoints,
             collapsed_groups: &self.collapsed_groups,
             remote_collapsed_groups: &self.remote_collapsed_groups,
@@ -346,6 +349,7 @@ impl ClientShellState {
             layout.sidebar,
             self.sidebar_section_split,
             self.agents_section_collapsed,
+            self.soundboard_collapsed,
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
         );
@@ -503,7 +507,12 @@ impl ClientShellState {
                 i9_metrics: &self.i9_metrics,
                 i9_metrics_collapsed: self.i9_metrics_collapsed,
                 i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+                soundboard_collapsed: self.soundboard_collapsed,
+                soundboard_toggle_hovered: self.soundboard_toggle_hovered,
                 hovered_soundboard_button: self.hovered_soundboard_button,
+                soundboard_pressed: std::array::from_fn(|i| {
+                    self.soundboard_pressed_until[i].is_some()
+                }),
                 collapsed_endpoints: &self.collapsed_endpoints,
                 collapsed_groups: &self.collapsed_groups,
                 remote_collapsed_groups: &self.remote_collapsed_groups,

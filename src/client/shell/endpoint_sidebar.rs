@@ -266,6 +266,7 @@ pub(super) fn render_expanded(
         area,
         state.sidebar_section_split,
         state.agents_section_collapsed,
+        state.soundboard_collapsed,
         state.i9_metrics.enabled,
         state.i9_metrics_collapsed,
     );
@@ -645,7 +646,10 @@ pub(super) fn render_expanded(
         buffer,
         soundboard_area,
         config,
+        state.soundboard_collapsed,
+        state.soundboard_toggle_hovered,
         state.hovered_soundboard_button,
+        state.soundboard_pressed,
         i9_area.is_empty(),
         hits,
     );

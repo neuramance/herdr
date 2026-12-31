@@ -110,8 +110,10 @@ pub(super) struct ShellHitMap {
     pub(super) agent_max_scroll: usize,
     pub(super) agent_sort_toggle: Rect,
     pub(super) agents_section_toggle: Rect,
+    pub(super) soundboard_section_toggle: Rect,
     pub(super) i9_metrics_toggle: Rect,
-    pub(super) soundboard_buttons: [Option<(Rect, crate::sound::SoundboardSound)>; 5],
+    pub(super) soundboard_buttons:
+        [Option<(Rect, crate::sound::SoundboardSound)>; crate::sound::SoundboardSound::COUNT],
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_toggle: Rect,
@@ -286,6 +288,7 @@ pub(crate) struct ClientShellInput {
     pub reload_local_config: bool,
     pub ui_sound: Option<crate::sound::UiSound>,
     pub soundboard_sound: Option<crate::sound::SoundboardSound>,
+    pub prewarm_sound: bool,
     pub requests: Vec<ClientMessage>,
     pub actions: Vec<ClientShellAction>,
 }
@@ -912,7 +915,11 @@ pub(crate) struct ClientShellState {
     pub(super) i9_metrics: I9MetricsState,
     pub(super) i9_metrics_collapsed: bool,
     pub(super) i9_metrics_toggle_hovered: bool,
+    pub(super) soundboard_collapsed: bool,
+    pub(super) soundboard_toggle_hovered: bool,
     pub(super) hovered_soundboard_button: Option<usize>,
+    pub(super) soundboard_pressed_until:
+        [Option<std::time::Instant>; crate::sound::SoundboardSound::COUNT],
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
     pub(super) workspace_press: Option<ClientWorkspacePress>,
@@ -1101,7 +1108,10 @@ impl ClientShellState {
             i9_metrics: I9MetricsState::default(),
             i9_metrics_collapsed: preferences.i9_metrics_collapsed.unwrap_or(false),
             i9_metrics_toggle_hovered: false,
+            soundboard_collapsed: preferences.soundboard_collapsed.unwrap_or(false),
+            soundboard_toggle_hovered: false,
             hovered_soundboard_button: None,
+            soundboard_pressed_until: [None; crate::sound::SoundboardSound::COUNT],
             last_sidebar_divider_click: None,
             chrome_drag: None,
             workspace_press: None,
@@ -1968,6 +1978,17 @@ impl ClientShellState {
         false
     }
 
+    pub(crate) fn tick_soundboard_press(&mut self, now: std::time::Instant) -> bool {
+        let mut changed = false;
+        for slot in &mut self.soundboard_pressed_until {
+            if slot.is_some_and(|deadline| deadline <= now) {
+                *slot = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(1000);
         self.selection_autoscroll_deadline
@@ -1978,6 +1999,7 @@ impl ClientShellState {
             .chain(self.copy_feedback_deadline)
             .chain(self.popup_pending_deadline)
             .chain(self.endpoint_error_deadline)
+            .chain(self.soundboard_pressed_until.into_iter().flatten())
             .chain(
                 self.pending_workspace_highlight
                     .as_ref()

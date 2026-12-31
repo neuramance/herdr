@@ -55,11 +55,19 @@ pub(crate) struct ExpandedSidebarSections {
     pub(crate) soundboard: Rect,
 }
 
-pub(crate) fn soundboard_sidebar_section_height(total_height: u16) -> u16 {
-    if total_height >= 20 {
+pub(crate) fn soundboard_sidebar_section_height(
+    total_height: u16,
+    soundboard_collapsed: bool,
+) -> u16 {
+    if total_height < 30 {
+        return 0;
+    }
+    if soundboard_collapsed {
         2
+    } else if total_height >= 36 {
+        8
     } else {
-        0
+        2
     }
 }
 
@@ -90,6 +98,7 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     area: Rect,
     split_ratio: f32,
     agents_collapsed: bool,
+    soundboard_collapsed: bool,
     i9_enabled: bool,
     i9_collapsed: bool,
 ) -> ExpandedSidebarSections {
@@ -97,7 +106,7 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     if content.is_empty() {
         return ExpandedSidebarSections::default();
     }
-    let soundboard_height = soundboard_sidebar_section_height(content.height);
+    let soundboard_height = soundboard_sidebar_section_height(content.height, soundboard_collapsed);
     let i9_height = i9_sidebar_section_height(content.height, i9_enabled, i9_collapsed);
     let remaining_height = content
         .height

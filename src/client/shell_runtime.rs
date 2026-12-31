@@ -758,6 +758,8 @@ pub(super) fn finish_client_shell_input(
     }
     if let Some(sound) = outcome.soundboard_sound {
         crate::sound::play_soundboard(sound);
+    } else if outcome.prewarm_sound {
+        crate::sound::prewarm();
     }
     if outcome.reload_local_config {
         let mut mouse_capture = state.shell_mouse_capture_preference;

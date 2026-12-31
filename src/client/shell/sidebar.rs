@@ -242,6 +242,7 @@ pub(crate) fn render_sidebar(
         area,
         state.sidebar_section_split,
         state.agents_section_collapsed,
+        state.soundboard_collapsed,
         state.i9_metrics.enabled,
         state.i9_metrics_collapsed,
     );
@@ -493,7 +494,10 @@ pub(crate) fn render_sidebar(
         buffer,
         soundboard_area,
         config,
+        state.soundboard_collapsed,
+        state.soundboard_toggle_hovered,
         state.hovered_soundboard_button,
+        state.soundboard_pressed,
         i9_area.is_empty(),
         hits,
     );
@@ -523,15 +527,227 @@ pub(crate) fn render_sidebar(
     );
 }
 
+fn soundboard_pad_parts(
+    sound: crate::sound::SoundboardSound,
+    width: u16,
+) -> (&'static str, &'static str) {
+    match sound {
+        crate::sound::SoundboardSound::DivineOrb => {
+            if width >= 10 {
+                ("✦", " divine")
+            } else if width >= 6 {
+                ("✦", " orb")
+            } else if width >= 4 {
+                ("✦", "orb")
+            } else {
+                ("✦", "")
+            }
+        }
+        crate::sound::SoundboardSound::CrystalTap => {
+            if width >= 10 {
+                ("◇", " crystal")
+            } else if width >= 6 {
+                ("◇", " tap")
+            } else if width >= 4 {
+                ("◇", "tap")
+            } else {
+                ("◇", "")
+            }
+        }
+        crate::sound::SoundboardSound::TradeWoop => {
+            if width >= 10 {
+                ("◈", " trade")
+            } else if width >= 7 {
+                ("◈", " woop")
+            } else if width >= 5 {
+                ("◈", "woop")
+            } else if width >= 4 {
+                ("◈", "wop")
+            } else {
+                ("◈", "")
+            }
+        }
+        crate::sound::SoundboardSound::DivineTink => {
+            if width >= 10 {
+                ("★", " mirror")
+            } else if width >= 6 {
+                ("★", " tink")
+            } else if width >= 5 {
+                ("★", "tink")
+            } else if width >= 4 {
+                ("★", "tnk")
+            } else {
+                ("★", "")
+            }
+        }
+        crate::sound::SoundboardSound::CurrencyBell => {
+            if width >= 11 {
+                ("◆", " currency")
+            } else if width >= 6 {
+                ("◆", " bell")
+            } else if width >= 5 {
+                ("◆", "bell")
+            } else if width >= 4 {
+                ("◆", "bel")
+            } else {
+                ("◆", "")
+            }
+        }
+        crate::sound::SoundboardSound::CrispChime => {
+            if width >= 10 {
+                ("❖", " crisp")
+            } else if width >= 7 {
+                ("❖", " chime")
+            } else if width >= 6 {
+                ("❖", "chime")
+            } else if width >= 4 {
+                ("❖", "chm")
+            } else {
+                ("❖", "")
+            }
+        }
+        crate::sound::SoundboardSound::CrystalResonance => {
+            if width >= 12 {
+                ("✧", " resonance")
+            } else if width >= 9 {
+                ("✧", " crystal")
+            } else if width >= 6 {
+                ("✧", " res")
+            } else {
+                ("✧", "")
+            }
+        }
+        crate::sound::SoundboardSound::CrystalChord => {
+            if width >= 8 {
+                ("♪", " chord")
+            } else if width >= 6 {
+                ("♪", " chd")
+            } else {
+                ("♪", "")
+            }
+        }
+    }
+}
+
+fn render_soundboard_pad(
+    buffer: &mut Buffer,
+    rect: Rect,
+    sound: crate::sound::SoundboardSound,
+    hovered: bool,
+    pressed: bool,
+    palette: &Palette,
+) {
+    const UPPER_HALF: &str = "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀";
+    const LOWER_HALF: &str = "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄";
+
+    let accent = match sound {
+        crate::sound::SoundboardSound::DivineOrb => palette.yellow,
+        crate::sound::SoundboardSound::CrystalTap => palette.blue,
+        crate::sound::SoundboardSound::TradeWoop => palette.green,
+        crate::sound::SoundboardSound::DivineTink => palette.red,
+        crate::sound::SoundboardSound::CurrencyBell => palette.peach,
+        crate::sound::SoundboardSound::CrispChime => palette.teal,
+        crate::sound::SoundboardSound::CrystalResonance => palette.text,
+        crate::sound::SoundboardSound::CrystalChord => palette.accent,
+    };
+    let (icon, label) = soundboard_pad_parts(sound, rect.width);
+    let icon_w = display_width(icon);
+    let label_w = display_width(label);
+    let content_w = icon_w.saturating_add(label_w).min(rect.width);
+    let left_pad = rect.width.saturating_sub(content_w) / 2;
+
+    let fill_row = |buf: &mut Buffer, y: u16, chunk: &str, style: Style| {
+        let mut cx = rect.x;
+        let mut rem = rect.width;
+        while rem > 0 {
+            let step = rem.min(64);
+            put_text(buf, cx, y, step, chunk, style);
+            cx = cx.saturating_add(step);
+            rem = rem.saturating_sub(step);
+        }
+    };
+
+    if pressed {
+        fill_row(
+            buffer,
+            rect.y,
+            LOWER_HALF,
+            Style::default().fg(accent).bg(palette.sidebar_bg),
+        );
+        let face_y = rect.y + 1;
+        let face_rect = Rect::new(rect.x, face_y, rect.width, 1);
+        let face_style = Style::default()
+            .fg(palette.fill_foreground())
+            .bg(accent)
+            .add_modifier(Modifier::BOLD);
+        buffer.set_style(face_rect, face_style);
+        let text_x = rect.x.saturating_add(left_pad);
+        put_text(buffer, text_x, face_y, icon_w, icon, face_style);
+        if label_w > 0 {
+            put_text(
+                buffer,
+                text_x.saturating_add(icon_w),
+                face_y,
+                rect.right().saturating_sub(text_x.saturating_add(icon_w)),
+                label,
+                face_style,
+            );
+        }
+    } else {
+        let face_bg = if hovered {
+            palette.surface1
+        } else {
+            palette.surface0
+        };
+        let face_rect = Rect::new(rect.x, rect.y, rect.width, 1);
+        buffer.set_style(face_rect, Style::default().fg(palette.text).bg(face_bg));
+        let text_x = rect.x.saturating_add(left_pad);
+        let icon_style = Style::default()
+            .fg(accent)
+            .bg(face_bg)
+            .add_modifier(Modifier::BOLD);
+        let label_style = if hovered {
+            Style::default()
+                .fg(palette.text)
+                .bg(face_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.subtext0).bg(face_bg)
+        };
+        put_text(buffer, text_x, rect.y, icon_w, icon, icon_style);
+        if label_w > 0 {
+            put_text(
+                buffer,
+                text_x.saturating_add(icon_w),
+                rect.y,
+                rect.right().saturating_sub(text_x.saturating_add(icon_w)),
+                label,
+                label_style,
+            );
+        }
+        let lip_fg = if hovered { accent } else { palette.surface1 };
+        fill_row(
+            buffer,
+            rect.y + 1,
+            UPPER_HALF,
+            Style::default().fg(lip_fg).bg(palette.sidebar_bg),
+        );
+    }
+}
+
 pub(in crate::client::shell) fn render_soundboard_section(
     buffer: &mut Buffer,
     area: Rect,
     config: &ClientShellConfig,
+    collapsed: bool,
+    toggle_hovered: bool,
     hovered_button: Option<usize>,
+    pressed: [bool; crate::sound::SoundboardSound::COUNT],
     shares_bottom_row: bool,
     hits: &mut ShellHitMap,
 ) {
-    hits.soundboard_buttons = [None; 5];
+    hits.soundboard_section_toggle = Rect::default();
+    hits.soundboard_buttons = [None; crate::sound::SoundboardSound::COUNT];
     if area.height < 2 || area.width < 12 {
         return;
     }
@@ -547,54 +763,149 @@ pub(in crate::client::shell) fn render_soundboard_section(
         remaining = remaining.saturating_sub(step);
     }
 
-    let usable = if shares_bottom_row {
+    let header_y = area.y + 1;
+    let right_limit = if area.height == 2 && shares_bottom_row {
         area.width.saturating_sub(2)
     } else {
         area.width
     };
-    let labels: [&str; 5] = if usable >= 31 {
-        [" orb ", " tap ", " woop ", " res ", " chd "]
-    } else if usable >= 21 {
-        ["orb", "tap", "woop", "res", "chd"]
-    } else if usable >= 10 {
-        ["1", "2", "3", "4", "5"]
+    if config.mouse_capture || collapsed {
+        let hovered = toggle_hovered && config.mouse_capture;
+        if hovered {
+            let label = if collapsed {
+                " ▸ chimes "
+            } else {
+                " ▾ chimes "
+            };
+            let width = 10u16.min(right_limit);
+            put_text(
+                buffer,
+                area.x,
+                header_y,
+                width,
+                label,
+                Style::default()
+                    .fg(palette.text)
+                    .bg(palette.surface0)
+                    .add_modifier(Modifier::BOLD),
+            );
+            hits.soundboard_section_toggle = Rect::new(area.x, header_y, width, 1);
+        } else {
+            let marker = if collapsed { " ▸" } else { " ▾" };
+            let width = 9u16.min(right_limit);
+            if width >= 2 {
+                put_text(
+                    buffer,
+                    area.x,
+                    header_y,
+                    2,
+                    marker,
+                    Style::default()
+                        .fg(palette.overlay1)
+                        .add_modifier(Modifier::BOLD),
+                );
+                put_text(
+                    buffer,
+                    area.x.saturating_add(2),
+                    header_y,
+                    width.saturating_sub(2),
+                    " chimes",
+                    Style::default()
+                        .fg(palette.overlay0)
+                        .add_modifier(Modifier::BOLD),
+                );
+            } else {
+                put_text(
+                    buffer,
+                    area.x,
+                    header_y,
+                    width,
+                    if collapsed {
+                        " ▸ chimes"
+                    } else {
+                        " ▾ chimes"
+                    },
+                    Style::default()
+                        .fg(palette.overlay0)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+            if config.mouse_capture {
+                hits.soundboard_section_toggle = Rect::new(area.x, header_y, width, 1);
+            }
+        }
     } else {
-        return;
-    };
+        put_text(
+            buffer,
+            area.x,
+            header_y,
+            right_limit,
+            " chimes",
+            Style::default()
+                .fg(palette.overlay0)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
 
-    let row_y = area.y + 1;
-    let max_x = area.x.saturating_add(usable);
-    let mut x = area.x.saturating_add(1);
-    for (index, (&sound, &label)) in crate::sound::SoundboardSound::ALL
+    if collapsed || area.height < 8 {
+        return;
+    }
+
+    let start_x = area.x.saturating_add(1);
+    let top_total = area.width.saturating_sub(1);
+    if top_total < 9 {
+        return;
+    }
+    let top_avail = top_total.saturating_sub(2);
+    let w0 = top_avail / 3;
+    let w1 = (top_avail - w0) / 2;
+    let w2 = top_avail - w0 - w1;
+
+    let bottom_total = if shares_bottom_row {
+        area.width.saturating_sub(3)
+    } else {
+        top_total
+    };
+    if bottom_total < 7 {
+        return;
+    }
+    let bottom_avail = bottom_total.saturating_sub(1);
+    let w3 = bottom_avail / 2;
+    let w4 = bottom_avail - w3;
+
+    let row0_y = area.y + 2;
+    let row1_y = area.y + 4;
+    let row2_y = area.y + 6;
+    let rects = [
+        Rect::new(start_x, row0_y, w0, 2),
+        Rect::new(start_x + w0 + 1, row0_y, w1, 2),
+        Rect::new(start_x + w0 + 1 + w1 + 1, row0_y, w2, 2),
+        Rect::new(start_x, row1_y, w0, 2),
+        Rect::new(start_x + w0 + 1, row1_y, w1, 2),
+        Rect::new(start_x + w0 + 1 + w1 + 1, row1_y, w2, 2),
+        Rect::new(start_x, row2_y, w3, 2),
+        Rect::new(start_x + w3 + 1, row2_y, w4, 2),
+    ];
+
+    for (index, (&sound, rect)) in crate::sound::SoundboardSound::ALL
         .iter()
-        .zip(labels.iter())
+        .zip(rects)
         .enumerate()
     {
-        let width = display_width(label);
-        if x.saturating_add(width) > max_x {
-            break;
+        if rect.width == 0 {
+            continue;
         }
-        let hovered = hovered_button == Some(index) && config.mouse_capture;
-        let accent_fg = match sound {
-            crate::sound::SoundboardSound::DivineOrb => palette.yellow,
-            crate::sound::SoundboardSound::CrystalTap => palette.blue,
-            crate::sound::SoundboardSound::TradeWoop => palette.green,
-            crate::sound::SoundboardSound::CrystalResonance => palette.subtext0,
-            crate::sound::SoundboardSound::CrystalChord => palette.text,
-        };
-        let style = if hovered {
-            Style::default()
-                .fg(palette.accent_foreground())
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(accent_fg).bg(palette.surface0)
-        };
-        put_text(buffer, x, row_y, width, label, style);
+        render_soundboard_pad(
+            buffer,
+            rect,
+            sound,
+            hovered_button == Some(index) && config.mouse_capture,
+            pressed[index],
+            palette,
+        );
         if config.mouse_capture {
-            hits.soundboard_buttons[index] = Some((Rect::new(x, row_y, width, 1), sound));
+            hits.soundboard_buttons[index] = Some((rect, sound));
         }
-        x = x.saturating_add(width).saturating_add(1);
     }
 }
 

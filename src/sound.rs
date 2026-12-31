@@ -54,21 +54,32 @@ static SOUND_UI_BUTTON: &[u8] = include_bytes!("../assets/sounds/ui_button.mp3")
 static SOUND_DIVINE_ORB: &[u8] = include_bytes!("../assets/sounds/divine_orb.mp3");
 static SOUND_CRYSTAL_TAP: &[u8] = include_bytes!("../assets/sounds/crystal_tap.mp3");
 static SOUND_TRADE_WOOP: &[u8] = include_bytes!("../assets/sounds/trade_woop.mp3");
+static SOUND_DIVINE_TINK: &[u8] = include_bytes!("../assets/sounds/divine_tink.mp3");
+static SOUND_CURRENCY_BELL: &[u8] = include_bytes!("../assets/sounds/currency_bell.mp3");
+static SOUND_CRISP_CHIME: &[u8] = include_bytes!("../assets/sounds/crisp_chime.mp3");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundboardSound {
     DivineOrb,
     CrystalTap,
     TradeWoop,
+    DivineTink,
+    CurrencyBell,
+    CrispChime,
     CrystalResonance,
     CrystalChord,
 }
 
 impl SoundboardSound {
-    pub const ALL: [Self; 5] = [
+    pub const COUNT: usize = 8;
+
+    pub const ALL: [Self; Self::COUNT] = [
         Self::DivineOrb,
         Self::CrystalTap,
         Self::TradeWoop,
+        Self::DivineTink,
+        Self::CurrencyBell,
+        Self::CrispChime,
         Self::CrystalResonance,
         Self::CrystalChord,
     ];
@@ -78,6 +89,9 @@ impl SoundboardSound {
             Self::DivineOrb => SOUND_DIVINE_ORB,
             Self::CrystalTap => SOUND_CRYSTAL_TAP,
             Self::TradeWoop => SOUND_TRADE_WOOP,
+            Self::DivineTink => SOUND_DIVINE_TINK,
+            Self::CurrencyBell => SOUND_CURRENCY_BELL,
+            Self::CrispChime => SOUND_CRISP_CHIME,
             Self::CrystalResonance => SOUND_UI_CLICK,
             Self::CrystalChord => SOUND_UI_BUTTON,
         }
@@ -91,6 +105,9 @@ impl SoundboardSound {
             Self::DivineOrb => 2,
             Self::CrystalTap => 3,
             Self::TradeWoop => 4,
+            Self::DivineTink => 5,
+            Self::CurrencyBell => 6,
+            Self::CrispChime => 7,
         }
     }
 }
@@ -134,6 +151,13 @@ pub fn warmup(config: &crate::config::SoundConfig) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = config;
+}
+
+pub fn prewarm() {
+    #[cfg(target_os = "macos")]
+    if !sound_playback_disabled_by_env() {
+        macos::prewarm();
+    }
 }
 
 pub fn on_host_resume() {
@@ -243,7 +267,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 #[cfg(not(target_os = "macos"))]
 fn cached_sound_path(slot_index: usize, data: &'static [u8]) -> Result<PathBuf, String> {
-    static CACHED: OnceLock<Mutex<[Option<PathBuf>; 5]>> = OnceLock::new();
+    static CACHED: OnceLock<Mutex<[Option<PathBuf>; SoundboardSound::COUNT]>> = OnceLock::new();
     let cache = CACHED.get_or_init(|| Mutex::new(std::array::from_fn(|_| None)));
     let mut guard = cache
         .lock()

@@ -31,7 +31,8 @@ impl ClientShellState {
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
         );
-        let soundboard_height = crate::ui::soundboard_sidebar_section_height(divider.height);
+        let soundboard_height =
+            crate::ui::soundboard_sidebar_section_height(divider.height, self.soundboard_collapsed);
         let available = divider
             .height
             .saturating_sub(i9_height)
@@ -726,18 +727,28 @@ impl ClientShellState {
                 interactive && super::contains(self.hits.tab_bar_scope_toggle, point);
             if self.tab_bar_scope_toggle_hovered != scope_toggle_hovered {
                 self.tab_bar_scope_toggle_hovered = scope_toggle_hovered;
+                outcome.prewarm_sound |= scope_toggle_hovered;
                 outcome.repaint = true;
             }
             let agents_toggle_hovered =
                 interactive && super::contains(self.hits.agents_section_toggle, point);
             if self.agents_section_toggle_hovered != agents_toggle_hovered {
                 self.agents_section_toggle_hovered = agents_toggle_hovered;
+                outcome.prewarm_sound |= agents_toggle_hovered;
                 outcome.repaint = true;
             }
             let i9_toggle_hovered =
                 interactive && super::contains(self.hits.i9_metrics_toggle, point);
             if self.i9_metrics_toggle_hovered != i9_toggle_hovered {
                 self.i9_metrics_toggle_hovered = i9_toggle_hovered;
+                outcome.prewarm_sound |= i9_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let soundboard_toggle_hovered =
+                interactive && super::contains(self.hits.soundboard_section_toggle, point);
+            if self.soundboard_toggle_hovered != soundboard_toggle_hovered {
+                self.soundboard_toggle_hovered = soundboard_toggle_hovered;
+                outcome.prewarm_sound |= soundboard_toggle_hovered;
                 outcome.repaint = true;
             }
             let hovered_soundboard = interactive
@@ -749,6 +760,9 @@ impl ClientShellState {
                 })
                 .flatten();
             if self.hovered_soundboard_button != hovered_soundboard {
+                if self.hovered_soundboard_button.is_none() && hovered_soundboard.is_some() {
+                    outcome.prewarm_sound = true;
+                }
                 self.hovered_soundboard_button = hovered_soundboard;
                 outcome.repaint = true;
             }
@@ -2156,11 +2170,30 @@ impl ClientShellState {
                     }
                     return;
                 }
-                if let Some(sound) = self.hits.soundboard_buttons.iter().find_map(|slot| {
-                    let (rect, sound) = (*slot)?;
-                    super::contains(rect, point).then_some(sound)
-                }) {
+                if super::contains(self.hits.soundboard_section_toggle, point) {
+                    self.soundboard_collapsed = !self.soundboard_collapsed;
+                    self.soundboard_toggle_hovered = false;
+                    self.hovered_soundboard_button = None;
+                    self.soundboard_pressed_until = [None; crate::sound::SoundboardSound::COUNT];
+                    self.persist_chrome_preferences(outcome);
+                    outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+                    outcome.repaint = true;
+                    return;
+                }
+                if let Some((index, sound)) = self
+                    .hits
+                    .soundboard_buttons
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, slot)| {
+                        let (rect, sound) = (*slot)?;
+                        super::contains(rect, point).then_some((index, sound))
+                    })
+                {
+                    self.soundboard_pressed_until[index] =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(130));
                     outcome.soundboard_sound = Some(sound);
+                    outcome.repaint = true;
                     return;
                 }
                 if super::contains(self.hits.i9_metrics_toggle, point) {

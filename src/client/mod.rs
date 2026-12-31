@@ -1173,6 +1173,8 @@ async fn run_client_loop(
                         }
                         if let Some(sound) = outcome.soundboard_sound.take() {
                             crate::sound::play_soundboard(sound);
+                        } else if std::mem::take(&mut outcome.prewarm_sound) {
+                            crate::sound::prewarm();
                         }
                         let frame = outcome
                             .repaint
@@ -1376,6 +1378,8 @@ async fn run_client_loop(
                         }
                         if let Some(sound) = outcome.soundboard_sound.take() {
                             crate::sound::play_soundboard(sound);
+                        } else if std::mem::take(&mut outcome.prewarm_sound) {
+                            crate::sound::prewarm();
                         }
                         let frame = outcome
                             .repaint
@@ -1499,6 +1503,8 @@ async fn run_client_loop(
                         }
                         if let Some(sound) = outcome.soundboard_sound.take() {
                             crate::sound::play_soundboard(sound);
+                        } else if std::mem::take(&mut outcome.prewarm_sound) {
+                            crate::sound::prewarm();
                         }
                         let frame = outcome
                             .repaint
@@ -2275,6 +2281,8 @@ async fn run_client_loop(
                                 }
                                 if let Some(sound) = outcome.soundboard_sound.take() {
                                     crate::sound::play_soundboard(sound);
+                                } else if std::mem::take(&mut outcome.prewarm_sound) {
+                                    crate::sound::prewarm();
                                 }
                                 let frame = outcome
                                     .repaint
@@ -2642,7 +2650,8 @@ async fn run_client_loop(
                         outcome.repaint |= notification_repaint
                             | shell.tick_copy_feedback(now)
                             | shell.tick_workspace_highlight(now)
-                            | shell.tick_endpoint_error(now);
+                            | shell.tick_endpoint_error(now)
+                            | shell.tick_soundboard_press(now);
                         (effects, outcome)
                     };
                     handle_shell_notification_effects(
