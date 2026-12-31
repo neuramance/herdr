@@ -609,17 +609,16 @@ async fn run_client_loop(
         crate::sound::warmup(&state.sound_config);
     }
 
-    let i9_metrics_control = state.shell.as_mut().map(|shell| {
-        shell.enable_i9_metrics();
+    let i9_metrics_control = state.shell.as_ref().map(|shell| {
         shell::spawn_i9_metrics_reader(
             event_tx.clone(),
             should_quit.clone(),
-            shell.i9_metrics_visible(),
+            shell.i9_metrics_control(),
         )
     });
     #[cfg(target_os = "macos")]
     let m4_metrics_control = state.shell.as_mut().map(|shell| {
-        shell.enable_m4_metrics();
+        shell.attach_local_metrics();
         shell::spawn_m4_metrics_reader(
             event_tx.clone(),
             should_quit.clone(),
@@ -940,9 +939,16 @@ async fn run_client_loop(
             }
         }
         if let (Some(tx), Some(shell)) = (i9_metrics_control.as_ref(), state.shell.as_ref()) {
-            let visible = shell.i9_metrics_visible();
-            if tx.borrow().visible != visible {
-                tx.send_modify(|ctrl| ctrl.visible = visible);
+            let desired = shell.i9_metrics_control();
+            let needs_update = {
+                let current = tx.borrow();
+                current.visible != desired.visible || current.url != desired.url
+            };
+            if needs_update {
+                tx.send_modify(|ctrl| {
+                    ctrl.visible = desired.visible;
+                    ctrl.url = desired.url;
+                });
             }
         }
         #[cfg(target_os = "macos")]

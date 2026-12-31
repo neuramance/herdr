@@ -1,5 +1,5 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -20,7 +20,10 @@ use super::{ClientShellConfig, ShellHitMap};
 use crate::app::state::Palette;
 use crate::client::events::ClientLoopEvent;
 
-const PDASH_ADDR: ([u8; 4], u16) = ([127, 0, 0, 1], 3030);
+const DEFAULT_SSE_PATH: &str = "/api/live?channels=system,gpu";
+const DEFAULT_REMOTE_LABEL: &str = "remote";
+const MAX_URL_PATH_BYTES: usize = 256;
+const MAX_LABEL_CHARS: usize = 12;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SILENCE: Duration = Duration::from_secs(15);
@@ -145,17 +148,62 @@ pub(crate) struct I9MetricsChange {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct I9MetricsState {
     pub(crate) enabled: bool,
+    pub(crate) label: Option<String>,
     pub(crate) link: Option<I9FeedLink>,
     pub(crate) system: Option<I9SystemMetrics>,
     pub(crate) system_failed: bool,
     pub(crate) gpu: Option<I9GpuMetrics>,
     pub(crate) gpu_failed: bool,
+    configured_url: Option<String>,
     cached_display: Option<I9DisplaySnapshot>,
 }
 
 impl I9MetricsState {
+    pub(crate) fn title(&self) -> &str {
+        self.label.as_deref().unwrap_or(DEFAULT_REMOTE_LABEL)
+    }
+
+    pub(crate) fn with_config(url: Option<&str>, label: Option<&str>) -> Self {
+        let mut state = Self::default();
+        state.set_configured(url, label);
+        state
+    }
+
+    pub(crate) fn set_configured(&mut self, url: Option<&str>, label: Option<&str>) {
+        self.label = label.and_then(sanitize_metrics_label);
+        let normalized_url = url
+            .map(str::trim)
+            .filter(|s| parse_remote_metrics_url(s).is_some());
+        if let Some(valid_url) = normalized_url {
+            let url_changed = self.configured_url.as_deref() != Some(valid_url);
+            self.configured_url = Some(valid_url.to_owned());
+            if !self.enabled || url_changed {
+                self.enabled = true;
+                self.link = Some(I9FeedLink::Connecting);
+                self.system = None;
+                self.system_failed = false;
+                self.gpu = None;
+                self.gpu_failed = false;
+            }
+            self.cached_display = Some(build_display_snapshot(self));
+        } else {
+            self.enabled = false;
+            self.configured_url = None;
+            self.link = None;
+            self.system = None;
+            self.system_failed = false;
+            self.gpu = None;
+            self.gpu_failed = false;
+            self.cached_display = None;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn enable(&mut self) {
         self.enabled = true;
+        if self.label.is_none() {
+            self.label = Some("i9".to_owned());
+        }
         if self.link.is_none() {
             self.link = Some(I9FeedLink::Connecting);
         }
@@ -282,10 +330,98 @@ pub(crate) fn parse_sse_event(event: &str, data: &str) -> Option<I9MetricsUpdate
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::client) struct I9MetricsControl {
     pub(in crate::client) visible: bool,
+    pub(in crate::client) url: Option<String>,
     pub(in crate::client) wake_gen: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoopbackSseEndpoint {
+    pub(crate) addr: SocketAddr,
+    pub(crate) host_header: String,
+    pub(crate) path: String,
+}
+
+pub(super) fn sanitize_metrics_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub(crate) fn parse_remote_metrics_url(raw: &str) -> Option<LoopbackSseEndpoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let rest = if let Some(after_scheme) = trimmed.strip_prefix("http://") {
+        after_scheme
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (authority, raw_path) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos..]),
+        None => (rest, DEFAULT_SSE_PATH),
+    };
+    let path = if raw_path == "/" {
+        DEFAULT_SSE_PATH
+    } else {
+        raw_path
+    };
+    if path.len() > MAX_URL_PATH_BYTES || !path.starts_with('/') {
+        return None;
+    }
+    let (ip, port_str, host_header) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, port_part) = after_bracket.split_once("]:")?;
+        if host != "::1" {
+            return None;
+        }
+        (
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            port_part,
+            format!("[::1]:{port_part}"),
+        )
+    } else {
+        let (host, port_part) = authority.split_once(':')?;
+        if host == "127.0.0.1" {
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port_part,
+                format!("127.0.0.1:{port_part}"),
+            )
+        } else if host.eq_ignore_ascii_case("localhost") {
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port_part,
+                format!("localhost:{port_part}"),
+            )
+        } else {
+            return None;
+        }
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(LoopbackSseEndpoint {
+        addr: SocketAddr::new(ip, port),
+        host_header,
+        path: path.to_owned(),
+    })
 }
 
 async fn read_bounded_line_async<R: AsyncBufRead + Unpin>(
@@ -508,21 +644,26 @@ fn is_http_200(status_line: &str) -> bool {
 }
 
 async fn connect_and_stream_async(
+    endpoint: &LoopbackSseEndpoint,
     event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: &AtomicBool,
     received_event: &mut bool,
 ) -> io::Result<()> {
-    let addr = SocketAddr::from(PDASH_ADDR);
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(endpoint.addr))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash connect timed out"))??;
-    let request = b"GET /api/live?channels=system,gpu HTTP/1.1\r\nHost: 127.0.0.1:3030\r\nAccept: text/event-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
-    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(request))
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "remote metrics connect timed out")
+        })??;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        endpoint.path, endpoint.host_header
+    );
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(request.as_bytes()))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash write timed out"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote metrics write timed out"))??;
     tokio::time::timeout(WRITE_TIMEOUT, stream.flush())
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pdash flush timed out"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote metrics flush timed out"))??;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
@@ -604,28 +745,32 @@ async fn connect_and_stream_async(
 pub(in crate::client) fn spawn_i9_metrics_reader(
     event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     should_quit: Arc<AtomicBool>,
-    initial_visible: bool,
+    initial: I9MetricsControl,
 ) -> tokio::sync::watch::Sender<I9MetricsControl> {
-    let (control_tx, mut control_rx) = tokio::sync::watch::channel(I9MetricsControl {
-        visible: initial_visible,
-        wake_gen: 0,
-    });
+    let (control_tx, mut control_rx) = tokio::sync::watch::channel(initial);
     tokio::spawn(async move {
         let mut backoff_secs = 1u64;
         let mut sent_link_lost = false;
         while !should_quit.load(Ordering::Relaxed) && !event_tx.is_closed() {
-            if !control_rx.borrow().visible {
+            let endpoint = {
+                let ctrl = control_rx.borrow();
+                ctrl.visible
+                    .then(|| ctrl.url.as_deref().and_then(parse_remote_metrics_url))
+                    .flatten()
+            };
+            let Some(endpoint) = endpoint else {
+                sent_link_lost = false;
                 if control_rx.changed().await.is_err() {
                     break;
                 }
                 backoff_secs = 1;
                 continue;
-            }
+            };
             let started = Instant::now();
             let mut received_event = false;
             let mut wake_requested = false;
             tokio::select! {
-                _ = connect_and_stream_async(&event_tx, &should_quit, &mut received_event) => {}
+                _ = connect_and_stream_async(&endpoint, &event_tx, &should_quit, &mut received_event) => {}
                 changed = control_rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -637,9 +782,7 @@ pub(in crate::client) fn spawn_i9_metrics_reader(
                 break;
             }
             if wake_requested {
-                if !control_rx.borrow().visible {
-                    continue;
-                }
+                sent_link_lost = false;
                 backoff_secs = 1;
                 continue;
             }
@@ -661,6 +804,7 @@ pub(in crate::client) fn spawn_i9_metrics_reader(
                     if changed.is_err() {
                         break;
                     }
+                    sent_link_lost = false;
                     backoff_secs = 1;
                 }
             }
@@ -933,7 +1077,7 @@ fn render_bar(
 }
 
 pub(super) struct MetricsSectionRender<'a> {
-    pub(super) title: &'static str,
+    pub(super) title: &'a str,
     pub(super) header_dot: HeaderDot,
     pub(super) stale: bool,
     pub(super) rows: &'a [RenderedMetricRow],
@@ -1175,7 +1319,7 @@ pub(super) fn render_i9_metrics_section(
         area,
         config,
         MetricsSectionRender {
-            title: "i9",
+            title: state.title(),
             header_dot: display.header_dot,
             stale: display.stale,
             rows: &display.rows,
@@ -1190,6 +1334,51 @@ pub(super) fn render_i9_metrics_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_remote_metrics_url_enforces_loopback_and_defaults_path() {
+        let full = parse_remote_metrics_url("http://127.0.0.1:3030/api/live?channels=system,gpu")
+            .expect("full loopback url");
+        assert_eq!(full.addr, SocketAddr::from(([127, 0, 0, 1], 3030)));
+        assert_eq!(full.host_header, "127.0.0.1:3030");
+        assert_eq!(full.path, "/api/live?channels=system,gpu");
+
+        let shorthand = parse_remote_metrics_url("localhost:3030").expect("shorthand loopback");
+        assert_eq!(shorthand.addr, SocketAddr::from(([127, 0, 0, 1], 3030)));
+        assert_eq!(shorthand.path, DEFAULT_SSE_PATH);
+
+        let ipv6 = parse_remote_metrics_url("http://[::1]:3030/").expect("ipv6 loopback");
+        assert_eq!(
+            ipv6.addr,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3030)
+        );
+        assert_eq!(ipv6.path, DEFAULT_SSE_PATH);
+
+        assert!(parse_remote_metrics_url("http://192.168.1.10:3030/api/live").is_none());
+        assert!(parse_remote_metrics_url("https://127.0.0.1:3030/api/live").is_none());
+        assert!(parse_remote_metrics_url("http://127.0.0.1:0/api/live").is_none());
+        assert!(parse_remote_metrics_url("http://user@127.0.0.1:3030/api/live").is_none());
+        assert!(parse_remote_metrics_url("http://127.0.0.1:3030/api\r\nX-Inject: 1").is_none());
+    }
+
+    #[test]
+    fn remote_metrics_state_defaults_disabled_and_respects_config() {
+        let mut state = I9MetricsState::with_config(None, None);
+        assert!(!state.enabled);
+        assert_eq!(state.title(), "remote");
+
+        state.set_configured(Some("http://192.168.1.2:3030"), Some("lan"));
+        assert!(!state.enabled);
+
+        state.set_configured(Some("127.0.0.1:3030"), Some("  i9\n"));
+        assert!(state.enabled);
+        assert_eq!(state.title(), "i9");
+        assert_eq!(state.link, Some(I9FeedLink::Connecting));
+
+        state.set_configured(None, None);
+        assert!(!state.enabled);
+        assert_eq!(state.link, None);
+    }
 
     #[test]
     fn parse_sse_event_decodes_system_and_gpu_readings() {

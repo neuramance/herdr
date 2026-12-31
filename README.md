@@ -19,9 +19,9 @@
 
 ---
 
-**nerdr** — personal custom fork of **[herdr](https://github.com/herdrdev/herdr)** — the single-binary Rust terminal workspace manager for AI coding agents — built around a high-density, multi-machine tab workflow, faster SSH machine control, hardened Antigravity (`agy`) and Claude Code detection, and reliable macOS image drops.
+**nerdr** — personal custom fork of **[herdr](https://github.com/herdrdev/herdr)** — the single-binary Rust terminal workspace manager for AI coding agents — built around a high-density, multi-machine tab workflow, faster SSH machine control, built-in low-latency UI audio and soundboard chimes, live sidebar hardware telemetry, hardened Antigravity (`agy`) and Claude Code detection, and reliable macOS image drops.
 
-All customizations preserve upstream wire protocol and endpoint codec compatibility, default cleanly to upstream behavior until enabled, and track `master` as the production branch.
+All customizations preserve upstream wire protocol and endpoint codec compatibility, ship turnkey defaults for built-in UI audio and local macOS telemetry while keeping optional feeds opt-in, and track `master` as the production branch.
 
 <p align="center">
   <img src="assets/tab-bar-preview.svg" alt="Two-row multi-machine tab bar, status indicators, and sidebar SSH controls" width="100%" />
@@ -56,13 +56,25 @@ All customizations preserve upstream wire protocol and endpoint codec compatibil
 
 - **Transcript-backed `[copy]` overlay** — overlays clickable monochrome `[copy]` buttons (flashing `[✓ ok]` on copy) over visible fenced code blocks from live `agy`, `claude`, and `codex` session transcripts via an optional Generation-1-compatible `pane.code_blocks` RPC, copying the exact unwrapped source text in one click without forwarding mouse events to the underlying agent.
 
+### Built-in UI sounds & 8-pad `▾ chimes` soundboard
+
+- **Path of Exile 2 / Crystal Resonance UI sounds** (`ui.sound.ui_enabled = true`) — works out of the box with zero configuration across navigation, buttons, toggles, workspace switches, focus changes, and creation, with an optional custom MP3 override via `ui.sound.ui_path`.
+- **8-pad `▾ chimes` sidebar soundboard** — collapsible sidebar section exposing all 8 embedded chimes (`Divine Orb`, `Crystal Tap`, `Trade Woop`, `Divine Tink`, `Currency Bell`, `Crisp Chime`, `Crystal Resonance`, `Crystal Chord`) for instant one-click playback.
+- **Low-latency polyphonic audio engine** — uses a native CoreAudio `AudioUnit` `<1ms` polyphonic mixer on macOS and a non-blocking polyphonic audio worker on Linux and Windows.
+
+### Sidebar telemetry & opt-in `▾ pulse` graph
+
+- **Local macOS telemetry sidebar** (`[ui.local_metrics]`) — works out of the box on macOS with zero configuration via native `sysctl`, AppleSMC, and IOKit bindings, auto-detecting the Apple Silicon chip label (`m1`/`m2`/`m3`/`m4`/`mac`, overridable via `label`) and displaying live load/CPU temperature, memory, disk, and GPU stats; hide with `enabled = false`.
+- **Opt-in remote SSE telemetry** (`[ui.remote_metrics]`) — hidden by default until `url` points at a loopback SSE stream (for example `http://127.0.0.1:3030/api/live?channels=system,gpu`), with an optional short header `label` (such as `"i9"`).
+- **Opt-in `▾ pulse` sidebar graph** (`[ui.pulse]`) — hidden by default until `feed_url` is set to a loopback HTTP JSON feed (polled every `refresh_secs`, default `60`), rendering crisp Kitty graphics with an automatic text fallback.
+
 ### macOS ephemeral image drops
 
 - **Local `TemporaryItems` image bridging** — bridges macOS `/var/folders/.../T/TemporaryItems/...` (and `$TMPDIR/TemporaryItems/...`) drag-and-drop image paths on local endpoints before macOS deletes the temporary file, trims trailing spaces on dropped paths, and avoids allocating when unescaping paths without backslashes.
 
 ## Fork configuration
 
-All new options live under `[ui]` in `~/.config/herdr/config.toml` (also printed by `herdr --default-config`):
+All new options live under `[ui]` in `~/.config/herdr/config.toml` (also printed by `nerdr --default-config`):
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -73,8 +85,17 @@ All new options live under `[ui]` in `~/.config/herdr/config.toml` (also printed
 | `ui.tab_padding` | `u16` | `2` | Blank columns on each side of a tab label (tabs stay at least 8 columns wide). |
 | `ui.new_tab_button` | `bool` | `true` | Show the trailing `+` button on the tab row; set `false` to reclaim width. |
 | `ui.blocked_status_icon` | `string` | unset | Override the blocked status glyph across tabs, sidebar, and mobile (1 column wide). |
+| `ui.sound.enabled` | `bool` | `true` | Play notification sounds when background agents finish or need attention. |
+| `ui.sound.ui_enabled` | `bool` | `true` | Play built-in Path of Exile 2 / Crystal Resonance UI sounds on interactive actions. |
+| `ui.sound.path`, `done_path`, `request_path`, `ui_path` | `string` | unset | Optional custom MP3 overrides (relative to `config.toml`'s directory). |
+| `ui.local_metrics.enabled` | `bool` | `true` | Show the local macOS hardware telemetry sidebar (`sysctl`/AppleSMC/IOKit). |
+| `ui.local_metrics.label` | `string` | auto (`m1`–`m4`/`mac`) | Override the auto-detected Apple Silicon chip label in the local telemetry header. |
+| `ui.remote_metrics.url` | `string` | unset | Opt-in loopback SSE endpoint for remote host system/GPU telemetry (hidden when unset). |
+| `ui.remote_metrics.label` | `string` | `"remote"` | Optional short header label for the remote telemetry section (e.g. `"i9"`). |
+| `ui.pulse.feed_url` | `string` | unset | Opt-in loopback HTTP JSON feed URL for the `▾ pulse` sidebar graph (hidden when unset). |
+| `ui.pulse.refresh_secs` | `u64` | `60` | Polling interval in seconds for `[ui.pulse]` (`5`–`3600`). |
 
-Example setup matching the preview above (monochrome dark palette + two-row multi-machine tab bar):
+Example setup matching the preview above (monochrome dark palette, two-row multi-machine tab bar, and built-in UI audio):
 
 ```toml
 [theme]
@@ -116,11 +137,41 @@ pane_gaps = false
 
 [ui.sidebar.spaces]
 rows = [["state_icon", "workspace"]]
+
+[ui.sound]
+enabled = true
+ui_enabled = true
+
+# Optional: disable or relabel macOS local telemetry (enabled by default on macOS)
+# [ui.local_metrics]
+# enabled = true
+# label = "m4"
+
+# Optional: enable remote SSE host telemetry (hidden by default)
+# [ui.remote_metrics]
+# url = "http://127.0.0.1:3030/api/live?channels=system,gpu"
+# label = "i9"
+
+# Optional: enable the sidebar pulse graph (hidden by default)
+# [ui.pulse]
+# feed_url = "http://127.0.0.1:8787/pulse.json"
+# refresh_secs = 60
 ```
 
 ## Install & build
 
-Building the vendored `libghostty-vt` requires **Rust 1.96.1** (see [`rust-toolchain.toml`](./rust-toolchain.toml)) and **Zig 0.16.0** (`ZIG=/path/to/zig`).
+### Turnkey build with Nix (recommended)
+
+Builds directly from GitHub with pinned **Rust 1.96.1** and **Zig 0.16.0** — zero manual toolchain setup:
+
+```bash
+nix build github:neuramance/nerdr
+install -m 755 result/bin/herdr ~/.local/bin/nerdr
+```
+
+### Build from source with Cargo
+
+Requires **Rust 1.96.1** (auto-selected by `rustup` via [`rust-toolchain.toml`](./rust-toolchain.toml)) and **Zig 0.16.0** (`brew install zig` or [ziglang.org](https://ziglang.org/download/); set `ZIG=/path/to/zig` if not on `PATH`) to build the vendored `libghostty-vt`:
 
 ```bash
 git clone https://github.com/neuramance/nerdr.git
@@ -133,12 +184,6 @@ If a nerdr/herdr server is already running with live handoff enabled, upgrade it
 
 ```bash
 nerdr server live-handoff --import-exe ~/.local/bin/nerdr
-```
-
-Or build with Nix:
-
-```bash
-nix build github:neuramance/nerdr
 ```
 
 > **Note on updates:** Do not run `nerdr update` if you want to stay on this fork — it fetches official releases from upstream `herdrdev/herdr`. Pull `master` and rebuild instead.

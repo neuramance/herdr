@@ -35,6 +35,10 @@ pub(crate) struct ClientShellConfig {
     pub(super) sound_enabled: bool,
     pub(super) pulse_feed_url: Option<String>,
     pub(super) pulse_refresh_secs: u64,
+    pub(super) remote_metrics_url: Option<String>,
+    pub(super) remote_metrics_label: Option<String>,
+    pub(super) local_metrics_enabled: bool,
+    pub(super) local_metrics_label: Option<String>,
     pub(super) toast_delivery: crate::config::ToastDelivery,
     pub(super) toast_delay_seconds: u64,
     pub(super) toast_position: crate::config::ToastHerdrPosition,
@@ -923,6 +927,8 @@ pub(crate) struct ClientShellState {
     pub(super) i9_metrics_collapsed: bool,
     pub(super) i9_metrics_toggle_hovered: bool,
     pub(super) m4_metrics: M4MetricsState,
+    #[cfg(target_os = "macos")]
+    pub(super) local_metrics_attached: bool,
     pub(super) m4_metrics_collapsed: bool,
     pub(super) m4_metrics_toggle_hovered: bool,
     pub(super) pulse_metrics: PulseMetricsState,
@@ -1095,6 +1101,11 @@ impl ClientShellState {
                 .extend(saved.collapsed_groups);
         }
         let pulse_feed_configured = config.pulse_feed_url.is_some();
+        let i9_metrics = I9MetricsState::with_config(
+            config.remote_metrics_url.as_deref(),
+            config.remote_metrics_label.as_deref(),
+        );
+        let m4_metrics = M4MetricsState::default();
         Self {
             machine_diagnostics: Default::default(),
             config,
@@ -1121,10 +1132,12 @@ impl ClientShellState {
             tab_bar_scope_toggle_hovered: false,
             agents_section_collapsed: preferences.agents_section_collapsed.unwrap_or(false),
             agents_section_toggle_hovered: false,
-            i9_metrics: I9MetricsState::default(),
+            i9_metrics,
             i9_metrics_collapsed: preferences.i9_metrics_collapsed.unwrap_or(false),
             i9_metrics_toggle_hovered: false,
-            m4_metrics: M4MetricsState::default(),
+            m4_metrics,
+            #[cfg(target_os = "macos")]
+            local_metrics_attached: false,
             m4_metrics_collapsed: preferences.m4_metrics_collapsed.unwrap_or(false),
             m4_metrics_toggle_hovered: false,
             pulse_metrics: PulseMetricsState::with_feed_configured(pulse_feed_configured),
@@ -1218,15 +1231,31 @@ impl ClientShellState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn enable_i9_metrics(&mut self) {
         self.i9_metrics.enable();
     }
 
-    pub(crate) fn i9_metrics_visible(&self) -> bool {
-        !self.sidebar_collapsed && !self.mobile_layout_active()
+    pub(in crate::client) fn i9_metrics_control(&self) -> I9MetricsControl {
+        I9MetricsControl {
+            visible: self.i9_metrics.enabled
+                && !self.sidebar_collapsed
+                && !self.mobile_layout_active(),
+            url: self.config.remote_metrics_url.clone(),
+            wake_gen: 0,
+        }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attach_local_metrics(&mut self) {
+        self.local_metrics_attached = true;
+        self.m4_metrics.set_configured(
+            self.config.local_metrics_enabled,
+            self.config.local_metrics_label.as_deref(),
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn enable_m4_metrics(&mut self) {
         self.m4_metrics.enable();
     }

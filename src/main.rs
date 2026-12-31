@@ -407,18 +407,35 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # enabled = true
 # position = "bottom-center"
 
-# Play sounds when agents change state in background workspaces
+# Play sounds when agents change state in background workspaces and on UI interactions
 [ui.sound]
 # enabled = true
+# ui_enabled = true
 # Optional custom mp3 sound files. Relative paths are resolved from this config file's directory.
 # path = "sounds/notification.mp3"   # one mp3 file for all sound notifications
 # done_path = "sounds/done.mp3"      # overrides only finished notifications
 # request_path = "sounds/request.mp3" # overrides only needs-attention notifications
+# ui_path = "sounds/ui.mp3"          # overrides built-in UI click sounds
 
 # Per-agent overrides: default | on | off
 # By default, droid is muted.
 # [ui.sound.agents]
 # droid = "off"
+
+# Opt-in sidebar pulse graph (loopback HTTP JSON feed; hidden unless feed_url is set)
+# [ui.pulse]
+# feed_url = "http://127.0.0.1:8787/pulse.json"
+# refresh_secs = 60
+
+# Local macOS hardware telemetry sidebar (sysctl/AppleSMC/IOKit; auto-detects m1/m2/m3/m4/mac)
+# [ui.local_metrics]
+# enabled = true
+# label = "m4"                       # optional header override (auto-detected by default)
+
+# Opt-in remote SSE telemetry sidebar (loopback SSE URL; hidden unless url is set)
+# [ui.remote_metrics]
+# url = "http://127.0.0.1:3030/api/live?channels=system,gpu"
+# label = "remote"                   # optional short header label (e.g. "i9")
 
 [session]
 # Resume supported AI-agent panes into their native conversation sessions after

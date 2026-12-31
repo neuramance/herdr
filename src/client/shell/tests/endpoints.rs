@@ -4167,7 +4167,8 @@ fn m4_sidebar_section_renders_below_i9_toggles_persists_and_patches() {
             .collect()
     };
     let m4_header_y = state.hits.m4_metrics_toggle.y;
-    assert!(row_text(&frame, m4_header_y).starts_with(" ▾ m4"));
+    let expected_local_header = format!(" ▾ {}", state.m4_metrics.title());
+    assert!(row_text(&frame, m4_header_y).starts_with(&expected_local_header));
     assert!(row_text(&frame, m4_header_y + 1).contains("ld  48°C"));
     assert!(row_text(&frame, m4_header_y + 2).contains("mem  32G"));
     assert!(row_text(&frame, m4_header_y + 3).contains("dsk 300G"));
@@ -4220,12 +4221,14 @@ fn m4_sidebar_section_renders_below_i9_toggles_persists_and_patches() {
 
     let collapsed_frame = state.compose(100, 56).expect("collapsed m4 frame");
     let collapsed_m4_row = row_text(&collapsed_frame, state.hits.m4_metrics_toggle.y);
-    assert!(collapsed_m4_row.starts_with(" ▸ m4"));
+    let expected_collapsed_header = format!(" ▸ {}", state.m4_metrics.title());
+    assert!(collapsed_m4_row.starts_with(&expected_collapsed_header));
     assert!(collapsed_m4_row.ends_with("● «"));
 
     let restored = ClientShellState::new(
         ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),
     );
+    assert!(!restored.i9_metrics.enabled);
     assert!(restored.m4_metrics_collapsed);
     let _ = std::fs::remove_file(&prefs_path);
 }

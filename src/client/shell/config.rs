@@ -113,6 +113,17 @@ impl ClientShellState {
                 );
                 self.pulse_metrics
                     .set_feed_configured(self.config.pulse_feed_url.is_some());
+                self.i9_metrics.set_configured(
+                    self.config.remote_metrics_url.as_deref(),
+                    self.config.remote_metrics_label.as_deref(),
+                );
+                #[cfg(target_os = "macos")]
+                if self.local_metrics_attached {
+                    self.m4_metrics.set_configured(
+                        self.config.local_metrics_enabled,
+                        self.config.local_metrics_label.as_deref(),
+                    );
+                }
                 self.refresh_host_palette();
                 if !self.sidebar_width_manual {
                     self.sidebar_width = self.config.sidebar_width;
@@ -166,6 +177,10 @@ impl ClientShellConfig {
             sound_enabled: config.ui.sound.enabled,
             pulse_feed_url: config.ui.pulse.feed_url.clone(),
             pulse_refresh_secs: config.ui.pulse.refresh_secs,
+            remote_metrics_url: config.ui.remote_metrics.url.clone(),
+            remote_metrics_label: config.ui.remote_metrics.label.clone(),
+            local_metrics_enabled: config.ui.local_metrics.enabled,
+            local_metrics_label: config.ui.local_metrics.label.clone(),
             toast_delivery: config.ui.toast.delivery,
             toast_delay_seconds: config.ui.toast.delay_seconds,
             toast_position: config.ui.toast.herdr.position,
@@ -402,6 +417,10 @@ impl ClientShellConfig {
                 self.sound_enabled = ui.sound.enabled;
                 self.pulse_feed_url = ui.pulse.feed_url.clone();
                 self.pulse_refresh_secs = ui.pulse.refresh_secs;
+                self.remote_metrics_url = ui.remote_metrics.url.clone();
+                self.remote_metrics_label = ui.remote_metrics.label.clone();
+                self.local_metrics_enabled = ui.local_metrics.enabled;
+                self.local_metrics_label = ui.local_metrics.label.clone();
                 self.toast_delivery = ui.toast.delivery;
                 self.toast_delay_seconds = ui.toast.delay_seconds;
                 self.toast_position = ui.toast.herdr.position;

@@ -7,6 +7,8 @@
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(not(any(windows, target_os = "macos")))]
+use std::collections::VecDeque;
 #[cfg(not(target_os = "macos"))]
 use std::io::Write;
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -24,6 +26,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 #[cfg(not(any(windows, target_os = "macos")))]
+use std::sync::{Arc, Condvar};
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -32,6 +36,8 @@ use tracing::warn;
 
 const DISABLE_SOUND_ENV: &str = "HERDR_DISABLE_SOUND";
 const UI_CLICK_MIN_INTERVAL_MS: u64 = 30;
+#[cfg(not(target_os = "macos"))]
+const STALE_UI_CLICK: Duration = Duration::from_millis(250);
 #[cfg(any(windows, test))]
 const WINDOWS_SOUND_PATH_ENV: &str = "HERDR_SOUND_PATH";
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -40,6 +46,10 @@ const AUDIO_PLAYER_TIMEOUT: Duration = Duration::from_secs(15);
 const AUDIO_PLAYER_POLL_MAX: Duration = Duration::from_millis(25);
 #[cfg(not(any(windows, target_os = "macos")))]
 const LINUX_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(60);
+#[cfg(not(any(windows, target_os = "macos")))]
+const MAX_LINUX_VOICES: usize = 8;
+#[cfg(not(any(windows, target_os = "macos")))]
+const LINUX_VOICE_REAP_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(any(not(target_os = "macos"), test))]
 static SOUND_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -172,13 +182,19 @@ pub fn warmup(config: &crate::config::SoundConfig) {
         macos::warmup(config);
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = config;
+    if !sound_playback_disabled_by_env() && config.ui_enabled {
+        warmup_non_macos_ui();
+    }
 }
 
 pub fn prewarm() {
     #[cfg(target_os = "macos")]
     if !sound_playback_disabled_by_env() {
         macos::prewarm();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if !sound_playback_disabled_by_env() {
+        warmup_non_macos_ui();
     }
 }
 
@@ -200,8 +216,31 @@ pub fn on_config_reloaded(config: &crate::config::SoundConfig) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = config;
+        if !sound_playback_disabled_by_env() && config.ui_enabled {
+            warmup_non_macos_ui();
+        }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn warmup_non_macos_ui() {
+    static WARMED: OnceLock<()> = OnceLock::new();
+    WARMED.get_or_init(|| {
+        if let Err(err) = std::thread::Builder::new()
+            .name("nerdr-sound-warmup".into())
+            .spawn(|| {
+                for sound in SoundboardSound::ALL {
+                    if let Err(err) = cached_sound_path(sound.cache_slot(), sound.bytes()) {
+                        warn!(sound = ?sound, err = %err, "failed to warm ui sound cache");
+                    }
+                }
+                #[cfg(windows)]
+                warm_windows_ui_player();
+            })
+        {
+            warn!(err = %err, "failed to spawn ui sound warmup worker");
+        }
+    });
 }
 
 /// Play a notification sound in a background thread.
@@ -236,7 +275,13 @@ pub fn play_ui_sound(sound: UiSound, config: &crate::config::SoundConfig) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = ui_click_worker().try_send((sound.index(), sound.bytes(), custom_path));
+        let _ = ui_click_worker().try_send(UiSoundRequest {
+            slot_index: sound.index(),
+            data: sound.bytes(),
+            custom_path,
+            triggered_at: Instant::now(),
+            drop_if_stale: true,
+        });
     }
 }
 
@@ -250,7 +295,13 @@ pub fn play_soundboard(sound: SoundboardSound) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = ui_click_worker().try_send((sound.cache_slot(), sound.bytes(), None));
+        let _ = ui_click_worker().try_send(UiSoundRequest {
+            slot_index: sound.cache_slot(),
+            data: sound.bytes(),
+            custom_path: None,
+            triggered_at: Instant::now(),
+            drop_if_stale: false,
+        });
     }
 }
 
@@ -365,30 +416,42 @@ fn notification_worker() -> &'static SyncSender<(Sound, Option<PathBuf>)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-type UiSoundRequest = (usize, &'static [u8], Option<PathBuf>);
+struct UiSoundRequest {
+    slot_index: usize,
+    data: &'static [u8],
+    custom_path: Option<PathBuf>,
+    triggered_at: Instant,
+    drop_if_stale: bool,
+}
 
 #[cfg(not(target_os = "macos"))]
 fn ui_click_worker() -> &'static SyncSender<UiSoundRequest> {
     static SENDER: OnceLock<SyncSender<UiSoundRequest>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<UiSoundRequest>(4);
+        let (tx, rx) = mpsc::sync_channel::<UiSoundRequest>(16);
         if let Err(err) = std::thread::Builder::new()
             .name("nerdr-ui-sound".into())
             .spawn(move || {
-                while let Ok(mut pending) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        pending = newer;
+                while let Ok(request) = rx.recv() {
+                    if request.drop_if_stale && request.triggered_at.elapsed() > STALE_UI_CLICK {
+                        continue;
                     }
-                    let (slot_index, data, custom_path) = pending;
-                    if let Some(path) = custom_path {
-                        match play_file(&path) {
-                            Ok(()) => continue,
-                            Err(err) => {
-                                warn!(path = %path.display(), err = %err, "custom ui sound playback failed, falling back to built-in sound");
+                    if let Some(path) = request.custom_path {
+                        if path.is_file() {
+                            match play_ui_file(&path) {
+                                Ok(()) => continue,
+                                Err(err) if err.is_empty() => continue,
+                                Err(err) => {
+                                    warn!(path = %path.display(), err = %err, "custom ui sound playback failed, falling back to built-in sound");
+                                }
                             }
+                        } else {
+                            warn!(path = %path.display(), "custom ui sound file missing, falling back to built-in sound");
                         }
                     }
-                    match cached_sound_path(slot_index, data).and_then(|path| play_file(&path)) {
+                    match cached_sound_path(request.slot_index, request.data)
+                        .and_then(|path| play_ui_file(&path))
+                    {
                         Ok(()) => {}
                         Err(err) => {
                             if !err.is_empty() {
@@ -478,9 +541,19 @@ fn run_player(path: &Path) -> Result<Output, String> {
     run_windows_player(path)
 }
 
+#[cfg(windows)]
+fn play_ui_file(path: &Path) -> Result<(), String> {
+    play_windows_ui_file(path)
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 fn run_player(path: &Path) -> Result<Output, String> {
     run_linux_player(path)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn play_ui_file(path: &Path) -> Result<(), String> {
+    play_linux_ui_file(path)
 }
 
 #[cfg(any(windows, test))]
@@ -556,6 +629,215 @@ fn run_windows_player(path: &Path) -> Result<Output, String> {
         .map_err(|e| format!("Windows MediaPlayer playback failed: {e}"))
 }
 
+#[cfg(any(windows, test))]
+fn windows_ui_sound_pool_script() -> &'static str {
+    r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+$script:dispatcher = [System.Windows.Threading.Dispatcher]::CurrentDispatcher
+$script:queue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+$script:voices = @(for ($i = 0; $i -lt 8; $i++) {
+    $mp = [System.Windows.Media.MediaPlayer]::new()
+    $mp.add_MediaOpened({
+        param($sender, $eventArgs)
+        $sender.Play()
+    })
+    $mp.add_MediaEnded({
+        param($sender, $eventArgs)
+        $sender.Close()
+    })
+    $mp.add_MediaFailed({
+        param($sender, $eventArgs)
+        $sender.Close()
+    })
+    $mp
+})
+$script:nextVoice = 0
+$script:onWake = [System.Action]{
+    [string]$line = $null
+    while ($script:queue.TryDequeue([ref]$line)) {
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            continue
+        }
+        try {
+            $resolved = (Resolve-Path -LiteralPath $line).ProviderPath
+            $player = $script:voices[$script:nextVoice]
+            $script:nextVoice = ($script:nextVoice + 1) % $script:voices.Length
+            $player.Close()
+            $player.Open([System.Uri]::new($resolved))
+        } catch {
+        }
+    }
+}
+$readerRunspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+$readerRunspace.Open()
+$readerPs = [System.Management.Automation.PowerShell]::Create()
+$readerPs.Runspace = $readerRunspace
+$null = $readerPs.AddScript({
+    param($queue, $dispatcher, $onWake)
+    $reader = $null
+    try {
+        $reader = [System.IO.StreamReader]::new(
+            [System.Console]::OpenStandardInput(),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                $queue.Enqueue($line)
+                $null = $dispatcher.BeginInvoke(
+                    [System.Windows.Threading.DispatcherPriority]::Normal,
+                    $onWake
+                )
+            }
+        }
+    } finally {
+        if ($null -ne $reader) {
+            $reader.Dispose()
+        }
+        $dispatcher.BeginInvokeShutdown(
+            [System.Windows.Threading.DispatcherPriority]::Background
+        )
+    }
+}).AddArgument($script:queue).AddArgument($script:dispatcher).AddArgument($script:onWake)
+$null = $readerPs.BeginInvoke()
+try {
+    if (-not $script:dispatcher.HasShutdownStarted) {
+        [System.Windows.Threading.Dispatcher]::Run()
+    }
+} finally {
+    foreach ($mp in $script:voices) {
+        if ($null -ne $mp) {
+            try { $mp.Close() } catch {}
+        }
+    }
+    try { $readerPs.Stop() } catch {}
+    try { $readerPs.Dispose() } catch {}
+    try { $readerRunspace.Close() } catch {}
+    try { $readerRunspace.Dispose() } catch {}
+}
+"#
+}
+
+#[cfg(any(windows, test))]
+fn windows_ui_player_command() -> Command {
+    let mut command = crate::noninteractive_process::command("powershell.exe");
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            windows_ui_sound_pool_script(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+#[cfg(windows)]
+struct WindowsUiPlayer {
+    stdin: Option<std::process::ChildStdin>,
+    child: std::process::Child,
+}
+
+#[cfg(windows)]
+impl WindowsUiPlayer {
+    fn spawn() -> Result<Self, String> {
+        let mut child = windows_ui_player_command()
+            .spawn()
+            .map_err(|e| format!("Windows UI audio pool spawn failed: {e}"))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Windows UI audio pool stdin was not piped".to_owned());
+        };
+        Ok(Self {
+            stdin: Some(stdin),
+            child,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn send_line(&mut self, path_str: &str) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("Windows UI audio pool stdin is closed".to_owned());
+        };
+        writeln!(stdin, "{path_str}").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsUiPlayer {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_ui_player() -> &'static Mutex<Option<WindowsUiPlayer>> {
+    static PLAYER: OnceLock<Mutex<Option<WindowsUiPlayer>>> = OnceLock::new();
+    PLAYER.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(windows)]
+fn warm_windows_ui_player() {
+    let mut guard = windows_ui_player()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.as_mut().is_none_or(|player| !player.is_alive()) {
+        match WindowsUiPlayer::spawn() {
+            Ok(player) => *guard = Some(player),
+            Err(err) => warn!(err = %err, "failed to warm windows ui sound player"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn play_windows_ui_file(path: &Path) -> Result<(), String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "Windows UI sound path is not valid UTF-8".to_owned())?;
+    if path_str.contains(['\r', '\n']) {
+        return Err("Windows UI sound path contains newline".to_owned());
+    }
+    let mut guard = windows_ui_player()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        if guard.as_mut().is_none_or(|player| !player.is_alive()) {
+            *guard = Some(WindowsUiPlayer::spawn()?);
+        }
+        if let Some(player) = guard.as_mut() {
+            match player.send_line(path_str) {
+                Ok(()) => return Ok(()),
+                Err(_) if attempt == 0 => {
+                    *guard = None;
+                }
+                Err(err) => {
+                    *guard = None;
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err("Windows UI audio pool unavailable".to_owned())
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Debug, Clone, Copy)]
 struct AudioPlayer {
@@ -565,6 +847,16 @@ struct AudioPlayer {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 impl AudioPlayer {
+    fn spawn_detached(self, path: &Path) -> IoResult<std::process::Child> {
+        Command::new(self.program)
+            .args(self.args)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
+
     fn output(self, path: &Path) -> std::io::Result<Output> {
         self.output_with_timeout(path, AUDIO_PLAYER_TIMEOUT)
     }
@@ -706,12 +998,223 @@ fn is_remote_headless_ssh() -> bool {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+struct LinuxVoice {
+    child: std::process::Child,
+    started_at: Instant,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+struct LinuxVoicePoolState {
+    voices: VecDeque<LinuxVoice>,
+    shutdown: bool,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+struct LinuxVoicePool {
+    shared: Arc<(Mutex<LinuxVoicePoolState>, Condvar)>,
+    max_voices: usize,
+    timeout: Duration,
+    reaper: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl LinuxVoicePool {
+    fn new(max_voices: usize, timeout: Duration, poll_interval: Duration) -> Self {
+        let max_voices = max_voices.max(1);
+        let poll_interval = poll_interval.max(Duration::from_millis(1));
+        let shared = Arc::new((
+            Mutex::new(LinuxVoicePoolState {
+                voices: VecDeque::with_capacity(max_voices),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let reaper_shared = Arc::clone(&shared);
+        let reaper = match std::thread::Builder::new()
+            .name("nerdr-sound-reaper".into())
+            .spawn(move || Self::reap_loop(reaper_shared, timeout, poll_interval))
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!(err = %err, "failed to spawn linux audio reaper");
+                None
+            }
+        };
+        Self {
+            shared,
+            max_voices,
+            timeout,
+            reaper,
+        }
+    }
+
+    fn play(&self, player: AudioPlayer, path: &Path) -> IoResult<()> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_terminate = reap_voices_locked(&mut guard.voices, self.timeout, Instant::now());
+        while guard.voices.len() >= self.max_voices {
+            if let Some(oldest) = guard.voices.pop_front() {
+                to_terminate.push(oldest.child);
+            }
+        }
+        for mut child in to_terminate {
+            let _ = terminate_and_reap(&mut child);
+        }
+        let child = player.spawn_detached(path)?;
+        guard.voices.push_back(LinuxVoice {
+            child,
+            started_at: Instant::now(),
+        });
+        cvar.notify_one();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn live_count(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).voices.len()
+    }
+
+    fn reap_loop(
+        shared: Arc<(Mutex<LinuxVoicePoolState>, Condvar)>,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) {
+        let (lock, cvar) = &*shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let timed_out = reap_voices_locked(&mut guard.voices, timeout, Instant::now());
+            if !timed_out.is_empty() {
+                drop(guard);
+                for mut child in timed_out {
+                    let _ = terminate_and_reap(&mut child);
+                }
+                guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if guard.shutdown {
+                break;
+            }
+            if let Some(oldest) = guard.voices.front() {
+                let elapsed = Instant::now().saturating_duration_since(oldest.started_at);
+                let wait_for = timeout.saturating_sub(elapsed).min(poll_interval);
+                if !wait_for.is_zero() {
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, wait_for)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
+            } else {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl Drop for LinuxVoicePool {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let remaining = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            cvar.notify_all();
+            std::mem::take(&mut guard.voices)
+        };
+        for mut voice in remaining {
+            let _ = terminate_and_reap(&mut voice.child);
+        }
+        if let Some(handle) = self.reaper.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn reap_voices_locked(
+    voices: &mut VecDeque<LinuxVoice>,
+    timeout: Duration,
+    now: Instant,
+) -> Vec<std::process::Child> {
+    let mut timed_out = Vec::new();
+    let mut i = 0;
+    while i < voices.len() {
+        match voices[i].child.try_wait() {
+            Ok(Some(_)) => {
+                voices.remove(i);
+            }
+            Ok(None) if now.saturating_duration_since(voices[i].started_at) >= timeout => {
+                if let Some(voice) = voices.remove(i) {
+                    timed_out.push(voice.child);
+                }
+            }
+            Ok(None) => {
+                i += 1;
+            }
+            Err(_) => {
+                if let Some(voice) = voices.remove(i) {
+                    timed_out.push(voice.child);
+                }
+            }
+        }
+    }
+    timed_out
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn linux_audio_backend() -> &'static Mutex<LinuxAudioBackend> {
+    static BACKEND: OnceLock<Mutex<LinuxAudioBackend>> = OnceLock::new();
+    BACKEND.get_or_init(|| Mutex::new(LinuxAudioBackend::Unknown))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn linux_voice_pool() -> &'static LinuxVoicePool {
+    static POOL: OnceLock<LinuxVoicePool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        LinuxVoicePool::new(
+            MAX_LINUX_VOICES,
+            AUDIO_PLAYER_TIMEOUT,
+            LINUX_VOICE_REAP_INTERVAL,
+        )
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn play_linux_ui_file(path: &Path) -> Result<(), String> {
+    if is_remote_headless_ssh() {
+        return Err(String::new());
+    }
+    let lock = linux_audio_backend();
+    let cached = {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            LinuxAudioBackend::Working(player) => Some(player),
+            LinuxAudioBackend::Unavailable { retry_after } if Instant::now() < retry_after => {
+                return Err(String::new());
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(player) = cached {
+        if linux_voice_pool().play(player, path).is_ok() {
+            return Ok(());
+        }
+    }
+
+    match run_linux_player(path) {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(playback_error(&output)),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_linux_player(path: &Path) -> Result<Output, String> {
     if is_remote_headless_ssh() {
         return Err(String::new());
     }
-    static BACKEND: OnceLock<Mutex<LinuxAudioBackend>> = OnceLock::new();
-    let lock = BACKEND.get_or_init(|| Mutex::new(LinuxAudioBackend::Unknown));
+    let lock = linux_audio_backend();
     let cached = {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
@@ -858,6 +1361,180 @@ mod tests {
         assert_eq!(output.stderr.len(), 131_072);
         assert!(output.stdout.starts_with(b"0123456789abcdef"));
         assert!(output.stderr.starts_with(b"fedcba9876543210"));
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn pid_exists(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("test should inspect child PID")
+            .success()
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn wait_for_pid_file(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                if contents.contains('\n') {
+                    let pid = contents.trim();
+                    if !pid.is_empty() {
+                        return pid.to_owned();
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for child PID in {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn linux_voice_pool_runs_concurrently_and_evicts_oldest() {
+        let pool = LinuxVoicePool::new(2, Duration::from_secs(5), Duration::from_millis(5));
+        let player = AudioPlayer {
+            program: "sh",
+            args: &[
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 2",
+                "herdr-voice-pool-test",
+            ],
+        };
+        let pid_path_1 = temp_sound_path().with_extension("pid");
+        let pid_path_2 = temp_sound_path().with_extension("pid");
+        let pid_path_3 = temp_sound_path().with_extension("pid");
+
+        let started = Instant::now();
+        pool.play(player, &pid_path_1).unwrap();
+        pool.play(player, &pid_path_2).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let pid_1 = wait_for_pid_file(&pid_path_1);
+        let pid_2 = wait_for_pid_file(&pid_path_2);
+        assert!(pid_exists(&pid_1));
+        assert!(pid_exists(&pid_2));
+        assert_eq!(pool.live_count(), 2);
+
+        pool.play(player, &pid_path_3).unwrap();
+        assert!(!pid_exists(&pid_1));
+        assert!(pid_exists(&pid_2));
+        let pid_3 = wait_for_pid_file(&pid_path_3);
+        assert!(pid_exists(&pid_3));
+        assert_eq!(pool.live_count(), 2);
+
+        drop(pool);
+        assert!(!pid_exists(&pid_2));
+        assert!(!pid_exists(&pid_3));
+
+        let _ = std::fs::remove_file(pid_path_1);
+        let _ = std::fs::remove_file(pid_path_2);
+        let _ = std::fs::remove_file(pid_path_3);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn linux_voice_pool_reaps_exited_and_timed_out_voices() {
+        let pool = LinuxVoicePool::new(4, Duration::from_millis(25), Duration::from_millis(5));
+        let quick_player = AudioPlayer {
+            program: "sh",
+            args: &[
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1\"",
+                "herdr-voice-exit-test",
+            ],
+        };
+        let hanging_player = AudioPlayer {
+            program: "sh",
+            args: &[
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 2",
+                "herdr-voice-timeout-test",
+            ],
+        };
+        let exit_pid_path = temp_sound_path().with_extension("pid");
+        let hang_pid_path = temp_sound_path().with_extension("pid");
+        pool.play(quick_player, &exit_pid_path).unwrap();
+        pool.play(hanging_player, &hang_pid_path).unwrap();
+        let exit_pid = wait_for_pid_file(&exit_pid_path);
+        let hang_pid = wait_for_pid_file(&hang_pid_path);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while pid_exists(&exit_pid) || pool.live_count() > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "exited voice process should be reaped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let timeout_deadline = Instant::now() + Duration::from_millis(500);
+        while pool.live_count() != 0 || pid_exists(&hang_pid) {
+            assert!(
+                Instant::now() < timeout_deadline,
+                "timed-out voice process should be terminated and reaped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let _ = std::fs::remove_file(exit_pid_path);
+        let _ = std::fs::remove_file(hang_pid_path);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn soundboard_warmup_slots_cover_all_ui_sounds() {
+        let mut seen = [false; SoundboardSound::COUNT];
+        for sound in SoundboardSound::ALL {
+            let slot = sound.cache_slot();
+            assert!(!seen[slot]);
+            seen[slot] = true;
+        }
+        assert!(seen.iter().all(|&present| present));
+        for ui_sound in UiSound::ALL {
+            let matching = SoundboardSound::ALL
+                .into_iter()
+                .find(|candidate| candidate.cache_slot() == ui_sound.index())
+                .expect("every UiSound slot should be covered by SoundboardSound::ALL");
+            assert_eq!(matching.bytes(), ui_sound.bytes());
+        }
+    }
+
+    #[test]
+    fn windows_ui_sound_pool_uses_stdin_dispatcher_and_voice_ring() {
+        let script = windows_ui_sound_pool_script();
+        let command = windows_ui_player_command();
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+
+        assert!(args.contains(&std::ffi::OsStr::new("-STA")));
+        assert!(args.contains(&std::ffi::OsStr::new("-WindowStyle")));
+        assert!(args.contains(&std::ffi::OsStr::new("Hidden")));
+        assert!(args.contains(&std::ffi::OsStr::new("-Command")));
+        assert!(args.contains(&std::ffi::OsStr::new(script)));
+        assert!(!command
+            .get_envs()
+            .any(|(key, _)| key == std::ffi::OsStr::new(WINDOWS_SOUND_PATH_ENV)));
+
+        assert!(script.contains("OpenStandardInput()"));
+        assert!(script.contains("UTF8Encoding"));
+        assert!(script.contains("ReadLine()"));
+        assert!(script.contains("Resolve-Path -LiteralPath $line"));
+        assert!(script.contains("System.Windows.Media.MediaPlayer"));
+        assert!(script.contains("-lt 8"));
+        assert!(script.contains("% $script:voices.Length"));
+        assert!(script.contains("add_MediaOpened"));
+        assert!(script.contains("add_MediaEnded"));
+        assert!(script.contains("add_MediaFailed"));
+        assert!(script.contains("[System.Windows.Threading.Dispatcher]::Run()"));
+        assert!(script.contains("BeginInvokeShutdown"));
+        assert!(!script.contains("Invoke-Expression"));
+        assert!(!script.contains("HERDR_SOUND_PATH"));
+        assert!(!script.contains("param([string]$Path)"));
     }
 
     #[test]

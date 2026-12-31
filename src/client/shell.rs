@@ -21,7 +21,9 @@ pub(super) use endpoints::*;
 mod global_menu;
 mod graphics;
 mod i9_metrics;
-pub(super) use i9_metrics::{spawn_i9_metrics_reader, I9MetricsState, I9MetricsUpdate};
+pub(super) use i9_metrics::{
+    spawn_i9_metrics_reader, I9MetricsControl, I9MetricsState, I9MetricsUpdate,
+};
 mod m4_metrics;
 #[cfg(target_os = "macos")]
 pub(super) use m4_metrics::spawn_m4_metrics_reader;

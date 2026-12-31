@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use ratatui::{buffer::Buffer, layout::Rect};
 
-#[cfg(any(target_os = "macos", test))]
-use super::i9_metrics::I9MetricsChange;
 use super::i9_metrics::{
     format_bytes_compact, format_celsius_compact, level_of, make_rendered_row, ratio_of,
     render_metrics_section, CompactText, HeaderDot, MetricAmount, MetricsSectionRender,
     RenderedMetricRow,
 };
+#[cfg(any(target_os = "macos", test))]
+use super::i9_metrics::{sanitize_metrics_label, I9MetricsChange};
 use super::{ClientShellConfig, ShellHitMap};
 #[cfg(target_os = "macos")]
 use crate::client::events::ClientLoopEvent;
@@ -50,12 +50,66 @@ struct M4DisplaySnapshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct M4MetricsState {
     pub(crate) enabled: bool,
+    pub(crate) label: Option<String>,
     pub(crate) sample: Option<M4MetricsSample>,
     cached_display: Option<M4DisplaySnapshot>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_chip_label(brand: &str) -> String {
+    let lower = brand.to_ascii_lowercase();
+    if let Some(pos) = lower.find("apple m") {
+        let rest = &lower[pos + "apple m".len()..];
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("m{digits}");
+        }
+    }
+    "mac".to_owned()
+}
+
+pub(crate) fn detect_local_chip_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        static DETECTED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DETECTED
+            .get_or_init(|| {
+                macos_collector::read_cpu_brand_string()
+                    .map(|brand| parse_macos_chip_label(&brand))
+                    .unwrap_or_else(|| "mac".to_owned())
+            })
+            .as_str()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "mac"
+    }
+}
+
 impl M4MetricsState {
+    pub(crate) fn title(&self) -> &str {
+        match self.label.as_deref() {
+            Some(label) => label,
+            None => detect_local_chip_label(),
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_configured(&mut self, enabled: bool, label: Option<&str>) {
+        self.label = label.and_then(sanitize_metrics_label);
+        if enabled {
+            if !self.enabled {
+                self.enabled = true;
+                self.cached_display = Some(build_display_snapshot(self));
+            }
+        } else {
+            self.enabled = false;
+            self.sample = None;
+            self.cached_display = None;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn enable(&mut self) {
         self.enabled = true;
         self.cached_display = Some(build_display_snapshot(self));
@@ -217,7 +271,7 @@ pub(super) fn render_m4_metrics_section(
         area,
         config,
         MetricsSectionRender {
-            title: "m4",
+            title: state.title(),
             header_dot: display.header_dot,
             stale: false,
             rows: &display.rows,
@@ -795,6 +849,40 @@ mod macos_collector {
         None
     }
 
+    pub(super) fn read_cpu_brand_string() -> Option<String> {
+        let mut size: usize = 0;
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"machdep.cpu.brand_string".as_ptr(),
+                ptr::null_mut(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 || size > 256 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"machdep.cpu.brand_string".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        buf.truncate(size);
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf8(buf).ok()
+    }
+
     fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
         let mut value: u32 = 0;
         let mut size = mem::size_of::<u32>();
@@ -831,6 +919,24 @@ mod tests {
     use super::*;
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    #[test]
+    fn parse_macos_chip_label_handles_apple_silicon_and_fallback() {
+        assert_eq!(parse_macos_chip_label("Apple M4 Max"), "m4");
+        assert_eq!(parse_macos_chip_label("Apple M3 Pro"), "m3");
+        assert_eq!(parse_macos_chip_label("Apple M2 Ultra"), "m2");
+        assert_eq!(parse_macos_chip_label("Apple M1"), "m1");
+        assert_eq!(parse_macos_chip_label("Apple M5"), "m5");
+        assert_eq!(parse_macos_chip_label("Intel(R) Core(TM) i9-9980HK"), "mac");
+        assert_eq!(parse_macos_chip_label(""), "mac");
+
+        let mut state = M4MetricsState::default();
+        state.set_configured(true, Some("  studio\t"));
+        assert!(state.enabled);
+        assert_eq!(state.title(), "studio");
+        state.set_configured(false, None);
+        assert!(!state.enabled);
+    }
 
     #[test]
     fn m4_state_builds_four_rows_and_filters_invisible_jitter() {
@@ -900,6 +1006,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_local_telemetry_sampler_reads_live_hardware() {
+        let label = detect_local_chip_label();
+        assert!(!label.is_empty());
+        if let Some(brand) = macos_collector::read_cpu_brand_string() {
+            assert_eq!(label, parse_macos_chip_label(&brand));
+        }
         let mut sampler = macos_collector::MacosTelemetrySampler::new();
         let sample = sampler.sample();
         assert!(sample.cores >= 1);

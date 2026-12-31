@@ -1015,6 +1015,8 @@ pub struct UiConfig {
     /// Play sounds when agents change state in background workspaces.
     pub sound: SoundConfig,
     pub pulse: PulseConfig,
+    pub remote_metrics: RemoteMetricsConfig,
+    pub local_metrics: LocalMetricsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1029,6 +1031,29 @@ impl Default for PulseConfig {
         Self {
             feed_url: None,
             refresh_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct RemoteMetricsConfig {
+    pub url: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LocalMetricsConfig {
+    pub enabled: bool,
+    pub label: Option<String>,
+}
+
+impl Default for LocalMetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            label: None,
         }
     }
 }
@@ -1262,6 +1287,8 @@ impl Default for UiConfig {
             toast: ToastConfig::default(),
             sound: SoundConfig::default(),
             pulse: PulseConfig::default(),
+            remote_metrics: RemoteMetricsConfig::default(),
+            local_metrics: LocalMetricsConfig::default(),
         }
     }
 }
