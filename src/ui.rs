@@ -34,7 +34,7 @@ pub(crate) use self::scrollbar::{
 };
 pub(crate) use self::sidebar::{
     agent_panel_entries_from, expanded_sidebar_sections_with_i9, i9_sidebar_section_height,
-    resolved_token_spans, sidebar_agent_rows, sidebar_space_rows,
+    pulse_sidebar_section_height, resolved_token_spans, sidebar_agent_rows, sidebar_space_rows,
     soundboard_sidebar_section_height, AgentPanelEntry, AgentTokenContext, ResolvedToken,
     ResolvedTokenKind, SpaceTokenContext,
 };

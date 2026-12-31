@@ -56,6 +56,16 @@ impl ClientShellState {
         };
     }
 
+    pub(crate) fn set_kitty_graphics_enabled(&mut self, enabled: bool) {
+        self.kitty_graphics_enabled = enabled;
+    }
+
+    pub(super) fn uses_kitty_pulse_canvas(&self) -> bool {
+        self.kitty_graphics_enabled
+            && self.graphics_cell_size.width_px >= 4
+            && self.graphics_cell_size.height_px >= 6
+    }
+
     pub(super) fn compose_graphics(
         &mut self,
         layout: ClientShellLayout,
@@ -73,12 +83,27 @@ impl ClientShellState {
             .popup
             .as_ref()
             .map(|popup| (popup.inner_rect.x, popup.inner_rect.y));
-        self.graphics.encode_output(
+        let mut output = self.graphics.encode_output(
             visibility,
             (layout.pane_surface.x, layout.pane_surface.y),
             popup_origin,
             self.graphics_cell_size,
             occlusion,
-        )
+        );
+        let pulse_visible = self.uses_kitty_pulse_canvas()
+            && !self.sidebar_collapsed
+            && !self.pulse_collapsed
+            && self.endpoint_error.is_none()
+            && self.overlay.is_none()
+            && self.hits.popup.is_none()
+            && !self.hits.pulse_canvas.is_empty()
+            && !occlusion.intersects(self.hits.pulse_canvas);
+        output.extend(self.pulse_metrics.encode_kitty_output(
+            self.hits.pulse_canvas,
+            pulse_visible,
+            self.graphics_cell_size,
+            &self.config.palette,
+        ));
+        output
     }
 }

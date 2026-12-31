@@ -33,6 +33,8 @@ pub(crate) struct ClientShellConfig {
     pub(super) status_indicators: crate::config::StatusIndicatorStyle,
     pub(super) blocked_status_icon: Option<String>,
     pub(super) sound_enabled: bool,
+    pub(super) pulse_feed_url: Option<String>,
+    pub(super) pulse_refresh_secs: u64,
     pub(super) toast_delivery: crate::config::ToastDelivery,
     pub(super) toast_delay_seconds: u64,
     pub(super) toast_position: crate::config::ToastHerdrPosition,
@@ -111,6 +113,9 @@ pub(super) struct ShellHitMap {
     pub(super) agent_sort_toggle: Rect,
     pub(super) agents_section_toggle: Rect,
     pub(super) soundboard_section_toggle: Rect,
+    pub(super) pulse_section_toggle: Rect,
+    pub(super) pulse_range_tabs: [Rect; 4],
+    pub(super) pulse_canvas: Rect,
     pub(super) i9_metrics_toggle: Rect,
     pub(super) soundboard_buttons:
         [Option<(Rect, crate::sound::SoundboardSound)>; crate::sound::SoundboardSound::COUNT],
@@ -900,6 +905,7 @@ pub(crate) struct ClientShellState {
     pub(super) pending_pane_surface: Option<PaneSurfaceFrame>,
     pub(super) graphics: crate::kitty_graphics::surface::ClientState,
     pub(super) graphics_cell_size: crate::kitty_graphics::HostCellSize,
+    pub(super) kitty_graphics_enabled: bool,
     pub(super) popup_terminal_id: Option<String>,
     pub(super) sidebar_collapsed: bool,
     pub(super) sidebar_collapsed_manual: bool,
@@ -915,6 +921,10 @@ pub(crate) struct ClientShellState {
     pub(super) i9_metrics: I9MetricsState,
     pub(super) i9_metrics_collapsed: bool,
     pub(super) i9_metrics_toggle_hovered: bool,
+    pub(super) pulse_metrics: PulseMetricsState,
+    pub(super) pulse_collapsed: bool,
+    pub(super) pulse_toggle_hovered: bool,
+    pub(super) hovered_pulse_range: Option<usize>,
     pub(super) soundboard_collapsed: bool,
     pub(super) soundboard_toggle_hovered: bool,
     pub(super) hovered_soundboard_button: Option<usize>,
@@ -1080,6 +1090,7 @@ impl ClientShellState {
                 .or_default()
                 .extend(saved.collapsed_groups);
         }
+        let pulse_feed_configured = config.pulse_feed_url.is_some();
         Self {
             machine_diagnostics: Default::default(),
             config,
@@ -1093,6 +1104,7 @@ impl ClientShellState {
                 width_px: 1,
                 height_px: 1,
             },
+            kitty_graphics_enabled: false,
             popup_terminal_id: None,
             sidebar_collapsed,
             sidebar_collapsed_manual: preferences.sidebar_collapsed.is_some(),
@@ -1108,6 +1120,10 @@ impl ClientShellState {
             i9_metrics: I9MetricsState::default(),
             i9_metrics_collapsed: preferences.i9_metrics_collapsed.unwrap_or(false),
             i9_metrics_toggle_hovered: false,
+            pulse_metrics: PulseMetricsState::with_feed_configured(pulse_feed_configured),
+            pulse_collapsed: preferences.pulse_collapsed.unwrap_or(false),
+            pulse_toggle_hovered: false,
+            hovered_pulse_range: None,
             soundboard_collapsed: preferences.soundboard_collapsed.unwrap_or(false),
             soundboard_toggle_hovered: false,
             hovered_soundboard_button: None,
@@ -1201,6 +1217,22 @@ impl ClientShellState {
 
     pub(crate) fn i9_metrics_visible(&self) -> bool {
         !self.sidebar_collapsed && !self.mobile_layout_active()
+    }
+
+    pub(in crate::client) fn pulse_feed_control(&self) -> PulseFeedControl {
+        PulseFeedControl {
+            visible: !self.sidebar_collapsed
+                && !self.pulse_collapsed
+                && !self.mobile_layout_active(),
+            url: self.config.pulse_feed_url.clone(),
+            refresh_secs: self.config.pulse_refresh_secs,
+            wake_gen: 0,
+        }
+    }
+
+    pub(crate) fn apply_pulse_feed_update(&mut self, update: PulseFeedUpdate) -> bool {
+        let changed = self.pulse_metrics.apply_feed_update(update);
+        changed && !self.sidebar_collapsed && !self.pulse_collapsed && !self.mobile_layout_active()
     }
 
     pub(crate) fn apply_i9_metrics_update(&mut self, update: I9MetricsUpdate) -> bool {
@@ -1989,6 +2021,22 @@ impl ClientShellState {
         changed
     }
 
+    pub(crate) fn pulse_animation_active(&self) -> bool {
+        !self.sidebar_collapsed
+            && !self.pulse_collapsed
+            && self.overlay.is_none()
+            && self.mode == ClientShellMode::Terminal
+            && !self.mobile_layout_active()
+            && self.outer_focused != Some(false)
+            && !self.hits.pulse_canvas.is_empty()
+            && self.pulse_metrics.animates_on_timer()
+    }
+
+    pub(crate) fn tick_pulse_metrics(&mut self, now: std::time::Instant) -> bool {
+        let active = self.pulse_animation_active();
+        self.pulse_metrics.advance_if_due(now, active)
+    }
+
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(1000);
         self.selection_autoscroll_deadline
@@ -2000,6 +2048,10 @@ impl ClientShellState {
             .chain(self.popup_pending_deadline)
             .chain(self.endpoint_error_deadline)
             .chain(self.soundboard_pressed_until.into_iter().flatten())
+            .chain(
+                self.pulse_metrics
+                    .next_deadline(self.pulse_animation_active()),
+            )
             .chain(
                 self.pending_workspace_highlight
                     .as_ref()

@@ -176,7 +176,11 @@ fn restore_mode_bar(
 }
 
 impl ClientShellState {
-    fn compose_unavailable(&mut self, cols: u16, rows: u16) -> FrameData {
+    fn compose_unavailable(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> crate::client::frame_output::ComposedFrame {
         let layout = self.layout(cols, rows);
         let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
         buffer.set_style(
@@ -210,6 +214,7 @@ impl ClientShellState {
                 && self.endpoint_status(&self.active_endpoint_id)
                     == Some(ClientEndpointStatus::Online)
         });
+        let use_kitty_pulse_canvas = self.uses_kitty_pulse_canvas();
         let mut render_state = render::ShellRenderState {
             machine_diagnostics: &self.machine_diagnostics,
             endpoints: &self.endpoints,
@@ -222,6 +227,11 @@ impl ClientShellState {
             i9_metrics: &self.i9_metrics,
             i9_metrics_collapsed: self.i9_metrics_collapsed,
             i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+            pulse_metrics: &self.pulse_metrics,
+            pulse_collapsed: self.pulse_collapsed,
+            pulse_toggle_hovered: self.pulse_toggle_hovered,
+            hovered_pulse_range: self.hovered_pulse_range,
+            use_kitty_pulse_canvas,
             soundboard_collapsed: self.soundboard_collapsed,
             soundboard_toggle_hovered: self.soundboard_toggle_hovered,
             hovered_soundboard_button: self.hovered_soundboard_button,
@@ -312,7 +322,169 @@ impl ClientShellState {
                 &self.config.palette,
             );
         }
-        FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
+        let frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]);
+        let graphics = self.pulse_metrics.encode_hide();
+        crate::client::frame_output::ComposedFrame { frame, graphics }
+    }
+
+    pub(crate) fn compose_pulse_patch(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(
+        ClientComposedSurfacePatch,
+        crate::kitty_graphics::GraphicsOutput,
+    )> {
+        if self.last_composed_size != Some((cols, rows))
+            || self.mode != ClientShellMode::Terminal
+            || self.overlay.is_some()
+            || self.sidebar_collapsed
+            || self.pulse_collapsed
+            || self.mobile_layout_active()
+            || self.config_diagnostic.is_some()
+            || self.visible_endpoint_notice.is_some()
+            || self.visible_notification.is_some()
+            || self.copy_feedback.is_some()
+            || self.endpoint_error.is_some()
+            || self.snapshot.is_none()
+            || self.pending_pane_surface.is_some()
+            || self.compose_buffer.area != Rect::new(0, 0, cols, rows)
+            || self.endpoint_status(&self.active_endpoint_id) != Some(ClientEndpointStatus::Online)
+        {
+            return None;
+        }
+        let surface = self.pane_surface.as_ref()?;
+        if surface.popup.is_some() {
+            return None;
+        }
+        let layout = self.layout(cols, rows);
+        if layout.sidebar.is_empty() {
+            return None;
+        }
+        let sections = crate::ui::expanded_sidebar_sections_with_i9(
+            layout.sidebar,
+            self.sidebar_section_split,
+            self.agents_section_collapsed,
+            self.soundboard_collapsed,
+            self.pulse_collapsed,
+            self.i9_metrics.enabled,
+            self.i9_metrics_collapsed,
+        );
+        let pulse_area = sections.pulse_metrics;
+        let canvas_rect = super::pulse_metrics::pulse_canvas_rect(pulse_area, self.pulse_collapsed);
+        if canvas_rect.is_empty() {
+            return None;
+        }
+        let cursor = surface.frame.cursor.as_ref().and_then(|cursor| {
+            let copy_w = surface.frame.width.min(layout.pane_surface.width);
+            let copy_h = surface.frame.height.min(layout.pane_surface.height);
+            (cursor.x < copy_w && cursor.y < copy_h).then(|| crate::protocol::CursorState {
+                x: layout.pane_surface.x + cursor.x,
+                y: layout.pane_surface.y + cursor.y,
+                visible: cursor.visible,
+                shape: cursor.shape,
+            })
+        });
+        let width_usize = usize::from(cols);
+        let use_kitty = self.uses_kitty_pulse_canvas();
+        let mut patch_rows = Vec::new();
+        if use_kitty {
+            let text_rows = super::pulse_metrics::render_pulse_text_rows(
+                &mut self.compose_buffer,
+                pulse_area,
+                &self.pulse_metrics,
+                &self.config,
+                self.hovered_pulse_range,
+                sections.i9_metrics.is_empty(),
+                &mut self.hits,
+            );
+            for y in text_rows.into_iter().flatten() {
+                if self.hits.sidebar_toggle.width > 0
+                    && self.hits.sidebar_toggle.height > 0
+                    && self.hits.sidebar_toggle.y == y
+                    && self.hits.sidebar_toggle.intersects(pulse_area)
+                {
+                    render::put_text(
+                        &mut self.compose_buffer,
+                        self.hits.sidebar_toggle.x,
+                        self.hits.sidebar_toggle.y,
+                        self.hits.sidebar_toggle.width,
+                        "«",
+                        Style::default().fg(self.config.palette.overlay0),
+                    );
+                }
+                let start = usize::from(y) * width_usize + usize::from(pulse_area.x);
+                let end = start + usize::from(pulse_area.width);
+                let cells = self.compose_buffer.content[start..end]
+                    .iter()
+                    .map(crate::protocol::CellData::from_ratatui_cell)
+                    .collect();
+                patch_rows.push(crate::protocol::PaneSurfacePatchRow {
+                    x: pulse_area.x,
+                    y,
+                    cells,
+                });
+            }
+            let graphics = self.pulse_metrics.encode_kitty_output(
+                canvas_rect,
+                true,
+                self.graphics_cell_size,
+                &self.config.palette,
+            );
+            Some((
+                ClientComposedSurfacePatch {
+                    rows: patch_rows,
+                    cursor,
+                },
+                graphics,
+            ))
+        } else {
+            let bg_style = Style::default()
+                .fg(self.config.palette.text)
+                .bg(self.config.palette.sidebar_bg);
+            for y in pulse_area.y..pulse_area.bottom() {
+                let row_start = usize::from(y) * width_usize;
+                for x in pulse_area.x..pulse_area.right() {
+                    let cell = &mut self.compose_buffer.content[row_start + usize::from(x)];
+                    cell.reset();
+                    cell.set_style(bg_style);
+                }
+            }
+            super::pulse_metrics::render_pulse_section(
+                &mut self.compose_buffer,
+                pulse_area,
+                &self.pulse_metrics,
+                &self.config,
+                PulseRenderOptions {
+                    collapsed: self.pulse_collapsed,
+                    toggle_hovered: self.pulse_toggle_hovered,
+                    hovered_range: self.hovered_pulse_range,
+                    use_kitty_canvas: false,
+                    shares_bottom_row: sections.i9_metrics.is_empty(),
+                },
+                &mut self.hits,
+            );
+            for y in pulse_area.y..pulse_area.bottom() {
+                let start = usize::from(y) * width_usize + usize::from(pulse_area.x);
+                let end = start + usize::from(pulse_area.width);
+                let cells = self.compose_buffer.content[start..end]
+                    .iter()
+                    .map(crate::protocol::CellData::from_ratatui_cell)
+                    .collect();
+                patch_rows.push(crate::protocol::PaneSurfacePatchRow {
+                    x: pulse_area.x,
+                    y,
+                    cells,
+                });
+            }
+            Some((
+                ClientComposedSurfacePatch {
+                    rows: patch_rows,
+                    cursor,
+                },
+                crate::kitty_graphics::GraphicsOutput::default(),
+            ))
+        }
     }
 
     pub(crate) fn compose_i9_metrics_patch(
@@ -350,6 +522,7 @@ impl ClientShellState {
             self.sidebar_section_split,
             self.agents_section_collapsed,
             self.soundboard_collapsed,
+            self.pulse_collapsed,
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
         );
@@ -442,7 +615,7 @@ impl ClientShellState {
                 .as_ref()
                 .is_some_and(|target| self.navigation_target_valid(target));
         if self.snapshot.is_none() || self.pane_surface.is_none() {
-            return Some(self.compose_unavailable(cols, rows).into());
+            return Some(self.compose_unavailable(cols, rows));
         }
         // Do not compose a retained surface while waiting for its matching snapshot or
         // connection generation.
@@ -489,6 +662,7 @@ impl ClientShellState {
             let skip = covered_pane_surface_rect(target_area, &surface.frame, layout.pane_surface);
             reset_buffer_outside_rect(&mut self.compose_buffer, skip);
         }
+        let use_kitty_pulse_canvas = self.uses_kitty_pulse_canvas();
         let buffer = &mut self.compose_buffer;
         self.hits = render::render_shell(
             buffer,
@@ -507,6 +681,11 @@ impl ClientShellState {
                 i9_metrics: &self.i9_metrics,
                 i9_metrics_collapsed: self.i9_metrics_collapsed,
                 i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+                pulse_metrics: &self.pulse_metrics,
+                pulse_collapsed: self.pulse_collapsed,
+                pulse_toggle_hovered: self.pulse_toggle_hovered,
+                hovered_pulse_range: self.hovered_pulse_range,
+                use_kitty_pulse_canvas,
                 soundboard_collapsed: self.soundboard_collapsed,
                 soundboard_toggle_hovered: self.soundboard_toggle_hovered,
                 hovered_soundboard_button: self.hovered_soundboard_button,
@@ -1025,6 +1204,10 @@ impl ClientShellState {
             self.hits.popup = None;
         }
         let graphics = self.compose_graphics(layout, &occlusion);
+        let pulse_active =
+            self.pulse_animation_active() && !occlusion.intersects(self.hits.pulse_canvas);
+        self.pulse_metrics
+            .arm_if_needed(std::time::Instant::now(), pulse_active);
         Some(crate::client::frame_output::ComposedFrame { frame, graphics })
     }
 }

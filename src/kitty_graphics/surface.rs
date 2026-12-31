@@ -74,6 +74,10 @@ impl Occlusion {
         self.popup_start = self.regions.len();
     }
 
+    pub(crate) fn intersects(&self, rect: Rect) -> bool {
+        !rect.is_empty() && self.regions.iter().any(|region| region.intersects(rect))
+    }
+
     #[cfg(test)]
     fn covers(&self, placement: &SurfaceGraphicsPlacement, origin: (u16, u16)) -> bool {
         self.visible_pieces(placement, origin, 1) != Some(vec![GridPiece::whole(placement)])

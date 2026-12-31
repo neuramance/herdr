@@ -1013,3 +1013,159 @@ fn sidebar_soundboard_renders_buttons_tracks_hover_and_triggers_sounds() {
     state.compose(120, 40).expect("re-expanded sounds compose");
     assert!(state.hits.soundboard_buttons.iter().all(Option::is_some));
 }
+
+#[test]
+fn sidebar_pulse_section_renders_above_i9_switches_ranges_and_emits_kitty_graphics() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.enable_i9_metrics();
+    state.set_kitty_graphics_enabled(true);
+    state.set_graphics_cell_size(16, 28);
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+
+    let frame = state.compose(120, 64).expect("tall compose with pulse");
+    assert!(!state.hits.pulse_section_toggle.is_empty());
+    assert_eq!(state.hits.pulse_canvas.height, 4);
+    assert!(state.hits.pulse_canvas.bottom() < state.hits.i9_metrics_toggle.y);
+    assert!(state.hits.soundboard_section_toggle.y < state.hits.pulse_section_toggle.y);
+    assert!(!frame.graphics.is_empty());
+
+    let header_row: String = frame
+        .cells
+        .chunks(frame.width as usize)
+        .nth(state.hits.pulse_section_toggle.y as usize)
+        .unwrap()[..25]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(header_row.contains("▾ pulse"));
+    assert!(!header_row.contains('∿'));
+
+    let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    assert!(state.tick_pulse_metrics(now));
+    let (patch, patch_graphics) = state
+        .compose_pulse_patch(120, 64)
+        .expect("fast pulse patch");
+    assert!(!patch.rows.is_empty());
+    assert!(!patch_graphics.is_empty());
+
+    let toggle = state.hits.pulse_section_toggle;
+    let collapsed =
+        state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(state.pulse_collapsed);
+    assert_eq!(collapsed.ui_sound, Some(crate::sound::UiSound::Toggle));
+    let collapsed_frame = state.compose(120, 64).expect("collapsed pulse compose");
+    assert!(state.hits.pulse_canvas.is_empty());
+    let cleanup =
+        String::from_utf8_lossy(&collapsed_frame.graphics.into_inline_bytes()).into_owned();
+    assert!(cleanup.contains("a=d,d=I,i="));
+
+    let mut feed_cfg = Config::default();
+    feed_cfg.ui.pulse.feed_url = Some("http://127.0.0.1:3999/pulse".into());
+    let mut feed_state = ClientShellState::new(ClientShellConfig::from_config(&feed_cfg));
+    feed_state.enable_i9_metrics();
+    feed_state.set_kitty_graphics_enabled(true);
+    feed_state.set_graphics_cell_size(16, 28);
+    feed_state.set_snapshot(Box::new(snapshot()));
+    feed_state.set_pane_surface(surface());
+    let syncing = feed_state.compose(120, 64).expect("syncing feed compose");
+    assert!(!feed_state.pulse_animation_active());
+    let kpi_y = feed_state.hits.pulse_section_toggle.y + 1;
+    let sync_kpi: String = syncing
+        .cells
+        .chunks(syncing.width as usize)
+        .nth(kpi_y as usize)
+        .unwrap()[..25]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(sync_kpi.contains("sync..."));
+
+    let payload = super::super::pulse_metrics::PulseFeedPayload {
+        label: "bal".into(),
+        status: "live".into(),
+        updated_epoch: 100,
+        value: "$42.50".into(),
+        default_range: "Y".into(),
+        ranges: vec![
+            super::super::pulse_metrics::PulseFeedRange {
+                key: "M".into(),
+                ref_line: None,
+                points: vec![0.56, 0.56, 0.56, 0.56],
+                focus_index: Some(3),
+            },
+            super::super::pulse_metrics::PulseFeedRange {
+                key: "Y".into(),
+                ref_line: Some(0.4),
+                points: vec![0.9, 0.6, 0.4, 0.3],
+                focus_index: Some(3),
+            },
+            super::super::pulse_metrics::PulseFeedRange {
+                key: "YTD".into(),
+                ref_line: Some(0.5),
+                points: vec![0.8, 0.6, 0.5, 0.4],
+                focus_index: Some(3),
+            },
+        ],
+    };
+    assert!(feed_state
+        .apply_pulse_feed_update(super::super::PulseFeedUpdate::Snapshot(Box::new(payload))));
+    feed_state.sidebar_width = 18;
+    let live_frame = feed_state.compose(119, 83).expect("live feed compose");
+    assert_eq!(feed_state.hits.pulse_canvas.height, 4);
+    let kpi_y = feed_state.hits.pulse_section_toggle.y + 1;
+    let live_kpi: String = live_frame
+        .cells
+        .chunks(live_frame.width as usize)
+        .nth(kpi_y as usize)
+        .unwrap()[..18]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(live_kpi.contains("$42.50"));
+    assert!(!live_kpi.contains("pk"));
+
+    let footer_y = feed_state.hits.pulse_canvas.bottom();
+    let live_footer: String = live_frame
+        .cells
+        .chunks(live_frame.width as usize)
+        .nth(footer_y as usize)
+        .unwrap()[..18]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(live_footer.contains("M Y YTD"));
+    assert!(!live_footer.contains('$'));
+
+    let m_tab = feed_state.hits.pulse_range_tabs[0];
+    let ytd_tab = feed_state.hits.pulse_range_tabs[2];
+    assert!(!m_tab.is_empty());
+    assert!(!ytd_tab.is_empty());
+    assert_eq!(feed_state.pulse_metrics.active_range_index(), Some(1));
+    let click_m =
+        feed_state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: m_tab.x,
+            row: m_tab.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert_eq!(click_m.ui_sound, Some(crate::sound::UiSound::Navigation));
+    assert_eq!(feed_state.pulse_metrics.active_range_index(), Some(0));
+
+    let click_ytd =
+        feed_state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ytd_tab.x,
+            row: ytd_tab.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert_eq!(click_ytd.ui_sound, Some(crate::sound::UiSound::Navigation));
+    assert_eq!(feed_state.pulse_metrics.active_range_index(), Some(2));
+}

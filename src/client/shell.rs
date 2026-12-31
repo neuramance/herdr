@@ -32,6 +32,11 @@ mod notifications;
 mod overlay_input;
 mod preferences;
 pub(super) use preferences::flush_pending as flush_pending_preferences;
+mod pulse_metrics;
+pub(super) use pulse_metrics::{
+    spawn_pulse_feed_reader, PulseFeedControl, PulseFeedUpdate, PulseMetricsState,
+    PulseRenderOptions,
+};
 mod render;
 mod scroll;
 mod settings;

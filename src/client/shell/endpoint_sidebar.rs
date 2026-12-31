@@ -267,11 +267,13 @@ pub(super) fn render_expanded(
         state.sidebar_section_split,
         state.agents_section_collapsed,
         state.soundboard_collapsed,
+        state.pulse_collapsed,
         state.i9_metrics.enabled,
         state.i9_metrics_collapsed,
     );
     let workspace_area = sections.workspaces;
     let detail_area = sections.agents;
+    let pulse_area = sections.pulse_metrics;
     let i9_area = sections.i9_metrics;
     let soundboard_area = sections.soundboard;
     hits.sidebar_section_divider = if state.agents_section_collapsed || detail_area.height < 3 {
@@ -650,7 +652,21 @@ pub(super) fn render_expanded(
         state.soundboard_toggle_hovered,
         state.hovered_soundboard_button,
         state.soundboard_pressed,
-        i9_area.is_empty(),
+        pulse_area.is_empty() && i9_area.is_empty(),
+        hits,
+    );
+    super::pulse_metrics::render_pulse_section(
+        buffer,
+        pulse_area,
+        state.pulse_metrics,
+        config,
+        PulseRenderOptions {
+            collapsed: state.pulse_collapsed,
+            toggle_hovered: state.pulse_toggle_hovered,
+            hovered_range: state.hovered_pulse_range,
+            use_kitty_canvas: state.use_kitty_pulse_canvas,
+            shares_bottom_row: i9_area.is_empty(),
+        },
         hits,
     );
     super::i9_metrics::render_i9_metrics_section(

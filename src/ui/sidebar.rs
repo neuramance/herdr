@@ -51,6 +51,7 @@ fn sidebar_section_heights(total_height: u16, split_ratio: f32) -> (u16, u16) {
 pub(crate) struct ExpandedSidebarSections {
     pub(crate) workspaces: Rect,
     pub(crate) agents: Rect,
+    pub(crate) pulse_metrics: Rect,
     pub(crate) i9_metrics: Rect,
     pub(crate) soundboard: Rect,
 }
@@ -68,6 +69,17 @@ pub(crate) fn soundboard_sidebar_section_height(
         8
     } else {
         2
+    }
+}
+
+pub(crate) fn pulse_sidebar_section_height(total_height: u16, pulse_collapsed: bool) -> u16 {
+    if total_height < 44 {
+        return 0;
+    }
+    if pulse_collapsed {
+        2
+    } else {
+        8
     }
 }
 
@@ -99,6 +111,7 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     split_ratio: f32,
     agents_collapsed: bool,
     soundboard_collapsed: bool,
+    pulse_collapsed: bool,
     i9_enabled: bool,
     i9_collapsed: bool,
 ) -> ExpandedSidebarSections {
@@ -107,10 +120,12 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
         return ExpandedSidebarSections::default();
     }
     let soundboard_height = soundboard_sidebar_section_height(content.height, soundboard_collapsed);
+    let pulse_height = pulse_sidebar_section_height(content.height, pulse_collapsed);
     let i9_height = i9_sidebar_section_height(content.height, i9_enabled, i9_collapsed);
     let remaining_height = content
         .height
         .saturating_sub(i9_height)
+        .saturating_sub(pulse_height)
         .saturating_sub(soundboard_height);
     let (workspace_height, detail_height) = if agents_collapsed {
         if remaining_height < 4 {
@@ -134,15 +149,22 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
         content.width,
         soundboard_height,
     );
-    let i9_metrics = Rect::new(
+    let pulse_metrics = Rect::new(
         content.x,
         content.y + workspace_height + detail_height + soundboard_height,
+        content.width,
+        pulse_height,
+    );
+    let i9_metrics = Rect::new(
+        content.x,
+        content.y + workspace_height + detail_height + soundboard_height + pulse_height,
         content.width,
         i9_height,
     );
     ExpandedSidebarSections {
         workspaces,
         agents,
+        pulse_metrics,
         i9_metrics,
         soundboard,
     }

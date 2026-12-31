@@ -1477,6 +1477,18 @@
             "on",
             "off"
           ]
+        },
+        {
+          "key": "ui.pulse.feed_url",
+          "type": "string",
+          "default": "unset",
+          "description": "Optional loopback HTTP JSON feed URL (127.0.0.1, ::1, or localhost only) for page 1 of the sidebar pulse section."
+        },
+        {
+          "key": "ui.pulse.refresh_secs",
+          "type": "integer",
+          "default": "60",
+          "description": "Polling interval in seconds for ui.pulse.feed_url when the sidebar pulse section is visible (clamped to 5..3600)."
         }
       ]
     },

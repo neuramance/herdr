@@ -548,6 +548,7 @@ async fn run_client_loop(
         shell.set_host_reports_key_releases(config.host_escape_disambiguation_active);
         shell.set_host_erase_byte(crate::platform::terminal_erase_byte());
         shell.set_graphics_cell_size(initial_cell_width_px, initial_cell_height_px);
+        shell.set_kitty_graphics_enabled(config.kitty_graphics_enabled);
         shell.set_endpoint_catalog(&endpoint_catalog.ssh);
         shell.set_endpoint_methods_for(
             &endpoint::ClientEndpointId::Local,
@@ -599,6 +600,13 @@ async fn run_client_loop(
             event_tx.clone(),
             should_quit.clone(),
             shell.i9_metrics_visible(),
+        )
+    });
+    let pulse_feed_control = state.shell.as_ref().map(|shell| {
+        shell::spawn_pulse_feed_reader(
+            event_tx.clone(),
+            should_quit.clone(),
+            shell.pulse_feed_control(),
         )
     });
 
@@ -895,6 +903,9 @@ async fn run_client_loop(
                 if let Some(tx) = i9_metrics_control.as_ref() {
                     tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
                 }
+                if let Some(tx) = pulse_feed_control.as_ref() {
+                    tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
+                }
             }
             if supervisors.host_power_event(event, now) {
                 write_stream.resume_health(now);
@@ -904,6 +915,22 @@ async fn run_client_loop(
             let visible = shell.i9_metrics_visible();
             if tx.borrow().visible != visible {
                 tx.send_modify(|ctrl| ctrl.visible = visible);
+            }
+        }
+        if let (Some(tx), Some(shell)) = (pulse_feed_control.as_ref(), state.shell.as_ref()) {
+            let desired = shell.pulse_feed_control();
+            let needs_update = {
+                let current = tx.borrow();
+                current.visible != desired.visible
+                    || current.url != desired.url
+                    || current.refresh_secs != desired.refresh_secs
+            };
+            if needs_update {
+                tx.send_modify(|ctrl| {
+                    ctrl.visible = desired.visible;
+                    ctrl.url = desired.url;
+                    ctrl.refresh_secs = desired.refresh_secs;
+                });
             }
         }
         if let Some(shell) = state.shell.as_mut() {
@@ -1007,9 +1034,68 @@ async fn run_client_loop(
                     if let Some(tx) = i9_metrics_control.as_ref() {
                         tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
                     }
+                    if let Some(tx) = pulse_feed_control.as_ref() {
+                        tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
+                    }
                 }
                 if supervisors.host_power_event(event, now) {
                     write_stream.resume_health(now);
+                }
+            }
+            ClientLoopEvent::PulseFeed(update) => {
+                let mut changed = state
+                    .shell
+                    .as_mut()
+                    .is_some_and(|shell| shell.apply_pulse_feed_update(update));
+                while let Ok(next) = event_rx.try_recv() {
+                    match next {
+                        ClientLoopEvent::PulseFeed(more) => {
+                            changed |= state
+                                .shell
+                                .as_mut()
+                                .is_some_and(|shell| shell.apply_pulse_feed_update(more));
+                        }
+                        other => {
+                            deferred_event = Some(other);
+                            break;
+                        }
+                    }
+                }
+                if changed {
+                    let patched = state
+                        .shell
+                        .as_mut()
+                        .and_then(|shell| {
+                            shell.compose_pulse_patch(state.reported_size.0, state.reported_size.1)
+                        })
+                        .is_some_and(|(patch, graphics)| {
+                            state
+                                .present_surface_patch_with_graphics(patch, graphics)
+                                .unwrap_or(false)
+                        });
+                    if !patched {
+                        let frame = state.shell.as_mut().and_then(|shell| {
+                            shell.compose(state.reported_size.0, state.reported_size.1)
+                        });
+                        if frame.is_some() {
+                            let outcome = shell::ClientShellInput {
+                                repaint: true,
+                                ..shell::ClientShellInput::default()
+                            };
+                            if finish_client_shell_input(
+                                &mut state,
+                                outcome,
+                                frame,
+                                &mut write_stream,
+                                &mut pending_activation,
+                                &mut endpoint_commands,
+                                &mut prefix_input_source,
+                                &mut scheduled_activation,
+                            )? {
+                                return Ok(ClientLoopExit::Quit);
+                            }
+                        }
+                    }
                 }
             }
             ClientLoopEvent::I9Metrics(update) => {
@@ -2642,7 +2728,7 @@ async fn run_client_loop(
                             write_stream.accepts(&expired.endpoint_id, expired.generation)
                         })
                         .collect::<Vec<_>>();
-                    let (effects, outcome) = {
+                    let (effects, outcome, pulse_ticked) = {
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let mut outcome = shell.tick_selection_autoscroll(now);
                         for expired in expired_endpoints {
@@ -2664,7 +2750,8 @@ async fn run_client_loop(
                             | shell.tick_workspace_highlight(now)
                             | shell.tick_endpoint_error(now)
                             | shell.tick_soundboard_press(now);
-                        (effects, outcome)
+                        let pulse_ticked = shell.tick_pulse_metrics(now);
+                        (effects, outcome, pulse_ticked)
                     };
                     handle_shell_notification_effects(
                         effects,
@@ -2672,8 +2759,32 @@ async fn run_client_loop(
                         #[cfg(windows)]
                         &event_tx,
                     );
-                    let frame = outcome
-                        .repaint
+                    if pulse_ticked && !outcome.repaint && outcome.actions.is_empty() {
+                        let patched = state
+                            .shell
+                            .as_mut()
+                            .and_then(|shell| {
+                                shell.compose_pulse_patch(
+                                    state.reported_size.0,
+                                    state.reported_size.1,
+                                )
+                            })
+                            .is_some_and(|(patch, graphics)| {
+                                state
+                                    .present_surface_patch_with_graphics(patch, graphics)
+                                    .unwrap_or(false)
+                            });
+                        if !patched {
+                            let frame = state.shell.as_mut().and_then(|shell| {
+                                shell.compose(state.reported_size.0, state.reported_size.1)
+                            });
+                            if let Some(frame) = frame {
+                                state.present_frame(frame);
+                            }
+                        }
+                        continue;
+                    }
+                    let frame = (outcome.repaint || pulse_ticked)
                         .then(|| {
                             state.shell.as_mut().and_then(|shell| {
                                 shell.compose(state.reported_size.0, state.reported_size.1)

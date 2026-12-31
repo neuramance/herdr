@@ -1014,6 +1014,23 @@ pub struct UiConfig {
     pub toast: ToastConfig,
     /// Play sounds when agents change state in background workspaces.
     pub sound: SoundConfig,
+    pub pulse: PulseConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PulseConfig {
+    pub feed_url: Option<String>,
+    pub refresh_secs: u64,
+}
+
+impl Default for PulseConfig {
+    fn default() -> Self {
+        Self {
+            feed_url: None,
+            refresh_secs: 60,
+        }
+    }
 }
 
 /// Cursor shape (DECSCUSR) used for the forced IME anchor.
@@ -1244,6 +1261,7 @@ impl Default for UiConfig {
             accent: "cyan".into(),
             toast: ToastConfig::default(),
             sound: SoundConfig::default(),
+            pulse: PulseConfig::default(),
         }
     }
 }

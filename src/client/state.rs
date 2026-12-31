@@ -326,6 +326,17 @@ impl ClientState {
         &mut self,
         patch: shell::ClientComposedSurfacePatch,
     ) -> io::Result<bool> {
+        self.present_surface_patch_with_graphics(
+            patch,
+            crate::kitty_graphics::GraphicsOutput::default(),
+        )
+    }
+
+    pub(super) fn present_surface_patch_with_graphics(
+        &mut self,
+        patch: shell::ClientComposedSurfacePatch,
+        graphics: crate::kitty_graphics::GraphicsOutput,
+    ) -> io::Result<bool> {
         if self.presentation_frozen
             || self.repaint_pending
             || (self.kitty_graphics_enabled && !self.pending_native_cleanup.is_empty())
@@ -362,10 +373,14 @@ impl ClientState {
         };
         crate::render_prof::duration_since("client_surface_patch.encode", encode_started);
         let write_started = crate::render_prof::timer();
-        if !encoded.bytes.is_empty() {
+        if !encoded.bytes.is_empty() || (self.kitty_graphics_enabled && !graphics.is_empty()) {
             let mut stdout = io::stdout();
-            stdout.write_all(&encoded.bytes)?;
-            stdout.flush()?;
+            let frame_bytes: &[u8] = if encoded.bytes.is_empty() {
+                b"\x1b[?2026h\x1b[?2026l"
+            } else {
+                &encoded.bytes
+            };
+            self.write_composed_output(&mut stdout, frame_bytes, graphics)?;
         }
         crate::render_prof::duration_since("client_surface_patch.write", write_started);
         let committed = self.blit_encoder.commit_patch(&rows, patch.cursor, encoded);

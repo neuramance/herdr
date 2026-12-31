@@ -90,6 +90,7 @@ impl ClientShellState {
             tab_bar_all_machines: self.tab_bar_all_machines.then_some(true),
             agents_section_collapsed: self.agents_section_collapsed.then_some(true),
             soundboard_collapsed: self.soundboard_collapsed.then_some(true),
+            pulse_collapsed: self.pulse_collapsed.then_some(true),
             i9_metrics_collapsed: self.i9_metrics_collapsed.then_some(true),
             collapsed_groups,
             remote_collapsed_groups,
@@ -109,6 +110,8 @@ impl ClientShellState {
                     &loaded.diagnostics,
                     &loaded.invalid_sections,
                 );
+                self.pulse_metrics
+                    .set_feed_configured(self.config.pulse_feed_url.is_some());
                 self.refresh_host_palette();
                 if !self.sidebar_width_manual {
                     self.sidebar_width = self.config.sidebar_width;
@@ -160,6 +163,8 @@ impl ClientShellConfig {
             status_indicators: config.ui.status_indicators,
             blocked_status_icon: config.ui.blocked_status_icon.clone(),
             sound_enabled: config.ui.sound.enabled,
+            pulse_feed_url: config.ui.pulse.feed_url.clone(),
+            pulse_refresh_secs: config.ui.pulse.refresh_secs,
             toast_delivery: config.ui.toast.delivery,
             toast_delay_seconds: config.ui.toast.delay_seconds,
             toast_position: config.ui.toast.herdr.position,
@@ -394,6 +399,8 @@ impl ClientShellConfig {
                 self.status_indicators = ui.status_indicators;
                 self.blocked_status_icon = ui.blocked_status_icon.clone();
                 self.sound_enabled = ui.sound.enabled;
+                self.pulse_feed_url = ui.pulse.feed_url.clone();
+                self.pulse_refresh_secs = ui.pulse.refresh_secs;
                 self.toast_delivery = ui.toast.delivery;
                 self.toast_delay_seconds = ui.toast.delay_seconds;
                 self.toast_position = ui.toast.herdr.position;

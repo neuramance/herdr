@@ -33,9 +33,12 @@ impl ClientShellState {
         );
         let soundboard_height =
             crate::ui::soundboard_sidebar_section_height(divider.height, self.soundboard_collapsed);
+        let pulse_height =
+            crate::ui::pulse_sidebar_section_height(divider.height, self.pulse_collapsed);
         let available = divider
             .height
             .saturating_sub(i9_height)
+            .saturating_sub(pulse_height)
             .saturating_sub(soundboard_height);
         if available == 0 {
             return;
@@ -749,6 +752,28 @@ impl ClientShellState {
             if self.soundboard_toggle_hovered != soundboard_toggle_hovered {
                 self.soundboard_toggle_hovered = soundboard_toggle_hovered;
                 outcome.prewarm_sound |= soundboard_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let pulse_toggle_hovered =
+                interactive && super::contains(self.hits.pulse_section_toggle, point);
+            if self.pulse_toggle_hovered != pulse_toggle_hovered {
+                self.pulse_toggle_hovered = pulse_toggle_hovered;
+                outcome.prewarm_sound |= pulse_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let hovered_pulse_range = interactive
+                .then(|| {
+                    self.hits
+                        .pulse_range_tabs
+                        .iter()
+                        .position(|rect| super::contains(*rect, point))
+                })
+                .flatten();
+            if self.hovered_pulse_range != hovered_pulse_range {
+                if self.hovered_pulse_range.is_none() && hovered_pulse_range.is_some() {
+                    outcome.prewarm_sound = true;
+                }
+                self.hovered_pulse_range = hovered_pulse_range;
                 outcome.repaint = true;
             }
             let hovered_soundboard = interactive
@@ -2226,6 +2251,27 @@ impl ClientShellState {
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(130));
                     outcome.soundboard_sound = Some(sound);
                     outcome.repaint = true;
+                    return;
+                }
+                if super::contains(self.hits.pulse_section_toggle, point) {
+                    self.pulse_collapsed = !self.pulse_collapsed;
+                    self.pulse_toggle_hovered = false;
+                    self.hovered_pulse_range = None;
+                    self.persist_chrome_preferences(outcome);
+                    outcome.ui_sound = Some(crate::sound::UiSound::Toggle);
+                    outcome.repaint = true;
+                    return;
+                }
+                if let Some(range_idx) = self
+                    .hits
+                    .pulse_range_tabs
+                    .iter()
+                    .position(|rect| super::contains(*rect, point))
+                {
+                    if self.pulse_metrics.select_range(range_idx) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+                        outcome.repaint = true;
+                    }
                     return;
                 }
                 if super::contains(self.hits.i9_metrics_toggle, point) {
