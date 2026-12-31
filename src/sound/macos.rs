@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tracing::warn;
 
-use super::{Sound, UiSound};
+use super::{Sound, SoundboardSound, UiSound};
 
 const SAMPLE_RATE: f64 = 48_000.0;
 const CHANNELS: u32 = 2;
@@ -72,14 +72,20 @@ enum BuiltinSound {
     UiButton,
     Done,
     Request,
+    DivineOrb,
+    CrystalTap,
+    TradeWoop,
 }
 
 impl BuiltinSound {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 7] = [
         Self::UiNavigation,
         Self::UiButton,
         Self::Done,
         Self::Request,
+        Self::DivineOrb,
+        Self::CrystalTap,
+        Self::TradeWoop,
     ];
 
     fn from_ui(sound: UiSound) -> Self {
@@ -96,12 +102,25 @@ impl BuiltinSound {
         }
     }
 
+    fn from_soundboard(sound: SoundboardSound) -> Self {
+        match sound {
+            SoundboardSound::DivineOrb => Self::DivineOrb,
+            SoundboardSound::CrystalTap => Self::CrystalTap,
+            SoundboardSound::TradeWoop => Self::TradeWoop,
+            SoundboardSound::CrystalResonance => Self::UiNavigation,
+            SoundboardSound::CrystalChord => Self::UiButton,
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::UiNavigation => 0,
             Self::UiButton => 1,
             Self::Done => 2,
             Self::Request => 3,
+            Self::DivineOrb => 4,
+            Self::CrystalTap => 5,
+            Self::TradeWoop => 6,
         }
     }
 
@@ -111,6 +130,9 @@ impl BuiltinSound {
             Self::UiButton => UiSound::Button.bytes(),
             Self::Done => super::SOUND_DONE,
             Self::Request => super::SOUND_REQUEST,
+            Self::DivineOrb => SoundboardSound::DivineOrb.bytes(),
+            Self::CrystalTap => SoundboardSound::CrystalTap.bytes(),
+            Self::TradeWoop => SoundboardSound::TradeWoop.bytes(),
         }
     }
 }
@@ -785,7 +807,7 @@ enum WorkerCommand {
 
 struct SoundWorker {
     output: Option<OutputUnit>,
-    builtin_pcm: [Option<Arc<Vec<f32>>>; 4],
+    builtin_pcm: [Option<Arc<Vec<f32>>>; 7],
     custom_cache: Vec<CachedCustomEntry>,
 }
 
@@ -1046,6 +1068,15 @@ pub(super) fn play_ui_sound(sound: UiSound, custom_path: Option<PathBuf>) {
     });
 }
 
+pub(super) fn play_soundboard(sound: SoundboardSound) {
+    let _ = worker_sender().try_send(WorkerCommand::Play {
+        builtin: BuiltinSound::from_soundboard(sound),
+        custom_path: None,
+        triggered_at: Instant::now(),
+        drop_if_stale: false,
+    });
+}
+
 pub(super) fn play_notification(sound: Sound, custom_path: Option<PathBuf>) {
     let _ = worker_sender().try_send(WorkerCommand::Play {
         builtin: BuiltinSound::from_notification(sound),
@@ -1075,6 +1106,15 @@ mod tests {
     fn decodes_embedded_ui_click_mp3() {
         for sound in [UiSound::Navigation, UiSound::Button] {
             let pcm = decode_mp3_bytes(sound.bytes()).expect("embedded ui sound mp3 decodes");
+            assert!(pcm.len() > 48_000);
+            assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
+        }
+    }
+
+    #[test]
+    fn decodes_embedded_soundboard_mp3s() {
+        for sound in SoundboardSound::ALL {
+            let pcm = decode_mp3_bytes(sound.bytes()).expect("embedded soundboard mp3 decodes");
             assert!(pcm.len() > 48_000);
             assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
         }

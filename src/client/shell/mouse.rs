@@ -31,7 +31,11 @@ impl ClientShellState {
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
         );
-        let available = divider.height.saturating_sub(i9_height);
+        let soundboard_height = crate::ui::soundboard_sidebar_section_height(divider.height);
+        let available = divider
+            .height
+            .saturating_sub(i9_height)
+            .saturating_sub(soundboard_height);
         if available == 0 {
             return;
         }
@@ -734,6 +738,18 @@ impl ClientShellState {
                 interactive && super::contains(self.hits.i9_metrics_toggle, point);
             if self.i9_metrics_toggle_hovered != i9_toggle_hovered {
                 self.i9_metrics_toggle_hovered = i9_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let hovered_soundboard = interactive
+                .then(|| {
+                    self.hits
+                        .soundboard_buttons
+                        .iter()
+                        .position(|slot| slot.is_some_and(|(rect, _)| super::contains(rect, point)))
+                })
+                .flatten();
+            if self.hovered_soundboard_button != hovered_soundboard {
+                self.hovered_soundboard_button = hovered_soundboard;
                 outcome.repaint = true;
             }
             self.update_copy_button_hover(point, outcome);
@@ -2138,6 +2154,13 @@ impl ClientShellState {
                             }
                         }
                     }
+                    return;
+                }
+                if let Some(sound) = self.hits.soundboard_buttons.iter().find_map(|slot| {
+                    let (rect, sound) = (*slot)?;
+                    super::contains(rect, point).then_some(sound)
+                }) {
+                    outcome.soundboard_sound = Some(sound);
                     return;
                 }
                 if super::contains(self.hits.i9_metrics_toggle, point) {

@@ -770,3 +770,59 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
     );
     assert_eq!(single_next.ui_sound, None);
 }
+
+#[test]
+fn sidebar_soundboard_renders_buttons_tracks_hover_and_triggers_sounds() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.enable_i9_metrics();
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let frame = state.compose(120, 30).expect("initial compose");
+
+    let first_button_y = state.hits.soundboard_buttons[0]
+        .expect("soundboard hit")
+        .0
+        .y;
+    assert_eq!(first_button_y + 2, state.hits.i9_metrics_toggle.y);
+    assert!(state.hits.agent_body.bottom() < first_button_y);
+    let soundboard_row: String = frame
+        .cells
+        .chunks(frame.width as usize)
+        .nth(first_button_y as usize)
+        .unwrap()[..25]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(soundboard_row.contains("orb tap woop res chd"));
+
+    for (index, expected) in crate::sound::SoundboardSound::ALL.into_iter().enumerate() {
+        let (rect, sound) = state.hits.soundboard_buttons[index].expect("soundboard hit");
+        assert_eq!(sound, expected);
+        assert_eq!(rect.height, 1);
+        assert_eq!(rect.y, first_button_y);
+
+        let hovered =
+            state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::empty(),
+            })]);
+        assert_eq!(state.hovered_soundboard_button, Some(index));
+        assert!(hovered.repaint);
+
+        let clicked =
+            state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::empty(),
+            })]);
+        assert_eq!(clicked.soundboard_sound, Some(expected));
+        assert_eq!(clicked.ui_sound, None);
+        assert!(!clicked.repaint);
+        assert!(!state.sidebar_collapsed);
+    }
+}

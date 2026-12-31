@@ -238,13 +238,17 @@ pub(crate) fn render_sidebar(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, detail_area, i9_area) = crate::ui::expanded_sidebar_sections_with_i9(
+    let sections = crate::ui::expanded_sidebar_sections_with_i9(
         area,
         state.sidebar_section_split,
         state.agents_section_collapsed,
         state.i9_metrics.enabled,
         state.i9_metrics_collapsed,
     );
+    let workspace_area = sections.workspaces;
+    let detail_area = sections.agents;
+    let i9_area = sections.i9_metrics;
+    let soundboard_area = sections.soundboard;
     hits.sidebar_section_divider = if state.agents_section_collapsed || detail_area.height < 3 {
         Rect::default()
     } else {
@@ -485,6 +489,14 @@ pub(crate) fn render_sidebar(
         state.agent_scroll,
         hits,
     );
+    render_soundboard_section(
+        buffer,
+        soundboard_area,
+        config,
+        state.hovered_soundboard_button,
+        i9_area.is_empty(),
+        hits,
+    );
     super::super::i9_metrics::render_i9_metrics_section(
         buffer,
         i9_area,
@@ -509,6 +521,81 @@ pub(crate) fn render_sidebar(
         "«",
         Style::default().fg(palette.overlay0),
     );
+}
+
+pub(in crate::client::shell) fn render_soundboard_section(
+    buffer: &mut Buffer,
+    area: Rect,
+    config: &ClientShellConfig,
+    hovered_button: Option<usize>,
+    shares_bottom_row: bool,
+    hits: &mut ShellHitMap,
+) {
+    hits.soundboard_buttons = [None; 5];
+    if area.height < 2 || area.width < 12 {
+        return;
+    }
+    let palette = &config.palette;
+    const RULE_CHUNK: &str = "────────────────────────────────────────────────────────────────";
+    let mut rx = area.x;
+    let mut remaining = area.width;
+    let rule_style = Style::default().fg(palette.surface_dim);
+    while remaining > 0 {
+        let step = remaining.min(64);
+        put_text(buffer, rx, area.y, step, RULE_CHUNK, rule_style);
+        rx = rx.saturating_add(step);
+        remaining = remaining.saturating_sub(step);
+    }
+
+    let usable = if shares_bottom_row {
+        area.width.saturating_sub(2)
+    } else {
+        area.width
+    };
+    let labels: [&str; 5] = if usable >= 31 {
+        [" orb ", " tap ", " woop ", " res ", " chd "]
+    } else if usable >= 21 {
+        ["orb", "tap", "woop", "res", "chd"]
+    } else if usable >= 10 {
+        ["1", "2", "3", "4", "5"]
+    } else {
+        return;
+    };
+
+    let row_y = area.y + 1;
+    let max_x = area.x.saturating_add(usable);
+    let mut x = area.x.saturating_add(1);
+    for (index, (&sound, &label)) in crate::sound::SoundboardSound::ALL
+        .iter()
+        .zip(labels.iter())
+        .enumerate()
+    {
+        let width = display_width(label);
+        if x.saturating_add(width) > max_x {
+            break;
+        }
+        let hovered = hovered_button == Some(index) && config.mouse_capture;
+        let accent_fg = match sound {
+            crate::sound::SoundboardSound::DivineOrb => palette.yellow,
+            crate::sound::SoundboardSound::CrystalTap => palette.blue,
+            crate::sound::SoundboardSound::TradeWoop => palette.green,
+            crate::sound::SoundboardSound::CrystalResonance => palette.subtext0,
+            crate::sound::SoundboardSound::CrystalChord => palette.text,
+        };
+        let style = if hovered {
+            Style::default()
+                .fg(palette.accent_foreground())
+                .bg(palette.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(accent_fg).bg(palette.surface0)
+        };
+        put_text(buffer, x, row_y, width, label, style);
+        if config.mouse_capture {
+            hits.soundboard_buttons[index] = Some((Rect::new(x, row_y, width, 1), sound));
+        }
+        x = x.saturating_add(width).saturating_add(1);
+    }
 }
 
 pub(crate) fn workspace_entries(

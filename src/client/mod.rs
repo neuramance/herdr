@@ -1171,6 +1171,9 @@ async fn run_client_loop(
                                 crate::sound::play_ui_sound(sound, sound_config);
                             }
                         }
+                        if let Some(sound) = outcome.soundboard_sound.take() {
+                            crate::sound::play_soundboard(sound);
+                        }
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
@@ -1371,6 +1374,9 @@ async fn run_client_loop(
                                 crate::sound::play_ui_sound(sound, sound_config);
                             }
                         }
+                        if let Some(sound) = outcome.soundboard_sound.take() {
+                            crate::sound::play_soundboard(sound);
+                        }
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
@@ -1490,6 +1496,9 @@ async fn run_client_loop(
                             if sound_config.ui_enabled {
                                 crate::sound::play_ui_sound(sound, sound_config);
                             }
+                        }
+                        if let Some(sound) = outcome.soundboard_sound.take() {
+                            crate::sound::play_soundboard(sound);
                         }
                         let frame = outcome
                             .repaint
@@ -2263,6 +2272,9 @@ async fn run_client_loop(
                                     if sound_config.ui_enabled {
                                         crate::sound::play_ui_sound(sound, sound_config);
                                     }
+                                }
+                                if let Some(sound) = outcome.soundboard_sound.take() {
+                                    crate::sound::play_soundboard(sound);
                                 }
                                 let frame = outcome
                                     .repaint

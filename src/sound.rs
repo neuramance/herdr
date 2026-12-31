@@ -51,6 +51,49 @@ pub(crate) static SOUND_DONE: &[u8] = include_bytes!("../assets/sounds/done.mp3"
 pub(crate) static SOUND_REQUEST: &[u8] = include_bytes!("../assets/sounds/request.mp3");
 static SOUND_UI_CLICK: &[u8] = include_bytes!("../assets/sounds/ui_click.mp3");
 static SOUND_UI_BUTTON: &[u8] = include_bytes!("../assets/sounds/ui_button.mp3");
+static SOUND_DIVINE_ORB: &[u8] = include_bytes!("../assets/sounds/divine_orb.mp3");
+static SOUND_CRYSTAL_TAP: &[u8] = include_bytes!("../assets/sounds/crystal_tap.mp3");
+static SOUND_TRADE_WOOP: &[u8] = include_bytes!("../assets/sounds/trade_woop.mp3");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundboardSound {
+    DivineOrb,
+    CrystalTap,
+    TradeWoop,
+    CrystalResonance,
+    CrystalChord,
+}
+
+impl SoundboardSound {
+    pub const ALL: [Self; 5] = [
+        Self::DivineOrb,
+        Self::CrystalTap,
+        Self::TradeWoop,
+        Self::CrystalResonance,
+        Self::CrystalChord,
+    ];
+
+    pub(crate) fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::DivineOrb => SOUND_DIVINE_ORB,
+            Self::CrystalTap => SOUND_CRYSTAL_TAP,
+            Self::TradeWoop => SOUND_TRADE_WOOP,
+            Self::CrystalResonance => SOUND_UI_CLICK,
+            Self::CrystalChord => SOUND_UI_BUTTON,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn cache_slot(self) -> usize {
+        match self {
+            Self::CrystalResonance => 0,
+            Self::CrystalChord => 1,
+            Self::DivineOrb => 2,
+            Self::CrystalTap => 3,
+            Self::TradeWoop => 4,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiSound {
@@ -147,7 +190,21 @@ pub fn play_ui_sound(sound: UiSound, config: &crate::config::SoundConfig) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = ui_click_worker().try_send((sound, custom_path));
+        let _ = ui_click_worker().try_send((sound.index(), sound.bytes(), custom_path));
+    }
+}
+
+pub fn play_soundboard(sound: SoundboardSound) {
+    if sound_playback_disabled_by_env() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::play_soundboard(sound);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ui_click_worker().try_send((sound.cache_slot(), sound.bytes(), None));
     }
 }
 
@@ -185,22 +242,20 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cached_ui_sound_path(sound: UiSound) -> Result<PathBuf, String> {
-    static CACHED: OnceLock<Mutex<[Option<PathBuf>; 2]>> = OnceLock::new();
-    let cache = CACHED.get_or_init(|| Mutex::new([None, None]));
+fn cached_sound_path(slot_index: usize, data: &'static [u8]) -> Result<PathBuf, String> {
+    static CACHED: OnceLock<Mutex<[Option<PathBuf>; 5]>> = OnceLock::new();
+    let cache = CACHED.get_or_init(|| Mutex::new(std::array::from_fn(|_| None)));
     let mut guard = cache
         .lock()
         .map_err(|_| "ui sound cache mutex poisoned".to_owned())?;
-    let data = sound.bytes();
-    let slot = &mut guard[sound.index()];
+    let slot = &mut guard[slot_index];
     if let Some(path) = slot.as_ref() {
         if path.is_file() {
             return Ok(path.clone());
         }
     }
     let path = std::env::temp_dir().join(format!(
-        "herdr-ui-{}-{}-{:016x}.mp3",
-        sound.index(),
+        "herdr-ui-{slot_index}-{}-{:016x}.mp3",
         data.len(),
         fnv1a_64(data)
     ));
@@ -264,10 +319,13 @@ fn notification_worker() -> &'static SyncSender<(Sound, Option<PathBuf>)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ui_click_worker() -> &'static SyncSender<(UiSound, Option<PathBuf>)> {
-    static SENDER: OnceLock<SyncSender<(UiSound, Option<PathBuf>)>> = OnceLock::new();
+type UiSoundRequest = (usize, &'static [u8], Option<PathBuf>);
+
+#[cfg(not(target_os = "macos"))]
+fn ui_click_worker() -> &'static SyncSender<UiSoundRequest> {
+    static SENDER: OnceLock<SyncSender<UiSoundRequest>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<(UiSound, Option<PathBuf>)>(2);
+        let (tx, rx) = mpsc::sync_channel::<UiSoundRequest>(4);
         if let Err(err) = std::thread::Builder::new()
             .name("nerdr-ui-sound".into())
             .spawn(move || {
@@ -275,7 +333,7 @@ fn ui_click_worker() -> &'static SyncSender<(UiSound, Option<PathBuf>)> {
                     while let Ok(newer) = rx.try_recv() {
                         pending = newer;
                     }
-                    let (sound, custom_path) = pending;
+                    let (slot_index, data, custom_path) = pending;
                     if let Some(path) = custom_path {
                         match play_file(&path) {
                             Ok(()) => continue,
@@ -284,7 +342,7 @@ fn ui_click_worker() -> &'static SyncSender<(UiSound, Option<PathBuf>)> {
                             }
                         }
                     }
-                    match cached_ui_sound_path(sound).and_then(|path| play_file(&path)) {
+                    match cached_sound_path(slot_index, data).and_then(|path| play_file(&path)) {
                         Ok(()) => {}
                         Err(err) => {
                             if !err.is_empty() {
@@ -678,6 +736,18 @@ mod tests {
             assert!(bytes.starts_with(b"ID3") || (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0));
         }
         assert_ne!(UiSound::Navigation.bytes(), UiSound::Button.bytes());
+    }
+
+    #[test]
+    fn soundboard_sound_assets_are_distinct_embedded_mp3s() {
+        for (i, sound) in SoundboardSound::ALL.iter().enumerate() {
+            let bytes = sound.bytes();
+            assert!(bytes.len() > 16_384);
+            assert!(bytes.starts_with(b"ID3") || (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0));
+            for other in &SoundboardSound::ALL[i + 1..] {
+                assert_ne!(bytes, other.bytes());
+            }
+        }
     }
 
     #[test]

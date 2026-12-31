@@ -756,6 +756,9 @@ pub(super) fn finish_client_shell_input(
             crate::sound::play_ui_sound(sound, &state.sound_config);
         }
     }
+    if let Some(sound) = outcome.soundboard_sound {
+        crate::sound::play_soundboard(sound);
+    }
     if outcome.reload_local_config {
         let mut mouse_capture = state.shell_mouse_capture_preference;
         reload_local_client_config(

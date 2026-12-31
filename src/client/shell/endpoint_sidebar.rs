@@ -262,13 +262,17 @@ pub(super) fn render_expanded(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, detail_area, i9_area) = crate::ui::expanded_sidebar_sections_with_i9(
+    let sections = crate::ui::expanded_sidebar_sections_with_i9(
         area,
         state.sidebar_section_split,
         state.agents_section_collapsed,
         state.i9_metrics.enabled,
         state.i9_metrics_collapsed,
     );
+    let workspace_area = sections.workspaces;
+    let detail_area = sections.agents;
+    let i9_area = sections.i9_metrics;
+    let soundboard_area = sections.soundboard;
     hits.sidebar_section_divider = if state.agents_section_collapsed || detail_area.height < 3 {
         Rect::default()
     } else {
@@ -635,6 +639,14 @@ pub(super) fn render_expanded(
         state.agents_section_collapsed,
         state.agents_section_toggle_hovered,
         state.agent_scroll,
+        hits,
+    );
+    super::sidebar::render_soundboard_section(
+        buffer,
+        soundboard_area,
+        config,
+        state.hovered_soundboard_button,
+        i9_area.is_empty(),
         hits,
     );
     super::i9_metrics::render_i9_metrics_section(

@@ -245,6 +245,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) i9_metrics: &'a I9MetricsState,
     pub(super) i9_metrics_collapsed: bool,
     pub(super) i9_metrics_toggle_hovered: bool,
+    pub(super) hovered_soundboard_button: Option<usize>,
     pub(super) collapsed_endpoints: &'a HashSet<ClientEndpointId>,
     pub(super) collapsed_groups: &'a HashSet<String>,
     pub(super) remote_collapsed_groups: &'a HashMap<ClientEndpointId, HashSet<String>>,
@@ -340,6 +341,7 @@ pub(super) fn render_shell(
         hits.agent_sort_toggle = Rect::default();
         hits.agents_section_toggle = Rect::default();
         hits.i9_metrics_toggle = Rect::default();
+        hits.soundboard_buttons = [None; 5];
         hits.tab_bar_scope_toggle = Rect::default();
         hits.new_workspace = Rect::default();
         hits.machines.clear();

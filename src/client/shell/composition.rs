@@ -222,6 +222,7 @@ impl ClientShellState {
             i9_metrics: &self.i9_metrics,
             i9_metrics_collapsed: self.i9_metrics_collapsed,
             i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+            hovered_soundboard_button: self.hovered_soundboard_button,
             collapsed_endpoints: &self.collapsed_endpoints,
             collapsed_groups: &self.collapsed_groups,
             remote_collapsed_groups: &self.remote_collapsed_groups,
@@ -341,13 +342,14 @@ impl ClientShellState {
         if layout.sidebar.is_empty() {
             return None;
         }
-        let (_, _, i9_area) = crate::ui::expanded_sidebar_sections_with_i9(
+        let sections = crate::ui::expanded_sidebar_sections_with_i9(
             layout.sidebar,
             self.sidebar_section_split,
             self.agents_section_collapsed,
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
         );
+        let i9_area = sections.i9_metrics;
         let cursor = surface.frame.cursor.as_ref().and_then(|cursor| {
             let copy_w = surface.frame.width.min(layout.pane_surface.width);
             let copy_h = surface.frame.height.min(layout.pane_surface.height);
@@ -501,6 +503,7 @@ impl ClientShellState {
                 i9_metrics: &self.i9_metrics,
                 i9_metrics_collapsed: self.i9_metrics_collapsed,
                 i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+                hovered_soundboard_button: self.hovered_soundboard_button,
                 collapsed_endpoints: &self.collapsed_endpoints,
                 collapsed_groups: &self.collapsed_groups,
                 remote_collapsed_groups: &self.remote_collapsed_groups,

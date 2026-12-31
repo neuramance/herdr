@@ -47,6 +47,22 @@ fn sidebar_section_heights(total_height: u16, split_ratio: f32) -> (u16, u16) {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpandedSidebarSections {
+    pub(crate) workspaces: Rect,
+    pub(crate) agents: Rect,
+    pub(crate) i9_metrics: Rect,
+    pub(crate) soundboard: Rect,
+}
+
+pub(crate) fn soundboard_sidebar_section_height(total_height: u16) -> u16 {
+    if total_height >= 20 {
+        2
+    } else {
+        0
+    }
+}
+
 pub(crate) fn i9_sidebar_section_height(
     total_height: u16,
     i9_enabled: bool,
@@ -76,13 +92,17 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     agents_collapsed: bool,
     i9_enabled: bool,
     i9_collapsed: bool,
-) -> (Rect, Rect, Rect) {
+) -> ExpandedSidebarSections {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.is_empty() {
-        return (Rect::default(), Rect::default(), Rect::default());
+        return ExpandedSidebarSections::default();
     }
+    let soundboard_height = soundboard_sidebar_section_height(content.height);
     let i9_height = i9_sidebar_section_height(content.height, i9_enabled, i9_collapsed);
-    let remaining_height = content.height.saturating_sub(i9_height);
+    let remaining_height = content
+        .height
+        .saturating_sub(i9_height)
+        .saturating_sub(soundboard_height);
     let (workspace_height, detail_height) = if agents_collapsed {
         if remaining_height < 4 {
             (remaining_height, 0)
@@ -92,20 +112,31 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     } else {
         sidebar_section_heights(remaining_height, split_ratio)
     };
-    let workspace_area = Rect::new(content.x, content.y, content.width, workspace_height);
-    let detail_area = Rect::new(
+    let workspaces = Rect::new(content.x, content.y, content.width, workspace_height);
+    let agents = Rect::new(
         content.x,
         content.y + workspace_height,
         content.width,
         detail_height,
     );
-    let i9_area = Rect::new(
+    let soundboard = Rect::new(
         content.x,
         content.y + workspace_height + detail_height,
         content.width,
+        soundboard_height,
+    );
+    let i9_metrics = Rect::new(
+        content.x,
+        content.y + workspace_height + detail_height + soundboard_height,
+        content.width,
         i9_height,
     );
-    (workspace_area, detail_area, i9_area)
+    ExpandedSidebarSections {
+        workspaces,
+        agents,
+        i9_metrics,
+        soundboard,
+    }
 }
 
 pub(crate) fn agent_panel_entries_from(
