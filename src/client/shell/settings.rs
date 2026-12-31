@@ -371,6 +371,7 @@ impl ClientShellState {
                 }))
             ) {
                 self.cancel_settings_overlay();
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
             }
             return true;
@@ -379,25 +380,48 @@ impl ClientShellState {
             && modifiers.is_empty()
         {
             self.move_settings_section(1, outcome);
+            outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
             return true;
         }
         if matches!(code, KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h'))
             && modifiers.difference(KeyModifiers::SHIFT).is_empty()
         {
             self.move_settings_section(-1, outcome);
+            outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
             return true;
         }
         if matches!(code, KeyCode::Up | KeyCode::Char('k')) && modifiers.is_empty() {
+            let prev = match self.overlay.as_ref() {
+                Some(ClientShellOverlay::Settings(settings)) => settings.selected,
+                _ => 0,
+            };
             self.move_settings_selection(-1);
+            if matches!(
+                self.overlay.as_ref(),
+                Some(ClientShellOverlay::Settings(settings)) if settings.selected != prev
+            ) {
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+            }
             outcome.repaint = true;
             return true;
         }
         if matches!(code, KeyCode::Down | KeyCode::Char('j')) && modifiers.is_empty() {
+            let prev = match self.overlay.as_ref() {
+                Some(ClientShellOverlay::Settings(settings)) => settings.selected,
+                _ => 0,
+            };
             self.move_settings_selection(1);
+            if matches!(
+                self.overlay.as_ref(),
+                Some(ClientShellOverlay::Settings(settings)) if settings.selected != prev
+            ) {
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+            }
             outcome.repaint = true;
             return true;
         }
         if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) && modifiers.is_empty() {
+            outcome.ui_sound = Some(crate::sound::UiSound::Button);
             self.apply_settings_choice(outcome);
             return true;
         }

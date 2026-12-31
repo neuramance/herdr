@@ -10,6 +10,28 @@ impl ClientShellState {
                 != Some(tab_id)
     }
 
+    pub(super) fn is_workspace_switch(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        workspace_id: &str,
+    ) -> bool {
+        endpoint_id != &self.active_endpoint_id
+            || self
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.focused_workspace_id.as_deref())
+                != Some(workspace_id)
+    }
+
+    pub(super) fn is_pane_switch(&self, endpoint_id: &ClientEndpointId, pane_id: &str) -> bool {
+        endpoint_id != &self.active_endpoint_id
+            || self
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.focused_pane_id.as_deref())
+                != Some(pane_id)
+    }
+
     pub(super) fn record_binding(
         &mut self,
         binding: crate::input::KeybindMatch,
@@ -24,7 +46,7 @@ impl ClientShellState {
                 self.sidebar_collapsed_manual = true;
                 self.reveal_navigation_workspace = true;
                 self.invalidate_pane_surface();
-                outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+                outcome.ui_sound = Some(crate::sound::UiSound::Toggle);
                 outcome.repaint = true;
                 outcome.resize = true;
                 self.persist_chrome_preferences(outcome);
@@ -50,11 +72,18 @@ impl ClientShellState {
                         | crate::input::KeybindAction::OpenWorktree
                         | crate::input::KeybindAction::RemoveWorktree
                 ) {
+                    outcome.ui_sound =
+                        Some(if action == crate::input::KeybindAction::RemoveWorktree {
+                            crate::sound::UiSound::Focus
+                        } else {
+                            crate::sound::UiSound::Create
+                        });
                     self.begin_worktree_action(action, outcome);
                     return;
                 }
                 if action == crate::input::KeybindAction::OpenNavigator {
                     self.open_navigator_overlay();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
@@ -64,15 +93,18 @@ impl ClientShellState {
                         search_focused: false,
                         scroll: 0,
                     }));
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::Settings {
                     self.open_settings_overlay();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::OpenNotificationTarget {
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                     self.focus_visible_notification(outcome);
                     return;
                 }
@@ -86,6 +118,7 @@ impl ClientShellState {
                     );
                     self.reload_client_config();
                     self.invalidate_pane_surface();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Create);
                     outcome.reload_local_config = true;
                     outcome.repaint = true;
                     outcome.resize = true;
@@ -108,16 +141,19 @@ impl ClientShellState {
                             outcome,
                         );
                     }
+                    outcome.ui_sound = Some(crate::sound::UiSound::Create);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::RenameWorkspace {
                     self.open_rename_workspace_overlay();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::CloseWorkspace {
                     if let Some(workspace_id) = self.workspace_action_id() {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                         self.request_workspace_close(workspace_id, None, outcome);
                     }
                     outcome.repaint = true;
@@ -129,6 +165,7 @@ impl ClientShellState {
                         .as_deref()
                         .and_then(|snapshot| snapshot.focused_pane_id.clone())
                     {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                         self.request_pane_close(pane_id, outcome);
                     }
                     return;
@@ -139,6 +176,7 @@ impl ClientShellState {
                         .as_deref()
                         .and_then(|snapshot| snapshot.focused_tab_id.clone())
                     {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                         self.request_tab_close(tab_id, outcome);
                     }
                     return;
@@ -146,16 +184,19 @@ impl ClientShellState {
                 if action == crate::input::KeybindAction::NewTab && self.config.prompt_new_tab_name
                 {
                     self.open_new_tab_overlay();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Create);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::RenameTab {
                     self.open_rename_tab_overlay();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::RenamePane {
                     self.open_rename_pane_overlay();
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
@@ -166,16 +207,19 @@ impl ClientShellState {
                     self.mode = ClientShellMode::Navigate;
                     self.navigate_workspace_id = self.focused_navigation_target();
                     self.reveal_navigation_workspace = true;
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::EnterResizeMode {
                     self.mode = ClientShellMode::Resize;
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                     outcome.repaint = true;
                     return;
                 }
                 if action == crate::input::KeybindAction::CopyMode {
                     if self.enter_copy_mode(outcome) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Button);
                         outcome.repaint = true;
                     }
                     return;
@@ -184,18 +228,50 @@ impl ClientShellState {
                     return;
                 }
                 if let Some(method) = self.endpoint_method_for_action(action) {
-                    let switches_tab = matches!(
-                        &method,
+                    let sound = match &method {
                         crate::api::schema::Method::TabFocus(target)
-                            if self.is_tab_switch(&self.active_endpoint_id, &target.tab_id)
-                    );
+                            if self.is_tab_switch(&self.active_endpoint_id, &target.tab_id) =>
+                        {
+                            Some(crate::sound::UiSound::Navigation)
+                        }
+                        crate::api::schema::Method::WorkspaceFocus(target)
+                            if self.is_workspace_switch(
+                                &self.active_endpoint_id,
+                                &target.workspace_id,
+                            ) =>
+                        {
+                            Some(crate::sound::UiSound::Workspace)
+                        }
+                        crate::api::schema::Method::PaneFocus(target)
+                            if self.is_pane_switch(&self.active_endpoint_id, &target.pane_id) =>
+                        {
+                            Some(crate::sound::UiSound::Focus)
+                        }
+                        crate::api::schema::Method::PaneFocusDirection(_) => {
+                            Some(crate::sound::UiSound::Focus)
+                        }
+                        crate::api::schema::Method::TabCreate(_)
+                        | crate::api::schema::Method::PaneSplit(_)
+                        | crate::api::schema::Method::PaneZoom(_)
+                        | crate::api::schema::Method::TabMove(_)
+                        | crate::api::schema::Method::PaneSwap(_) => {
+                            Some(crate::sound::UiSound::Create)
+                        }
+                        crate::api::schema::Method::PaneClear(_)
+                        | crate::api::schema::Method::PaneEditScrollback(_)
+                        | crate::api::schema::Method::PaneResize(_) => {
+                            Some(crate::sound::UiSound::Button)
+                        }
+                        _ => None,
+                    };
                     if self.push_endpoint_method_with_kind(
                         method,
                         PendingEndpointKind::Generic,
                         outcome,
-                    ) && switches_tab
-                    {
-                        outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+                    ) {
+                        if let Some(ui_sound) = sound {
+                            outcome.ui_sound = Some(ui_sound);
+                        }
                     }
                     return;
                 }
@@ -274,18 +350,20 @@ impl ClientShellState {
                 if action == crate::protocol::ClientShellCommandAction::Popup {
                     self.popup_pending = true;
                     self.popup_pending_deadline = None;
-                    if !self.push_endpoint_method_with_kind(
+                    if self.push_endpoint_method_with_kind(
                         crate::api::schema::Method::CommandInvoke(params),
                         PendingEndpointKind::PopupCommand,
                         outcome,
                     ) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Button);
+                    } else {
                         self.popup_pending = false;
                     }
-                } else {
-                    self.push_endpoint_method(
-                        crate::api::schema::Method::CommandInvoke(params),
-                        outcome,
-                    );
+                } else if self.push_endpoint_method(
+                    crate::api::schema::Method::CommandInvoke(params),
+                    outcome,
+                ) {
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                 }
             }
         }
@@ -329,8 +407,8 @@ impl ClientShellState {
         &mut self,
         method: crate::api::schema::Method,
         outcome: &mut ClientShellInput,
-    ) {
-        self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome);
+    ) -> bool {
+        self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome)
     }
 
     pub(super) fn push_endpoint_notice(

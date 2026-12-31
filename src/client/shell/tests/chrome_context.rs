@@ -665,7 +665,7 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
     let i9_toggle = state.hits.i9_metrics_toggle;
     assert_eq!(
         click(&mut state, i9_toggle).ui_sound,
-        Some(crate::sound::UiSound::Navigation)
+        Some(crate::sound::UiSound::Toggle)
     );
     state.compose(120, 30).expect("after i9 collapse");
 
@@ -677,18 +677,18 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
     let agents_toggle = state.hits.agents_section_toggle;
     assert_eq!(
         click(&mut state, agents_toggle).ui_sound,
-        Some(crate::sound::UiSound::Navigation)
+        Some(crate::sound::UiSound::Toggle)
     );
     state.compose(120, 30).expect("after agents collapse");
     let new_workspace = state.hits.new_workspace;
     assert_eq!(
         click(&mut state, new_workspace).ui_sound,
-        Some(crate::sound::UiSound::Button)
+        Some(crate::sound::UiSound::Create)
     );
     let new_tab = state.hits.new_tab;
     assert_eq!(
         click(&mut state, new_tab).ui_sound,
-        Some(crate::sound::UiSound::Button)
+        Some(crate::sound::UiSound::Create)
     );
     state.compose(120, 30).expect("new tab rename overlay");
     let overlay_clear = state.hits.overlay_clear;
@@ -699,19 +699,22 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
     );
     assert_eq!(
         click(&mut state, overlay_cancel).ui_sound,
-        Some(crate::sound::UiSound::Button)
+        Some(crate::sound::UiSound::Focus)
     );
     state.compose(120, 30).expect("rename overlay closed");
 
     let new_tab = state.hits.new_tab;
     assert_eq!(
         click(&mut state, new_tab).ui_sound,
-        Some(crate::sound::UiSound::Button)
+        Some(crate::sound::UiSound::Create)
     );
     state
         .compose(120, 30)
         .expect("new tab rename overlay reopened");
-    assert_eq!(click(&mut state, Rect::new(0, 0, 1, 1)).ui_sound, None);
+    assert_eq!(
+        click(&mut state, Rect::new(0, 0, 1, 1)).ui_sound,
+        Some(crate::sound::UiSound::Focus)
+    );
     state.compose(120, 30).expect("backdrop dismissed overlay");
 
     let global_launcher = state.hits.global_launcher;
@@ -728,13 +731,13 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
     let sidebar_toggle = state.hits.sidebar_toggle;
     assert_eq!(
         click(&mut state, sidebar_toggle).ui_sound,
-        Some(crate::sound::UiSound::Navigation)
+        Some(crate::sound::UiSound::Toggle)
     );
     state.compose(120, 30).expect("sidebar collapsed");
     let collapsed_toggle = state.hits.sidebar_toggle;
     assert_eq!(
         click(&mut state, collapsed_toggle).ui_sound,
-        Some(crate::sound::UiSound::Navigation)
+        Some(crate::sound::UiSound::Toggle)
     );
     state.set_pane_surface(surface());
     state.compose(120, 30).expect("sidebar expanded");
@@ -753,11 +756,125 @@ fn ui_sound_triggers_on_tab_switches_sidebar_collapses_and_buttons() {
         Some(crate::sound::UiSound::Button)
     );
 
+    let right_click =
+        state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: pane_rect.x + 1,
+            row: pane_rect.y + 1,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert_eq!(right_click.ui_sound, Some(crate::sound::UiSound::Button));
+    state.compose(120, 30).expect("pane context menu");
+    let split_row = state
+        .hits
+        .context_menu_rows
+        .iter()
+        .find(|(_, idx)| {
+            matches!(
+                state.overlay.as_ref(),
+                Some(ClientShellOverlay::ContextMenu(menu))
+                    if menu
+                        .items()
+                        .get(*idx)
+                        .is_some_and(|item| item.action == ClientContextMenuAction::SplitRight)
+            )
+        })
+        .expect("split right row")
+        .0;
+    assert_eq!(
+        click(&mut state, split_row).ui_sound,
+        Some(crate::sound::UiSound::Create)
+    );
+    state.compose(120, 30).expect("after split right");
+
+    let mut open_settings = ClientShellInput::default();
+    state.record_binding(
+        crate::input::KeybindMatch::Action(crate::input::KeybindAction::Settings),
+        &mut open_settings,
+    );
+    assert_eq!(open_settings.ui_sound, Some(crate::sound::UiSound::Button));
+    state.compose(120, 30).expect("settings open");
+    let sound_tab = state
+        .hits
+        .settings_tabs
+        .iter()
+        .find(|(_, section)| *section == ClientSettingsSection::Sound)
+        .expect("sound tab")
+        .0;
+    assert_eq!(
+        click(&mut state, sound_tab).ui_sound,
+        Some(crate::sound::UiSound::Navigation)
+    );
+    let settings_cancel = state.hits.overlay_cancel;
+    assert_eq!(
+        click(&mut state, settings_cancel).ui_sound,
+        Some(crate::sound::UiSound::Focus)
+    );
+    state.compose(120, 30).expect("settings closed");
+
     state.hits.tab_bar_scope_toggle = Rect::new(10, 0, 5, 1);
     let scope_toggle = state.hits.tab_bar_scope_toggle;
     assert_eq!(
         click(&mut state, scope_toggle).ui_sound,
         Some(crate::sound::UiSound::Button)
+    );
+
+    let mut snap2 = snapshot();
+    snap2.workspaces.push(ClientShellWorkspace {
+        workspace_id: "ws_2".into(),
+        active_tab_id: "tab_2".into(),
+        new_workspace_cwd: "/repo2".into(),
+        number: 2,
+        label: "second".into(),
+        custom_label: false,
+        branch: None,
+        git_ahead_behind: None,
+        tokens: Default::default(),
+        worktree: None,
+        agent_status: AgentStatus::Idle,
+        focused: false,
+    });
+    snap2.agents.push(ClientShellAgent {
+        pane_id: "pane_2".into(),
+        workspace_id: "ws_2".into(),
+        tab_id: "tab_2".into(),
+        name: Some("claude".into()),
+        display_agent: Some("claude".into()),
+        agent: Some("claude".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Default::default(),
+        focused: false,
+    });
+    state.set_snapshot(Box::new(snap2));
+    state.agents_section_collapsed = false;
+    state.compose(120, 40).expect("multi workspace compose");
+
+    let ws2_rect = state
+        .hits
+        .workspaces
+        .iter()
+        .find(|hit| hit.workspace_id == "ws_2")
+        .unwrap()
+        .rect;
+    assert_eq!(
+        click(&mut state, ws2_rect).ui_sound,
+        Some(crate::sound::UiSound::Workspace)
+    );
+    let agent2_rect = state
+        .hits
+        .agents
+        .iter()
+        .find(|(_, pane_id)| pane_id == "pane_2")
+        .unwrap()
+        .0;
+    assert_eq!(
+        click(&mut state, agent2_rect).ui_sound,
+        Some(crate::sound::UiSound::Focus)
     );
 
     let mut single = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
@@ -868,7 +985,7 @@ fn sidebar_soundboard_renders_buttons_tracks_hover_and_triggers_sounds() {
             modifiers: KeyModifiers::empty(),
         })]);
     assert!(state.soundboard_collapsed);
-    assert_eq!(collapsed.ui_sound, Some(crate::sound::UiSound::Navigation));
+    assert_eq!(collapsed.ui_sound, Some(crate::sound::UiSound::Toggle));
     assert!(collapsed.repaint);
     let collapsed_frame = state.compose(120, 40).expect("collapsed sounds compose");
     assert!(state.hits.soundboard_buttons.iter().all(Option::is_none));
@@ -892,7 +1009,7 @@ fn sidebar_soundboard_renders_buttons_tracks_hover_and_triggers_sounds() {
             modifiers: KeyModifiers::empty(),
         })]);
     assert!(!state.soundboard_collapsed);
-    assert_eq!(expanded.ui_sound, Some(crate::sound::UiSound::Navigation));
+    assert_eq!(expanded.ui_sound, Some(crate::sound::UiSound::Toggle));
     state.compose(120, 40).expect("re-expanded sounds compose");
     assert!(state.hits.soundboard_buttons.iter().all(Option::is_some));
 }

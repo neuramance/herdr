@@ -191,7 +191,23 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         };
-        outcome.ui_sound = Some(crate::sound::UiSound::Button);
+        outcome.ui_sound = Some(match action {
+            ClientContextMenuAction::NewTab
+            | ClientContextMenuAction::NewWorktree
+            | ClientContextMenuAction::OpenWorktree
+            | ClientContextMenuAction::SplitRight
+            | ClientContextMenuAction::SplitDown
+            | ClientContextMenuAction::Zoom
+            | ClientContextMenuAction::SwapWithFocusedPane => crate::sound::UiSound::Create,
+            ClientContextMenuAction::Close
+            | ClientContextMenuAction::ClosePane
+            | ClientContextMenuAction::RemoveWorktree => crate::sound::UiSound::Focus,
+            ClientContextMenuAction::ToggleGroup => crate::sound::UiSound::Toggle,
+            ClientContextMenuAction::Rename
+            | ClientContextMenuAction::RenamePane
+            | ClientContextMenuAction::ClearPaneName
+            | ClientContextMenuAction::ToggleRightClickPassthrough => crate::sound::UiSound::Button,
+        });
         match menu.target {
             ClientContextMenuTarget::Workspace {
                 workspace_id,
@@ -385,13 +401,15 @@ impl ClientShellState {
                     target: ClientRenameTarget::Pane { pane_id },
                 }));
             }
-            ClientContextMenuAction::ClearPaneName => self.push_endpoint_method(
-                Method::PaneRename(PaneRenameParams {
-                    pane_id,
-                    label: None,
-                }),
-                outcome,
-            ),
+            ClientContextMenuAction::ClearPaneName => {
+                self.push_endpoint_method(
+                    Method::PaneRename(PaneRenameParams {
+                        pane_id,
+                        label: None,
+                    }),
+                    outcome,
+                );
+            }
             ClientContextMenuAction::SwapWithFocusedPane => {
                 if let Some(source_pane_id) = source_pane_id {
                     self.push_endpoint_method(
@@ -430,24 +448,28 @@ impl ClientShellState {
                     outcome,
                 );
             }
-            ClientContextMenuAction::Zoom => self.push_endpoint_method(
-                Method::PaneZoom(PaneZoomParams {
-                    pane_id: Some(pane_id),
-                    mode: PaneZoomMode::Toggle,
-                }),
-                outcome,
-            ),
-            ClientContextMenuAction::ToggleRightClickPassthrough => self.push_endpoint_method(
-                Method::PaneInputSet(PaneInputSetParams {
-                    pane_id,
-                    right_click: if right_click_passthrough {
-                        PaneRightClickTarget::Herdr
-                    } else {
-                        PaneRightClickTarget::Pane
-                    },
-                }),
-                outcome,
-            ),
+            ClientContextMenuAction::Zoom => {
+                self.push_endpoint_method(
+                    Method::PaneZoom(PaneZoomParams {
+                        pane_id: Some(pane_id),
+                        mode: PaneZoomMode::Toggle,
+                    }),
+                    outcome,
+                );
+            }
+            ClientContextMenuAction::ToggleRightClickPassthrough => {
+                self.push_endpoint_method(
+                    Method::PaneInputSet(PaneInputSetParams {
+                        pane_id,
+                        right_click: if right_click_passthrough {
+                            PaneRightClickTarget::Herdr
+                        } else {
+                            PaneRightClickTarget::Pane
+                        },
+                    }),
+                    outcome,
+                );
+            }
             ClientContextMenuAction::ClosePane => self.request_pane_close(pane_id, outcome),
             _ => {}
         }

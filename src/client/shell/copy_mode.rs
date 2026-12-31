@@ -133,6 +133,7 @@ impl ClientShellState {
                 } else {
                     self.exit_copy_mode(false, outcome);
                 }
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
                 return;
             }
@@ -203,14 +204,23 @@ impl ClientShellState {
             return;
         };
         match command {
-            'q' => self.exit_copy_mode(false, outcome),
+            'q' => {
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                self.exit_copy_mode(false, outcome);
+            }
             'y' => {
                 if !self.defer_copy_until_search_result() {
                     self.exit_copy_mode(true, outcome);
                 }
             }
-            'v' | ' ' => self.begin_copy_selection(false),
-            'V' => self.begin_copy_selection(true),
+            'v' | ' ' => {
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
+                self.begin_copy_selection(false);
+            }
+            'V' => {
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
+                self.begin_copy_selection(true);
+            }
             'h' => self.move_copy_cursor(0, -1, outcome),
             'j' => self.move_copy_cursor(1, 0, outcome),
             'k' => self.move_copy_cursor(-1, 0, outcome),
@@ -226,8 +236,14 @@ impl ClientShellState {
             '^' => {
                 self.request_copy_motion(crate::api::schema::PaneCopyMotion::FirstNonBlank, outcome)
             }
-            '/' => self.open_copy_search(crate::api::schema::PaneCopySearchDirection::Forward),
-            '?' => self.open_copy_search(crate::api::schema::PaneCopySearchDirection::Backward),
+            '/' => {
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
+                self.open_copy_search(crate::api::schema::PaneCopySearchDirection::Forward);
+            }
+            '?' => {
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
+                self.open_copy_search(crate::api::schema::PaneCopySearchDirection::Backward);
+            }
             'n' => self.repeat_copy_search(false, outcome),
             'N' => self.repeat_copy_search(true, outcome),
             'w' => {

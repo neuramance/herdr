@@ -116,13 +116,31 @@ impl SoundboardSound {
 pub enum UiSound {
     Navigation,
     Button,
+    Toggle,
+    Workspace,
+    Focus,
+    Create,
 }
 
 impl UiSound {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Navigation,
+        Self::Button,
+        Self::Toggle,
+        Self::Workspace,
+        Self::Focus,
+        Self::Create,
+    ];
+
     pub(crate) fn bytes(self) -> &'static [u8] {
         match self {
             Self::Navigation => SOUND_UI_CLICK,
             Self::Button => SOUND_UI_BUTTON,
+            Self::Toggle => SOUND_DIVINE_TINK,
+            Self::Workspace => SOUND_CURRENCY_BELL,
+            Self::Focus => SOUND_CRYSTAL_TAP,
+            Self::Create => SOUND_CRISP_CHIME,
         }
     }
 
@@ -131,6 +149,10 @@ impl UiSound {
         match self {
             Self::Navigation => 0,
             Self::Button => 1,
+            Self::Focus => 3,
+            Self::Toggle => 5,
+            Self::Workspace => 6,
+            Self::Create => 7,
         }
     }
 }
@@ -754,12 +776,14 @@ mod tests {
 
     #[test]
     fn ui_click_sound_asset_is_embedded_mp3() {
-        for sound in [UiSound::Navigation, UiSound::Button] {
+        for (i, sound) in UiSound::ALL.iter().enumerate() {
             let bytes = sound.bytes();
             assert!(bytes.len() > 16_384);
             assert!(bytes.starts_with(b"ID3") || (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0));
+            for other in &UiSound::ALL[i + 1..] {
+                assert_ne!(bytes, other.bytes());
+            }
         }
-        assert_ne!(UiSound::Navigation.bytes(), UiSound::Button.bytes());
     }
 
     #[test]

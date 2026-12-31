@@ -66,7 +66,7 @@ impl ClientShellState {
             if !self.collapsed_endpoints.remove(&endpoint_id) {
                 self.collapsed_endpoints.insert(endpoint_id.clone());
             }
-            outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+            outcome.ui_sound = Some(crate::sound::UiSound::Toggle);
             outcome.repaint = true;
             if !collapse_toggle && endpoint_id.is_local() {
                 self.activate_endpoint(endpoint_id, outcome);
@@ -76,7 +76,9 @@ impl ClientShellState {
                 endpoint_id,
                 target: None,
             });
+            outcome.ui_sound = Some(crate::sound::UiSound::Workspace);
         } else {
+            outcome.ui_sound = Some(crate::sound::UiSound::Button);
             self.select_unready_machine(&endpoint_id, outcome);
         }
         true
@@ -316,6 +318,9 @@ impl ClientShellState {
         if (endpoint_id.is_local() && (self.multi_endpoint_active() || !online))
             || endpoint_id != self.active_endpoint_id
         {
+            if endpoint_id != self.active_endpoint_id {
+                outcome.ui_sound = Some(crate::sound::UiSound::Workspace);
+            }
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
                 endpoint_id,
                 target: None,
@@ -341,12 +346,28 @@ impl ClientShellState {
             self.select_unready_machine(&endpoint_id, outcome);
             return false;
         }
-        let switches_tab = matches!(
-            &target,
-            ClientEndpointFocusTarget::Tab(tab_id) if self.is_tab_switch(&endpoint_id, tab_id)
-        );
-        // Local can still be displayed while a remote activation is pending.
-        // Route explicit selections through the runtime so they can cancel that handoff.
+        let sound = match &target {
+            ClientEndpointFocusTarget::Tab(tab_id) if self.is_tab_switch(&endpoint_id, tab_id) => {
+                Some(crate::sound::UiSound::Navigation)
+            }
+            ClientEndpointFocusTarget::Workspace(workspace_id)
+                if self.is_workspace_switch(&endpoint_id, workspace_id) =>
+            {
+                Some(crate::sound::UiSound::Workspace)
+            }
+            ClientEndpointFocusTarget::Pane(pane_id)
+                if self.is_pane_switch(&endpoint_id, pane_id) =>
+            {
+                Some(crate::sound::UiSound::Focus)
+            }
+            #[cfg(windows)]
+            ClientEndpointFocusTarget::Notification { pane_id, .. }
+                if self.is_pane_switch(&endpoint_id, pane_id) =>
+            {
+                Some(crate::sound::UiSound::Focus)
+            }
+            _ => None,
+        };
         if endpoint_id == self.active_endpoint_id
             && !(endpoint_id.is_local() && (self.multi_endpoint_active() || !online))
         {
@@ -371,18 +392,18 @@ impl ClientShellState {
                     })
                 }
             };
-            if self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome)
-                && switches_tab
-            {
-                outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+            if self.push_endpoint_method_with_kind(method, PendingEndpointKind::Generic, outcome) {
+                if let Some(ui_sound) = sound {
+                    outcome.ui_sound = Some(ui_sound);
+                }
             }
         } else {
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
                 endpoint_id,
                 target: Some(target),
             });
-            if switches_tab {
-                outcome.ui_sound = Some(crate::sound::UiSound::Navigation);
+            if let Some(ui_sound) = sound {
+                outcome.ui_sound = Some(ui_sound);
             }
         }
         true

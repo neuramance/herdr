@@ -72,9 +72,15 @@ impl ClientShellState {
                 match code {
                     KeyCode::Esc if !creating => {
                         self.overlay = None;
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                         outcome.repaint = true;
                     }
-                    KeyCode::Enter => self.submit_worktree_create(outcome),
+                    KeyCode::Enter => {
+                        if !creating {
+                            outcome.ui_sound = Some(crate::sound::UiSound::Create);
+                        }
+                        self.submit_worktree_create(outcome);
+                    }
                     _ => {}
                 }
                 true
@@ -111,25 +117,61 @@ impl ClientShellState {
                 match code {
                     KeyCode::Esc if !opening => {
                         self.overlay = None;
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                         outcome.repaint = true;
                     }
-                    KeyCode::Enter => self.submit_worktree_open(outcome),
+                    KeyCode::Enter => {
+                        if !opening {
+                            outcome.ui_sound = Some(crate::sound::UiSound::Create);
+                        }
+                        self.submit_worktree_open(outcome);
+                    }
                     KeyCode::Up if !opening => {
+                        let prev = match self.overlay.as_ref() {
+                            Some(ClientShellOverlay::WorktreeOpen(open)) => open.selected,
+                            _ => 0,
+                        };
                         self.move_worktree_open_selection(-1);
+                        if matches!(
+                            self.overlay.as_ref(),
+                            Some(ClientShellOverlay::WorktreeOpen(open)) if open.selected != prev
+                        ) {
+                            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                        }
                         outcome.repaint = true;
                     }
                     KeyCode::Down if !opening => {
+                        let prev = match self.overlay.as_ref() {
+                            Some(ClientShellOverlay::WorktreeOpen(open)) => open.selected,
+                            _ => 0,
+                        };
                         self.move_worktree_open_selection(1);
+                        if matches!(
+                            self.overlay.as_ref(),
+                            Some(ClientShellOverlay::WorktreeOpen(open)) if open.selected != prev
+                        ) {
+                            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                        }
                         outcome.repaint = true;
                     }
                     KeyCode::Char('n' | 'p')
                         if !opening && modifiers == crossterm::event::KeyModifiers::CONTROL =>
                     {
+                        let prev = match self.overlay.as_ref() {
+                            Some(ClientShellOverlay::WorktreeOpen(open)) => open.selected,
+                            _ => 0,
+                        };
                         self.move_worktree_open_selection(if code == KeyCode::Char('n') {
                             1
                         } else {
                             -1
                         });
+                        if matches!(
+                            self.overlay.as_ref(),
+                            Some(ClientShellOverlay::WorktreeOpen(open)) if open.selected != prev
+                        ) {
+                            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                        }
                         outcome.repaint = true;
                     }
                     KeyCode::Char('/') if !opening && !search_focused => {
@@ -137,6 +179,7 @@ impl ClientShellState {
                         {
                             open.search_focused = true;
                         }
+                        outcome.ui_sound = Some(crate::sound::UiSound::Button);
                         outcome.repaint = true;
                     }
                     _ => {}
@@ -153,9 +196,15 @@ impl ClientShellState {
                 match code {
                     KeyCode::Esc if !removing => {
                         self.overlay = None;
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                         outcome.repaint = true;
                     }
-                    KeyCode::Enter => self.submit_worktree_remove(outcome),
+                    KeyCode::Enter => {
+                        if !removing {
+                            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                        }
+                        self.submit_worktree_remove(outcome);
+                    }
                     _ => {}
                 }
                 true

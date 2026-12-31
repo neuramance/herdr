@@ -491,6 +491,7 @@ impl ClientShellState {
                 key.code,
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')
             ) {
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
                 self.complete_onboarding(outcome);
             }
             return;
@@ -501,7 +502,10 @@ impl ClientShellState {
             Some(ClientShellOverlay::ProductAnnouncement(_))
         ) {
             match key.code {
-                KeyCode::Enter | KeyCode::Esc => self.dismiss_product_announcement(outcome),
+                KeyCode::Enter | KeyCode::Esc => {
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    self.dismiss_product_announcement(outcome);
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.scroll_product_announcement(-1);
                     outcome.repaint = true;
@@ -543,7 +547,10 @@ impl ClientShellState {
 
         if matches!(self.overlay, Some(ClientShellOverlay::ReleaseNotes(_))) {
             match key.code {
-                KeyCode::Enter | KeyCode::Esc => self.dismiss_release_notes(outcome),
+                KeyCode::Enter | KeyCode::Esc => {
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    self.dismiss_release_notes(outcome);
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.scroll_release_notes(-1);
                     outcome.repaint = true;
@@ -582,14 +589,35 @@ impl ClientShellState {
             match key.code {
                 KeyCode::Esc => {
                     self.overlay = None;
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                     outcome.repaint = true;
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
+                    let prev = match self.overlay.as_ref() {
+                        Some(ClientShellOverlay::GlobalMenu(menu)) => menu.highlighted,
+                        _ => 0,
+                    };
                     self.move_global_menu_selection(-1);
+                    if matches!(
+                        self.overlay.as_ref(),
+                        Some(ClientShellOverlay::GlobalMenu(menu)) if menu.highlighted != prev
+                    ) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    }
                     outcome.repaint = true;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
+                    let prev = match self.overlay.as_ref() {
+                        Some(ClientShellOverlay::GlobalMenu(menu)) => menu.highlighted,
+                        _ => 0,
+                    };
                     self.move_global_menu_selection(1);
+                    if matches!(
+                        self.overlay.as_ref(),
+                        Some(ClientShellOverlay::GlobalMenu(menu)) if menu.highlighted != prev
+                    ) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    }
                     outcome.repaint = true;
                 }
                 KeyCode::Enter => {
@@ -612,14 +640,35 @@ impl ClientShellState {
             match key.code {
                 KeyCode::Esc => {
                     self.overlay = None;
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                     outcome.repaint = true;
                 }
                 KeyCode::Up => {
+                    let prev = match self.overlay.as_ref() {
+                        Some(ClientShellOverlay::ContextMenu(menu)) => menu.highlighted,
+                        _ => 0,
+                    };
                     self.move_context_menu_selection(-1);
+                    if matches!(
+                        self.overlay.as_ref(),
+                        Some(ClientShellOverlay::ContextMenu(menu)) if menu.highlighted != prev
+                    ) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    }
                     outcome.repaint = true;
                 }
                 KeyCode::Down => {
+                    let prev = match self.overlay.as_ref() {
+                        Some(ClientShellOverlay::ContextMenu(menu)) => menu.highlighted,
+                        _ => 0,
+                    };
                     self.move_context_menu_selection(1);
+                    if matches!(
+                        self.overlay.as_ref(),
+                        Some(ClientShellOverlay::ContextMenu(menu)) if menu.highlighted != prev
+                    ) {
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    }
                     outcome.repaint = true;
                 }
                 KeyCode::Enter => {
@@ -654,6 +703,7 @@ impl ClientShellState {
                 } else {
                     self.overlay = None;
                 }
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
                 return;
             }
@@ -739,26 +789,31 @@ impl ClientShellState {
                     navigator.search_focused = true;
                     navigator.filter = None;
                 }
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
                 outcome.repaint = true;
                 return;
             }
             if matches!(code, KeyCode::Down | KeyCode::Char('j')) && modifiers.is_empty() {
                 self.move_navigator_selection(1);
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
                 return;
             }
             if matches!(code, KeyCode::Up | KeyCode::Char('k')) && modifiers.is_empty() {
                 self.move_navigator_selection(-1);
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
                 return;
             }
             if code == KeyCode::Char('d') && modifiers.contains(KeyModifiers::CONTROL) {
                 self.move_navigator_selection(8);
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
                 return;
             }
             if code == KeyCode::Char('u') && modifiers.contains(KeyModifiers::CONTROL) {
                 self.move_navigator_selection(-8);
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
                 return;
             }
@@ -774,6 +829,7 @@ impl ClientShellState {
                     navigator.filter = Some(filter);
                     navigator.selected = None;
                 }
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
                 outcome.repaint = true;
                 return;
             }
@@ -783,6 +839,7 @@ impl ClientShellState {
                     navigator.filter = None;
                     navigator.selected = None;
                 }
+                outcome.ui_sound = Some(crate::sound::UiSound::Button);
                 outcome.repaint = true;
                 return;
             }
@@ -816,8 +873,12 @@ impl ClientShellState {
                             help.query.clear();
                             help.scroll = 0;
                         }
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                     }
-                    KeyCode::Enter => self.overlay = None,
+                    KeyCode::Enter => {
+                        self.overlay = None;
+                        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                    }
                     KeyCode::Up
                     | KeyCode::Down
                     | KeyCode::PageUp
@@ -847,7 +908,10 @@ impl ClientShellState {
             }
 
             match code {
-                KeyCode::Esc | KeyCode::Enter => self.overlay = None,
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.overlay = None;
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                }
                 KeyCode::Home => {
                     if let Some(ClientShellOverlay::Help(help)) = self.overlay.as_mut() {
                         help.scroll = 0;
@@ -883,8 +947,12 @@ impl ClientShellState {
                         help.search_focused = true;
                         help.scroll = 0;
                     }
+                    outcome.ui_sound = Some(crate::sound::UiSound::Button);
                 }
-                _ if text_character == Some('?') => self.overlay = None,
+                _ if text_character == Some('?') => {
+                    self.overlay = None;
+                    outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+                }
                 _ => {}
             }
             outcome.repaint = true;
@@ -893,12 +961,14 @@ impl ClientShellState {
 
         if matches!(self.overlay, Some(ClientShellOverlay::ConfirmClose(_))) {
             if key.code == KeyCode::Enter {
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 self.accept_close_confirmation(outcome);
             } else if key.code == KeyCode::Esc {
                 self.overlay = None;
                 self.mode = ClientShellMode::Navigate;
                 self.navigate_workspace_id = self.focused_navigation_target();
                 self.reveal_navigation_workspace = true;
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
                 outcome.repaint = true;
             }
             return;
@@ -908,11 +978,18 @@ impl ClientShellState {
             return;
         };
         if key.code == KeyCode::Enter {
+            outcome.ui_sound = Some(match rename.target {
+                ClientRenameTarget::NewWorkspace { .. } | ClientRenameTarget::NewTab { .. } => {
+                    crate::sound::UiSound::Create
+                }
+                _ => crate::sound::UiSound::Button,
+            });
             self.save_rename_overlay(outcome);
             return;
         }
         if key.code == KeyCode::Esc {
             self.overlay = None;
+            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
             outcome.repaint = true;
             return;
         }

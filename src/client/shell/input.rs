@@ -764,7 +764,11 @@ impl ClientShellState {
             .workspace_up
             .matches_direct_key(key)
         {
+            let prev = self.navigate_workspace_id.clone();
             self.move_navigate_workspace(-1);
+            if self.navigate_workspace_id != prev {
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+            }
             outcome.repaint = true;
             return;
         }
@@ -776,7 +780,11 @@ impl ClientShellState {
             .workspace_down
             .matches_direct_key(key)
         {
+            let prev = self.navigate_workspace_id.clone();
             self.move_navigate_workspace(1);
+            if self.navigate_workspace_id != prev {
+                outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+            }
             outcome.repaint = true;
             return;
         }
@@ -930,6 +938,7 @@ impl ClientShellState {
     fn cancel_navigate(&mut self, outcome: &mut ClientShellInput) {
         self.mode = self.copy_or_terminal_mode();
         self.navigate_workspace_id = None;
+        outcome.ui_sound = Some(crate::sound::UiSound::Focus);
         outcome.repaint = true;
     }
 
@@ -1019,10 +1028,14 @@ impl ClientShellState {
             (current + 1) % surface.panes.len()
         };
         let pane_id = surface.panes[next].pane_id.clone();
-        self.push_endpoint_method(
+        let switches_pane = self.is_pane_switch(&self.active_endpoint_id, &pane_id);
+        if self.push_endpoint_method(
             crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id }),
             outcome,
-        );
+        ) && switches_pane
+        {
+            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
+        }
     }
 
     fn route_resize_key(
@@ -1037,6 +1050,7 @@ impl ClientShellState {
             || resize_bindings.matches_direct_key(key)
         {
             self.mode = self.copy_or_terminal_mode();
+            outcome.ui_sound = Some(crate::sound::UiSound::Focus);
             outcome.repaint = true;
             return;
         }

@@ -322,6 +322,9 @@ impl ClientShellState {
             None
         };
         if self.code_blocks.hovered_button != hovered {
+            if self.code_blocks.hovered_button.is_none() && hovered.is_some() {
+                outcome.prewarm_sound = true;
+            }
             self.code_blocks.hovered_button = hovered;
             outcome.repaint = true;
         }

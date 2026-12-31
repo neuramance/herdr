@@ -207,6 +207,9 @@ impl ClientShellState {
             .map(|hit| hit.endpoint_id.clone());
         if mouse.kind == MouseEventKind::Moved {
             if self.machine_diagnostics.hover != hit {
+                if self.machine_diagnostics.hover.is_none() && hit.is_some() {
+                    outcome.prewarm_sound = true;
+                }
                 self.machine_diagnostics.hover = hit;
                 outcome.repaint = true;
             }

@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) fn play_client_shell_action_sounds(
+    actions: &[shell::ClientShellAction],
+    sound_config: &crate::config::SoundConfig,
+) {
+    if !sound_config.ui_enabled {
+        return;
+    }
+    for action in actions {
+        match action {
+            shell::ClientShellAction::ClipboardWrite(_)
+            | shell::ClientShellAction::OpenSafeWebUrl(_) => {
+                crate::sound::play_ui_sound(crate::sound::UiSound::Button, sound_config);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn dispatch_client_shell_actions(
     actions: Vec<shell::ClientShellAction>,
     endpoint_commands: &mut endpoint_commands::EndpointCommands,
@@ -803,6 +822,9 @@ pub(super) fn finish_client_shell_input(
         query_host_terminal_theme();
     }
     sync_client_shell_keyboard_report_all(state)?;
+    if outcome.ui_sound.is_none() && outcome.soundboard_sound.is_none() {
+        play_client_shell_action_sounds(&outcome.actions, &state.sound_config);
+    }
     let (replay, dispatch_repaint) = dispatch_client_shell_actions(
         outcome.actions,
         endpoint_commands,

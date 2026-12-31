@@ -2251,6 +2251,7 @@ async fn run_client_loop(
                             &mut state,
                             &mut prefix_input_source,
                         );
+                        play_client_shell_action_sounds(&actions, &state.sound_config);
                         let (replay_mouse, dispatch_repaint) = dispatch_client_shell_actions(
                             actions,
                             &mut endpoint_commands,
@@ -2309,12 +2310,23 @@ async fn run_client_loop(
                     ServerMessage::Clipboard { data } => {
                         if forward_clipboard(&data) {
                             let (width, height) = state.reported_size;
-                            let frame = state.shell.as_mut().and_then(|shell| {
-                                shell
-                                    .show_copy_feedback(std::time::Instant::now())
-                                    .then(|| shell.compose(width, height))
-                                    .flatten()
+                            let copied = state.shell.as_mut().is_some_and(|shell| {
+                                shell.show_copy_feedback(std::time::Instant::now())
                             });
+                            if copied && state.sound_config.ui_enabled {
+                                crate::sound::play_ui_sound(
+                                    crate::sound::UiSound::Button,
+                                    &state.sound_config,
+                                );
+                            }
+                            let frame = copied
+                                .then(|| {
+                                    state
+                                        .shell
+                                        .as_mut()
+                                        .and_then(|shell| shell.compose(width, height))
+                                })
+                                .flatten();
                             if let Some(frame) = frame {
                                 state.present_frame(frame);
                             }

@@ -100,6 +100,10 @@ impl BuiltinSound {
         match sound {
             UiSound::Navigation => Self::UiNavigation,
             UiSound::Button => Self::UiButton,
+            UiSound::Toggle => Self::DivineTink,
+            UiSound::Workspace => Self::CurrencyBell,
+            UiSound::Focus => Self::CrystalTap,
+            UiSound::Create => Self::CrispChime,
         }
     }
 
@@ -1201,7 +1205,7 @@ mod tests {
 
     #[test]
     fn decodes_embedded_ui_click_mp3() {
-        for sound in [UiSound::Navigation, UiSound::Button] {
+        for sound in UiSound::ALL {
             let pcm = decode_mp3_bytes(sound.bytes()).expect("embedded ui sound mp3 decodes");
             assert!(pcm.len() > 48_000);
             assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
