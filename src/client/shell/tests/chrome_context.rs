@@ -1018,54 +1018,20 @@ fn sidebar_soundboard_renders_buttons_tracks_hover_and_triggers_sounds() {
 fn sidebar_pulse_section_renders_above_i9_switches_ranges_and_emits_kitty_graphics() {
     use crossterm::event::{MouseButton, MouseEventKind};
 
-    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
-    state.enable_i9_metrics();
-    state.set_kitty_graphics_enabled(true);
-    state.set_graphics_cell_size(16, 28);
-    state.set_snapshot(Box::new(snapshot()));
-    state.set_pane_surface(surface());
-
-    let frame = state.compose(120, 64).expect("tall compose with pulse");
-    assert!(!state.hits.pulse_section_toggle.is_empty());
-    assert_eq!(state.hits.pulse_canvas.height, 4);
-    assert!(state.hits.pulse_canvas.bottom() < state.hits.i9_metrics_toggle.y);
-    assert!(state.hits.soundboard_section_toggle.y < state.hits.pulse_section_toggle.y);
-    assert!(!frame.graphics.is_empty());
-
-    let header_row: String = frame
-        .cells
-        .chunks(frame.width as usize)
-        .nth(state.hits.pulse_section_toggle.y as usize)
-        .unwrap()[..25]
-        .iter()
-        .map(|cell| cell.symbol.as_str())
-        .collect();
-    assert!(header_row.contains("▾ pulse"));
-    assert!(!header_row.contains('∿'));
-
-    let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    assert!(state.tick_pulse_metrics(now));
-    let (patch, patch_graphics) = state
-        .compose_pulse_patch(120, 64)
-        .expect("fast pulse patch");
-    assert!(!patch.rows.is_empty());
-    assert!(!patch_graphics.is_empty());
-
-    let toggle = state.hits.pulse_section_toggle;
-    let collapsed =
-        state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: toggle.x + 1,
-            row: toggle.y,
-            modifiers: KeyModifiers::empty(),
-        })]);
-    assert!(state.pulse_collapsed);
-    assert_eq!(collapsed.ui_sound, Some(crate::sound::UiSound::Toggle));
-    let collapsed_frame = state.compose(120, 64).expect("collapsed pulse compose");
-    assert!(state.hits.pulse_canvas.is_empty());
-    let cleanup =
-        String::from_utf8_lossy(&collapsed_frame.graphics.into_inline_bytes()).into_owned();
-    assert!(cleanup.contains("a=d,d=I,i="));
+    let mut default_state =
+        ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    default_state.enable_i9_metrics();
+    default_state.set_kitty_graphics_enabled(true);
+    default_state.set_graphics_cell_size(16, 28);
+    default_state.set_snapshot(Box::new(snapshot()));
+    default_state.set_pane_surface(surface());
+    let default_frame = default_state
+        .compose(120, 64)
+        .expect("default compose hides pulse");
+    assert!(default_state.hits.pulse_section_toggle.is_empty());
+    assert!(default_state.hits.pulse_canvas.is_empty());
+    assert!(!default_state.pulse_animation_active());
+    assert!(default_frame.graphics.is_empty());
 
     let mut feed_cfg = Config::default();
     feed_cfg.ui.pulse.feed_url = Some("http://127.0.0.1:3999/pulse".into());
@@ -1076,7 +1042,24 @@ fn sidebar_pulse_section_renders_above_i9_switches_ranges_and_emits_kitty_graphi
     feed_state.set_snapshot(Box::new(snapshot()));
     feed_state.set_pane_surface(surface());
     let syncing = feed_state.compose(120, 64).expect("syncing feed compose");
+    assert!(!feed_state.hits.pulse_section_toggle.is_empty());
+    assert_eq!(feed_state.hits.pulse_canvas.height, 4);
+    assert!(feed_state.hits.pulse_canvas.bottom() < feed_state.hits.i9_metrics_toggle.y);
+    assert!(feed_state.hits.soundboard_section_toggle.y < feed_state.hits.pulse_section_toggle.y);
+    assert!(!syncing.graphics.is_empty());
     assert!(!feed_state.pulse_animation_active());
+
+    let header_row: String = syncing
+        .cells
+        .chunks(syncing.width as usize)
+        .nth(feed_state.hits.pulse_section_toggle.y as usize)
+        .unwrap()[..25]
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(header_row.contains("▾ pulse"));
+    assert!(!header_row.contains('∿'));
+
     let kpi_y = feed_state.hits.pulse_section_toggle.y + 1;
     let sync_kpi: String = syncing
         .cells
@@ -1087,6 +1070,35 @@ fn sidebar_pulse_section_renders_above_i9_switches_ranges_and_emits_kitty_graphi
         .map(|cell| cell.symbol.as_str())
         .collect();
     assert!(sync_kpi.contains("sync..."));
+
+    let toggle = feed_state.hits.pulse_section_toggle;
+    let collapsed =
+        feed_state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(feed_state.pulse_collapsed);
+    assert_eq!(collapsed.ui_sound, Some(crate::sound::UiSound::Toggle));
+    let collapsed_frame = feed_state
+        .compose(120, 64)
+        .expect("collapsed pulse compose");
+    assert!(feed_state.hits.pulse_canvas.is_empty());
+    let cleanup =
+        String::from_utf8_lossy(&collapsed_frame.graphics.into_inline_bytes()).into_owned();
+    assert!(cleanup.contains("a=d,d=I,i="));
+
+    let toggle_expand = feed_state.hits.pulse_section_toggle;
+    let _ =
+        feed_state.handle_raw_events(vec![crate::raw_input::RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle_expand.x + 1,
+            row: toggle_expand.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(!feed_state.pulse_collapsed);
+    feed_state.compose(120, 64).expect("re-expanded pulse");
 
     let payload = super::super::pulse_metrics::PulseFeedPayload {
         label: "bal".into(),

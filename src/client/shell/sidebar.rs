@@ -243,6 +243,7 @@ pub(crate) fn render_sidebar(
         state.sidebar_section_split,
         state.agents_section_collapsed,
         state.soundboard_collapsed,
+        state.pulse_metrics.is_enabled(),
         state.pulse_collapsed,
         state.i9_metrics.enabled,
         state.i9_metrics_collapsed,

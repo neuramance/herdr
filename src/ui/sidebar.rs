@@ -73,8 +73,12 @@ pub(crate) fn soundboard_sidebar_section_height(
     }
 }
 
-pub(crate) fn pulse_sidebar_section_height(total_height: u16, pulse_collapsed: bool) -> u16 {
-    if total_height < 44 {
+pub(crate) fn pulse_sidebar_section_height(
+    total_height: u16,
+    pulse_enabled: bool,
+    pulse_collapsed: bool,
+) -> u16 {
+    if !pulse_enabled || total_height < 44 {
         return 0;
     }
     if pulse_collapsed {
@@ -150,6 +154,7 @@ pub(crate) fn expanded_sidebar_sections_with_metrics(
     split_ratio: f32,
     agents_collapsed: bool,
     soundboard_collapsed: bool,
+    pulse_enabled: bool,
     pulse_collapsed: bool,
     i9_enabled: bool,
     i9_collapsed: bool,
@@ -161,7 +166,7 @@ pub(crate) fn expanded_sidebar_sections_with_metrics(
         return ExpandedSidebarSections::default();
     }
     let soundboard_height = soundboard_sidebar_section_height(content.height, soundboard_collapsed);
-    let pulse_height = pulse_sidebar_section_height(content.height, pulse_collapsed);
+    let pulse_height = pulse_sidebar_section_height(content.height, pulse_enabled, pulse_collapsed);
     let m4_height = m4_sidebar_section_height(content.height, m4_enabled, m4_collapsed);
     let i9_height = i9_sidebar_section_height_with_below(
         content.height,

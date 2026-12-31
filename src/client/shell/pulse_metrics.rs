@@ -517,8 +517,12 @@ impl PulseMetricsState {
         self.feed_version = self.feed_version.wrapping_add(1);
     }
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.feed_configured
+    }
+
     pub(crate) fn animates_on_timer(&self) -> bool {
-        !self.feed_configured
+        false
     }
 
     pub(crate) fn active_range_index(&self) -> Option<usize> {

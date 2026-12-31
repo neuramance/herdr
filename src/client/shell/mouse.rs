@@ -39,8 +39,11 @@ impl ClientShellState {
         );
         let soundboard_height =
             crate::ui::soundboard_sidebar_section_height(divider.height, self.soundboard_collapsed);
-        let pulse_height =
-            crate::ui::pulse_sidebar_section_height(divider.height, self.pulse_collapsed);
+        let pulse_height = crate::ui::pulse_sidebar_section_height(
+            divider.height,
+            self.pulse_metrics.is_enabled(),
+            self.pulse_collapsed,
+        );
         let available = divider
             .height
             .saturating_sub(m4_height)
