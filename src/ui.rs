@@ -20,7 +20,8 @@ pub(crate) use self::panes::popup_pane_rects;
 use self::panes::resize_popup_pane;
 pub(crate) use self::panes::{
     apply_pane_chrome, new_layout_terminal_sizes, new_pane_terminal_size, pane_inner_rect,
-    pane_is_scrolled_back, render_selection_highlight, NewPanePlacement,
+    pane_is_scrolled_back, render_selection_highlight, render_selection_highlight_in_frame,
+    NewPanePlacement,
 };
 pub(crate) use self::release_notes::{
     product_announcement_display_lines, product_announcement_scroll_metrics,
@@ -33,8 +34,9 @@ pub(crate) use self::scrollbar::{
     scrollbar_thumb_grab_offset,
 };
 pub(crate) use self::sidebar::{
-    agent_panel_entries_from, expanded_sidebar_sections_with_i9, i9_sidebar_section_height,
-    pulse_sidebar_section_height, resolved_token_spans, sidebar_agent_rows, sidebar_space_rows,
+    agent_panel_entries_from, expanded_sidebar_sections_with_metrics,
+    i9_sidebar_section_height_with_below, m4_sidebar_section_height, pulse_sidebar_section_height,
+    resolved_token_spans, sidebar_agent_rows, sidebar_space_rows,
     soundboard_sidebar_section_height, AgentPanelEntry, AgentTokenContext, ResolvedToken,
     ResolvedTokenKind, SpaceTokenContext,
 };

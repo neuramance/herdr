@@ -236,32 +236,15 @@ fn unix_stdin_reader_loop(
                     return;
                 }
 
-                let timeout_ms =
-                    framer.idle_flush_timeout_ms(host_mouse_capture_active.load(Ordering::Acquire));
-                if stdin_read_ready(&reader, timeout_ms) == Some(false) {
-                    let had_pending = framer.has_pending_input();
-                    let chunks = framer.flush_timeout();
-                    let held_escape = had_pending && chunks.is_empty();
-                    let sgr_pixels = pending_mode
-                        .unwrap_or_else(|| host_sgr_pixels_active.load(Ordering::Acquire));
-                    if !framer.has_pending_input() {
-                        pending_mode = None;
-                    }
-                    if !send_unix_input_chunks(
-                        chunks,
-                        &event_tx,
-                        &mut pending_palette,
-                        sgr_pixels,
-                        last_geometry,
-                    ) || !flush_unix_palette_input(&event_tx, &mut pending_palette)
-                    {
-                        return;
-                    }
-                    if held_escape
-                        && stdin_read_ready(&reader, framer.held_input_flush_timeout_ms())
-                            == Some(false)
-                    {
+                if framer.needs_idle_flush() || !pending_palette.is_empty() {
+                    let timeout_ms = framer
+                        .idle_flush_timeout_ms(host_mouse_capture_active.load(Ordering::Acquire));
+                    if stdin_read_ready(&reader, timeout_ms) == Some(false) {
+                        let had_pending = framer.has_pending_input();
                         let chunks = framer.flush_timeout();
+                        let held_escape = had_pending && chunks.is_empty();
+                        let sgr_pixels = pending_mode
+                            .unwrap_or_else(|| host_sgr_pixels_active.load(Ordering::Acquire));
                         if !framer.has_pending_input() {
                             pending_mode = None;
                         }
@@ -271,8 +254,27 @@ fn unix_stdin_reader_loop(
                             &mut pending_palette,
                             sgr_pixels,
                             last_geometry,
-                        ) {
+                        ) || !flush_unix_palette_input(&event_tx, &mut pending_palette)
+                        {
                             return;
+                        }
+                        if held_escape
+                            && stdin_read_ready(&reader, framer.held_input_flush_timeout_ms())
+                                == Some(false)
+                        {
+                            let chunks = framer.flush_timeout();
+                            if !framer.has_pending_input() {
+                                pending_mode = None;
+                            }
+                            if !send_unix_input_chunks(
+                                chunks,
+                                &event_tx,
+                                &mut pending_palette,
+                                sgr_pixels,
+                                last_geometry,
+                            ) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -314,10 +316,11 @@ fn send_unix_input_chunks(
     geometry: Option<crate::input::mouse::HostGeometry>,
 ) -> bool {
     for data in chunks {
-        let palette_response = std::str::from_utf8(&data)
-            .ok()
-            .and_then(crate::terminal_theme::parse_palette_color_response)
-            .is_some();
+        let palette_response = data.starts_with(b"\x1b]")
+            && std::str::from_utf8(&data)
+                .ok()
+                .and_then(crate::terminal_theme::parse_palette_color_response)
+                .is_some();
         if palette_response {
             pending_palette.push(data);
             if pending_palette.len() == 256 && !flush_unix_palette_input(event_tx, pending_palette)
@@ -326,10 +329,11 @@ fn send_unix_input_chunks(
             }
             continue;
         }
-        let default_color_response = std::str::from_utf8(&data)
-            .ok()
-            .and_then(crate::terminal_theme::parse_default_color_response)
-            .is_some();
+        let default_color_response = data.starts_with(b"\x1b]")
+            && std::str::from_utf8(&data)
+                .ok()
+                .and_then(crate::terminal_theme::parse_default_color_response)
+                .is_some();
         if !default_color_response && !flush_unix_palette_input(event_tx, pending_palette) {
             return false;
         }

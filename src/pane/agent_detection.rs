@@ -11,6 +11,31 @@ pub(super) const STABLE_VISIBLE_SIGNAL_REFRESH: std::time::Duration =
     std::time::Duration::from_millis(800);
 pub(super) const AGENT_STARTUP_GRACE_WINDOW: std::time::Duration =
     std::time::Duration::from_secs(3);
+const AGENT_DETECT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
+
+pub(crate) fn agent_startup_grace_window() -> std::time::Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_AGENT_STARTUP_GRACE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    AGENT_STARTUP_GRACE_WINDOW
+}
+
+pub(crate) fn agent_detect_poll_interval() -> std::time::Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_DETECT_POLL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    AGENT_DETECT_POLL_INTERVAL
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DetectionPublishState {
@@ -703,5 +728,17 @@ mod tests {
         mark_detection_content_changed(&seq);
 
         assert_eq!(seq.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn agent_detection_timing_defaults_match_production_constants() {
+        assert_eq!(
+            AGENT_STARTUP_GRACE_WINDOW,
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(
+            AGENT_DETECT_POLL_INTERVAL,
+            std::time::Duration::from_millis(300)
+        );
     }
 }

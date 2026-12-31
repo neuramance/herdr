@@ -92,6 +92,7 @@ impl ClientShellState {
             soundboard_collapsed: self.soundboard_collapsed.then_some(true),
             pulse_collapsed: self.pulse_collapsed.then_some(true),
             i9_metrics_collapsed: self.i9_metrics_collapsed.then_some(true),
+            m4_metrics_collapsed: self.m4_metrics_collapsed.then_some(true),
             collapsed_groups,
             remote_collapsed_groups,
         };

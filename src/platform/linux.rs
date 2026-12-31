@@ -346,6 +346,14 @@ fn shell_quote(value: &str) -> String {
 
 /// Collect the foreground terminal job for a given child PID.
 pub(crate) fn available_pane_shell(child_pid: u32) -> Option<String> {
+    if child_pid == 0 {
+        return None;
+    }
+    if let Some(fg_pgid) = foreground_process_group_id(child_pid) {
+        if fg_pgid != child_pid {
+            return None;
+        }
+    }
     super::available_pane_shell_from_job(child_pid, foreground_job(child_pid)?)
 }
 
@@ -1047,6 +1055,15 @@ fn read_clipboard_image_with_spawned_command_max(
     )
 }
 
+#[cfg(test)]
+fn read_clipboard_image_with_spawned_command_timeout(
+    command: Command,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    read_clipboard_image_until(command, max_bytes, std::time::Instant::now() + timeout)
+}
+
 fn clipboard_commands() -> Vec<ClipboardCommand> {
     let mut commands = Vec::new();
 
@@ -1130,6 +1147,15 @@ fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
         bytes,
         std::time::Instant::now() + clipboard::TIMEOUT,
     )
+}
+
+#[cfg(test)]
+fn run_clipboard_command_with_timeout(
+    command: &ClipboardCommand,
+    bytes: &[u8],
+    timeout: std::time::Duration,
+) -> bool {
+    run_clipboard_command_until(command, bytes, std::time::Instant::now() + timeout)
 }
 
 #[cfg(test)]
@@ -1773,7 +1799,7 @@ mod tests {
             std::env::set_var("HERDR_TEST_WL_COPY_ARGS", &args);
         }
 
-        for delay in ["", "sleep 0.3"] {
+        for delay in ["", "sleep 0.05"] {
             std::fs::write(
                 &fake_wl_copy,
                 format!("#!/bin/sh\ncat >/dev/null\n{delay}\nexit 0\n"),
@@ -1801,20 +1827,30 @@ mod tests {
                 program: "wl-copy",
                 args: &["--type", "text/plain;charset=utf-8"],
             };
-            let _ = result_tx.send(run_clipboard_command(&command, b"clipboard text"));
+            let _ = result_tx.send(run_clipboard_command_with_timeout(
+                &command,
+                b"clipboard text",
+                clipboard::TEST_TIMEOUT,
+            ));
         });
 
         let marker_deadline = Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && Instant::now() < marker_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let owner_pid: i32 = std::fs::read_to_string(&marker)
-            .expect("fake wl-copy should enter its clipboard-owner phase")
-            .parse()
-            .expect("owner pid should be numeric");
+        let owner_pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|value| value.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < marker_deadline,
+                "fake wl-copy should enter its clipboard-owner phase"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
         cleanup.owner_pid = Some(owner_pid);
         let reported_success = result_rx
-            .recv_timeout(Duration::from_secs(7))
+            .recv_timeout(Duration::from_secs(2))
             .expect("clipboard write must finish within its deadline");
         let actual_payload = std::fs::read(&payload).expect("fake wl-copy should record stdin");
         let actual_args = std::fs::read_to_string(&args).expect("fake wl-copy should record args");
@@ -1825,7 +1861,7 @@ mod tests {
         }
         let reap_deadline = Instant::now() + Duration::from_secs(2);
         while process_exists(owner_pid as u32) && Instant::now() < reap_deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         let owner_was_reaped = !process_exists(owner_pid as u32);
         cleanup.owner_pid = None;

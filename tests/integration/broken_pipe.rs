@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output, Stdio};

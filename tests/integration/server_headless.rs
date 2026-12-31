@@ -1,31 +1,30 @@
 //! Integration tests for headless server mode.
 
-#![cfg(unix)]
-
-pub mod support;
+use crate::support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use support::{
+use crate::support::{
     cleanup_test_base, client_handshake, register_runtime_dir, register_spawned_herdr_pid,
     unregister_spawned_herdr_pid, CURRENT_PROTOCOL,
 };
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 fn unique_test_dir() -> PathBuf {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PathBuf::from(format!(
-        "/tmp/herdr-server-test-{}-{nanos}",
+        "/tmp/herdr-server-test-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
@@ -69,13 +68,6 @@ fn cleanup_spawned_herdr(spawned: SpawnedHerdr, base: PathBuf) {
     cleanup_test_base(&base);
 }
 
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn wait_for_socket(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -102,7 +94,23 @@ fn spawn_server(
     config_home: &Path,
     runtime_dir: &Path,
     api_socket_path: &Path,
+    client_socket_path: &Path,
+) -> SpawnedHerdr {
+    spawn_server_with_env(
+        config_home,
+        runtime_dir,
+        api_socket_path,
+        client_socket_path,
+        &[],
+    )
+}
+
+fn spawn_server_with_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    api_socket_path: &Path,
     _client_socket_path: &Path,
+    extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
@@ -131,6 +139,9 @@ fn spawn_server(
     cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
     cmd.env_remove("HERDR_ENV");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_herdr_pid(child.process_id());
@@ -160,7 +171,6 @@ fn ping_socket(socket_path: &Path) -> String {
 
 #[test]
 fn server_creates_both_sockets() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -193,7 +203,6 @@ fn server_creates_both_sockets() {
 
 #[test]
 fn server_starts_without_terminal() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -215,30 +224,7 @@ fn server_starts_without_terminal() {
 }
 
 #[test]
-fn server_api_responds_to_ping() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let api_socket = runtime_dir.join("herdr.sock");
-    let client_socket = runtime_dir.join("herdr-client.sock");
-
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
-    wait_for_socket(&api_socket, Duration::from_secs(10));
-
-    // Ping the API socket.
-    let response = ping_socket(&api_socket);
-    assert!(
-        response.contains("pong"),
-        "API should respond to ping: {response}"
-    );
-
-    cleanup_spawned_herdr(spawned, base);
-}
-
-#[test]
 fn server_removes_client_socket_on_exit() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -272,7 +258,6 @@ fn server_removes_client_socket_on_exit() {
 
 #[test]
 fn server_cleans_up_stale_client_socket() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -303,7 +288,6 @@ fn server_cleans_up_stale_client_socket() {
 
 #[test]
 fn server_persists_after_client_disconnect() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -335,7 +319,6 @@ fn server_persists_after_client_disconnect() {
 
 #[test]
 fn duplicate_server_start_fails_gracefully() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -382,7 +365,6 @@ fn duplicate_server_start_fails_gracefully() {
 
 #[test]
 fn client_handshake_succeeds() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -415,7 +397,6 @@ fn client_handshake_succeeds() {
 
 #[test]
 fn client_handshake_rejects_incompatible_version() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -446,7 +427,6 @@ fn client_handshake_rejects_incompatible_version() {
 
 #[test]
 fn client_handshake_clamps_small_terminal_size() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -478,14 +458,19 @@ fn no_hello_client_closed_within_five_seconds() {
     // Client connection that sends no Hello is closed within 5 seconds.
     // The server sets a handshake timeout of 4 seconds to guarantee the connection
     // is closed within the 5-second deadline even with OS overhead.
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("herdr.sock");
     let client_socket = runtime_dir.join("herdr-client.sock");
 
-    let spawned = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
+    let spawned = spawn_server_with_env(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &client_socket,
+        &[("HERDR_TEST_HANDSHAKE_TIMEOUT_MS", "200")],
+    );
     wait_for_socket(&api_socket, Duration::from_secs(10));
     wait_for_file(&client_socket, Duration::from_secs(10));
 
@@ -576,7 +561,6 @@ fn wait_for_log_line(path: &Path, needle: &str, timeout: Duration) -> String {
 
 #[test]
 fn server_survives_hangup_and_logs_why_it_stops() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -622,7 +606,6 @@ fn server_survives_hangup_and_logs_why_it_stops() {
 
 #[test]
 fn server_stop_request_logs_its_caller() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");

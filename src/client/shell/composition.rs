@@ -227,6 +227,9 @@ impl ClientShellState {
             i9_metrics: &self.i9_metrics,
             i9_metrics_collapsed: self.i9_metrics_collapsed,
             i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+            m4_metrics: &self.m4_metrics,
+            m4_metrics_collapsed: self.m4_metrics_collapsed,
+            m4_metrics_toggle_hovered: self.m4_metrics_toggle_hovered,
             pulse_metrics: &self.pulse_metrics,
             pulse_collapsed: self.pulse_collapsed,
             pulse_toggle_hovered: self.pulse_toggle_hovered,
@@ -361,7 +364,7 @@ impl ClientShellState {
         if layout.sidebar.is_empty() {
             return None;
         }
-        let sections = crate::ui::expanded_sidebar_sections_with_i9(
+        let sections = crate::ui::expanded_sidebar_sections_with_metrics(
             layout.sidebar,
             self.sidebar_section_split,
             self.agents_section_collapsed,
@@ -369,6 +372,8 @@ impl ClientShellState {
             self.pulse_collapsed,
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
+            self.m4_metrics.enabled,
+            self.m4_metrics_collapsed,
         );
         let pulse_area = sections.pulse_metrics;
         let canvas_rect = super::pulse_metrics::pulse_canvas_rect(pulse_area, self.pulse_collapsed);
@@ -388,6 +393,7 @@ impl ClientShellState {
         let width_usize = usize::from(cols);
         let use_kitty = self.uses_kitty_pulse_canvas();
         let mut patch_rows = Vec::new();
+        let pulse_shares_bottom = sections.i9_metrics.is_empty() && sections.m4_metrics.is_empty();
         if use_kitty {
             let text_rows = super::pulse_metrics::render_pulse_text_rows(
                 &mut self.compose_buffer,
@@ -395,7 +401,7 @@ impl ClientShellState {
                 &self.pulse_metrics,
                 &self.config,
                 self.hovered_pulse_range,
-                sections.i9_metrics.is_empty(),
+                pulse_shares_bottom,
                 &mut self.hits,
             );
             for y in text_rows.into_iter().flatten() {
@@ -460,7 +466,7 @@ impl ClientShellState {
                     toggle_hovered: self.pulse_toggle_hovered,
                     hovered_range: self.hovered_pulse_range,
                     use_kitty_canvas: false,
-                    shares_bottom_row: sections.i9_metrics.is_empty(),
+                    shares_bottom_row: pulse_shares_bottom,
                 },
                 &mut self.hits,
             );
@@ -492,6 +498,24 @@ impl ClientShellState {
         cols: u16,
         rows: u16,
     ) -> Option<ClientComposedSurfacePatch> {
+        self.compose_metrics_section_patch(cols, rows, false)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn compose_m4_metrics_patch(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Option<ClientComposedSurfacePatch> {
+        self.compose_metrics_section_patch(cols, rows, true)
+    }
+
+    fn compose_metrics_section_patch(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        m4_section: bool,
+    ) -> Option<ClientComposedSurfacePatch> {
         if self.last_composed_size != Some((cols, rows))
             || self.mode != ClientShellMode::Terminal
             || self.overlay.is_some()
@@ -517,7 +541,7 @@ impl ClientShellState {
         if layout.sidebar.is_empty() {
             return None;
         }
-        let sections = crate::ui::expanded_sidebar_sections_with_i9(
+        let sections = crate::ui::expanded_sidebar_sections_with_metrics(
             layout.sidebar,
             self.sidebar_section_split,
             self.agents_section_collapsed,
@@ -525,8 +549,14 @@ impl ClientShellState {
             self.pulse_collapsed,
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
+            self.m4_metrics.enabled,
+            self.m4_metrics_collapsed,
         );
-        let i9_area = sections.i9_metrics;
+        let section_area = if m4_section {
+            sections.m4_metrics
+        } else {
+            sections.i9_metrics
+        };
         let cursor = surface.frame.cursor.as_ref().and_then(|cursor| {
             let copy_w = surface.frame.width.min(layout.pane_surface.width);
             let copy_h = surface.frame.height.min(layout.pane_surface.height);
@@ -537,7 +567,7 @@ impl ClientShellState {
                 shape: cursor.shape,
             })
         });
-        if i9_area.is_empty() {
+        if section_area.is_empty() {
             return Some(ClientComposedSurfacePatch {
                 rows: Vec::new(),
                 cursor,
@@ -546,27 +576,41 @@ impl ClientShellState {
         let palette = &self.config.palette;
         let width_usize = usize::from(cols);
         let bg_style = Style::default().fg(palette.text).bg(palette.sidebar_bg);
-        for y in i9_area.y..i9_area.bottom() {
+        for y in section_area.y..section_area.bottom() {
             let row_start = usize::from(y) * width_usize;
-            for x in i9_area.x..i9_area.right() {
+            for x in section_area.x..section_area.right() {
                 let cell = &mut self.compose_buffer.content[row_start + usize::from(x)];
                 cell.reset();
                 cell.set_style(bg_style);
             }
         }
-        self.hits.i9_metrics_toggle = Rect::default();
-        super::i9_metrics::render_i9_metrics_section(
-            &mut self.compose_buffer,
-            i9_area,
-            &self.i9_metrics,
-            &self.config,
-            self.i9_metrics_collapsed,
-            self.i9_metrics_toggle_hovered,
-            &mut self.hits,
-        );
+        if m4_section {
+            self.hits.m4_metrics_toggle = Rect::default();
+            super::m4_metrics::render_m4_metrics_section(
+                &mut self.compose_buffer,
+                section_area,
+                &self.m4_metrics,
+                &self.config,
+                self.m4_metrics_collapsed,
+                self.m4_metrics_toggle_hovered,
+                &mut self.hits,
+            );
+        } else {
+            self.hits.i9_metrics_toggle = Rect::default();
+            super::i9_metrics::render_i9_metrics_section(
+                &mut self.compose_buffer,
+                section_area,
+                &self.i9_metrics,
+                &self.config,
+                self.i9_metrics_collapsed,
+                self.i9_metrics_toggle_hovered,
+                sections.m4_metrics.is_empty(),
+                &mut self.hits,
+            );
+        }
         if self.hits.sidebar_toggle.width > 0
             && self.hits.sidebar_toggle.height > 0
-            && self.hits.sidebar_toggle.intersects(i9_area)
+            && self.hits.sidebar_toggle.intersects(section_area)
         {
             render::put_text(
                 &mut self.compose_buffer,
@@ -577,16 +621,16 @@ impl ClientShellState {
                 Style::default().fg(palette.overlay0),
             );
         }
-        let mut patch_rows = Vec::with_capacity(usize::from(i9_area.height));
-        for y in i9_area.y..i9_area.bottom() {
-            let start = usize::from(y) * width_usize + usize::from(i9_area.x);
-            let end = start + usize::from(i9_area.width);
+        let mut patch_rows = Vec::with_capacity(usize::from(section_area.height));
+        for y in section_area.y..section_area.bottom() {
+            let start = usize::from(y) * width_usize + usize::from(section_area.x);
+            let end = start + usize::from(section_area.width);
             let cells = self.compose_buffer.content[start..end]
                 .iter()
                 .map(crate::protocol::CellData::from_ratatui_cell)
                 .collect();
             patch_rows.push(crate::protocol::PaneSurfacePatchRow {
-                x: i9_area.x,
+                x: section_area.x,
                 y,
                 cells,
             });
@@ -681,6 +725,9 @@ impl ClientShellState {
                 i9_metrics: &self.i9_metrics,
                 i9_metrics_collapsed: self.i9_metrics_collapsed,
                 i9_metrics_toggle_hovered: self.i9_metrics_toggle_hovered,
+                m4_metrics: &self.m4_metrics,
+                m4_metrics_collapsed: self.m4_metrics_collapsed,
+                m4_metrics_toggle_hovered: self.m4_metrics_toggle_hovered,
                 pulse_metrics: &self.pulse_metrics,
                 pulse_collapsed: self.pulse_collapsed,
                 pulse_toggle_hovered: self.pulse_toggle_hovered,
@@ -835,7 +882,41 @@ impl ClientShellState {
             .copy_mode
             .as_ref()
             .is_some_and(|copy_mode| !copy_mode.search_matches.is_empty());
-        if has_selection || has_search {
+        if has_selection && !has_search {
+            for hit in &self.hits.panes {
+                let copy_surface_coherent =
+                    client_copy_surface_coherent(self.copy_mode.as_ref(), hit);
+                let selection_is_stale_copy_projection = !copy_surface_coherent
+                    && self.copy_mode.as_ref().is_some_and(|copy_mode| {
+                        copy_mode.pane_id == hit.pane_id
+                            && self
+                                .selection
+                                .as_ref()
+                                .is_some_and(|selection| selection.pane_id == hit.pane_id)
+                    });
+                if !selection_is_stale_copy_projection {
+                    if let Some(selection) =
+                        self.selection.as_ref().filter(|s| s.pane_id == hit.pane_id)
+                    {
+                        for rect in selection.visible_rects(hit.inner_rect, hit.scroll) {
+                            occlusion.cover(rect);
+                        }
+                    }
+                    crate::ui::render_selection_highlight_in_frame(
+                        self.selection.as_ref(),
+                        &mut frame,
+                        &hit.pane_id,
+                        hit.inner_rect,
+                        hit.scroll,
+                        &self.config.palette,
+                        crate::terminal_theme::TerminalTheme {
+                            background: self.host_theme.background,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        } else if has_selection || has_search {
             let cursor = frame.cursor.clone();
             let mut composed = frame.to_ratatui_buffer()?;
             for hit in &self.hits.panes {
@@ -945,6 +1026,7 @@ impl ClientShellState {
             || active_lifecycle.is_some()
             || self.visible_endpoint_notice.is_some()
             || self.visible_notification.is_some()
+            || self.copy_feedback.is_some()
         {
             let cursor = frame.cursor.clone();
             let mut composed = frame.to_ratatui_buffer()?;
@@ -1012,32 +1094,29 @@ impl ClientShellState {
                 };
             }
             occlusion.cover(self.hits.notification_toast);
-            frame.replace_from_ratatui_buffer_preserving_effects(&composed, cursor);
-        }
-        if let Some(feedback) = self.copy_feedback.as_ref() {
-            let cursor = frame.cursor.clone();
-            let mut composed = frame.to_ratatui_buffer()?;
-            let base_offset = u16::from(has_config_diagnostic);
-            let feedback_area = if layout.mobile_header.is_empty() {
-                layout.pane_surface
-            } else {
-                Rect::new(0, 0, cols, rows)
-            };
-            let offset = crate::ui::copy_feedback_offset_for_toast(
-                feedback_area,
-                feedback,
-                base_offset,
-                self.config.clipboard_toast_position,
-                self.hits.notification_toast,
-            );
-            occlusion.cover(crate::ui::render_copy_feedback_buffer(
-                &mut composed,
-                feedback_area,
-                feedback,
-                offset,
-                self.config.clipboard_toast_position,
-                &self.config.palette,
-            ));
+            if let Some(feedback) = self.copy_feedback.as_ref() {
+                let base_offset = u16::from(has_config_diagnostic);
+                let feedback_area = if layout.mobile_header.is_empty() {
+                    layout.pane_surface
+                } else {
+                    Rect::new(0, 0, cols, rows)
+                };
+                let offset = crate::ui::copy_feedback_offset_for_toast(
+                    feedback_area,
+                    feedback,
+                    base_offset,
+                    self.config.clipboard_toast_position,
+                    self.hits.notification_toast,
+                );
+                occlusion.cover(crate::ui::render_copy_feedback_buffer(
+                    &mut composed,
+                    feedback_area,
+                    feedback,
+                    offset,
+                    self.config.clipboard_toast_position,
+                    &self.config.palette,
+                ));
+            }
             frame.replace_from_ratatui_buffer_preserving_effects(&composed, cursor);
         }
         self.hits.popup = None;

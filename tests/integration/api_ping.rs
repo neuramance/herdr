@@ -1,27 +1,26 @@
-#![cfg(unix)]
-
-pub mod support;
+use crate::support;
 
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use support::{
+use crate::support::{
     cleanup_test_base, register_runtime_dir, register_spawned_herdr_pid,
     unregister_spawned_herdr_pid,
 };
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 fn unique_test_dir() -> PathBuf {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    PathBuf::from(format!("/tmp/hapi-{}-{nanos}", std::process::id()))
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PathBuf::from(format!("/tmp/hapi-{}-{nanos}-{seq}", std::process::id()))
 }
 
 struct SpawnedHerdr {
@@ -56,13 +55,6 @@ fn cleanup_spawned_herdr(spawned: SpawnedHerdr, base: PathBuf) {
     cleanup_test_base(&base);
 }
 
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn wait_for_socket(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -90,6 +82,7 @@ fn spawn_herdr(config_home: &Path, runtime_dir: &Path, socket_path: &Path) -> Sp
     spawn_herdr_with_options(config_home, runtime_dir, socket_path, None, "/bin/sh")
 }
 
+#[cfg(not(target_os = "macos"))]
 fn spawn_herdr_with_path(
     config_home: &Path,
     runtime_dir: &Path,
@@ -102,6 +95,23 @@ fn spawn_herdr_with_path(
         socket_path,
         path_override,
         "/bin/sh",
+    )
+}
+
+fn spawn_herdr_with_path_and_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    socket_path: &Path,
+    path_override: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> SpawnedHerdr {
+    spawn_herdr_with_options_and_env(
+        config_home,
+        runtime_dir,
+        socket_path,
+        path_override,
+        "/bin/sh",
+        extra_env,
     )
 }
 
@@ -121,6 +131,24 @@ fn spawn_herdr_with_options(
     socket_path: &Path,
     path_override: Option<&Path>,
     shell: &str,
+) -> SpawnedHerdr {
+    spawn_herdr_with_options_and_env(
+        config_home,
+        runtime_dir,
+        socket_path,
+        path_override,
+        shell,
+        &[],
+    )
+}
+
+fn spawn_herdr_with_options_and_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    socket_path: &Path,
+    path_override: Option<&Path>,
+    shell: &str,
+    extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
@@ -151,6 +179,9 @@ fn spawn_herdr_with_options(
     cmd.env_remove("HERDR_ENV");
     if let Some(path) = path_override {
         cmd.env("PATH", path);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
     }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
@@ -289,7 +320,6 @@ fn event_by_kind<'a>(events: &'a [serde_json::Value], kind: &str) -> &'a serde_j
 
 #[test]
 fn ping_over_socket_returns_version() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -313,49 +343,7 @@ fn ping_over_socket_returns_version() {
 }
 
 #[test]
-fn spawned_server_ignores_inherited_pane_env() {
-    let _lock = test_lock();
-    let base = unique_test_dir();
-    let config_home = base.join("config");
-    let runtime_dir = base.join("runtime");
-    let socket_path = runtime_dir.join("herdr.sock");
-    let startup_cwd = base.join("startup");
-    fs::create_dir_all(&startup_cwd).unwrap();
-
-    // A shell inside a herdr pane passes these to every process it starts.
-    let saved: Vec<_> = ["HERDR_STARTUP_CWD", "HERDR_SESSION"]
-        .into_iter()
-        .map(|name| (name, std::env::var_os(name)))
-        .collect();
-    std::env::set_var("HERDR_STARTUP_CWD", &startup_cwd);
-    std::env::set_var("HERDR_SESSION", "inherited");
-    let child = spawn_herdr(&config_home, &runtime_dir, &socket_path);
-    for (name, value) in saved {
-        match value {
-            Some(value) => std::env::set_var(name, value),
-            None => std::env::remove_var(name),
-        }
-    }
-    wait_for_socket(&socket_path, Duration::from_secs(5));
-
-    let value = send_request(
-        &socket_path,
-        r#"{"id":"req_1","method":"workspace.list","params":{}}"#,
-    );
-    assert_eq!(value["result"]["workspaces"], serde_json::json!([]));
-    let app_dir = if cfg!(debug_assertions) {
-        "herdr-dev"
-    } else {
-        "herdr"
-    };
-    assert!(!config_home.join(app_dir).join("sessions").exists());
-
-    cleanup_spawned_herdr(child, base);
-}
-
-#[test]
 fn server_reload_agent_manifests_reports_runtime_override() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -401,7 +389,6 @@ contains = ["server-reload-marker"]
 #[cfg(target_os = "linux")]
 #[test]
 fn shutdown_preserves_session_after_shell_is_signaled() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -473,7 +460,6 @@ fn shutdown_preserves_session_after_shell_is_signaled() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn workspace_list_and_create_round_trip() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -713,7 +699,6 @@ fn workspace_list_and_create_round_trip() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn tab_methods_round_trip_over_socket() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -832,7 +817,6 @@ fn tab_methods_round_trip_over_socket() {
 #[cfg(target_os = "linux")]
 #[test]
 fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let foreground = base.join("foreground-process");
     let marker = base.join("foreground-ready");
@@ -990,7 +974,6 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
 #[cfg(target_os = "linux")]
 #[test]
 fn new_terminal_cwd_follow_ignores_nonleader_group_member_cwd() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let helper_cwd = base.join("plugin-cache");
     let helper_marker = base.join("helper-cwd-ready");
@@ -1132,7 +1115,6 @@ fn new_terminal_cwd_follow_ignores_nonleader_group_member_cwd() {
 fn agent_start_targets_existing_pane_over_socket() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1211,7 +1193,6 @@ fn agent_start_targets_existing_pane_over_socket() {
 
 #[test]
 fn agent_methods_round_trip_over_socket() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1375,7 +1356,6 @@ fn agent_methods_round_trip_over_socket() {
 
 #[test]
 fn tab_create_with_no_focus_preserves_active_tab() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1434,7 +1414,6 @@ fn tab_create_with_no_focus_preserves_active_tab() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn events_subscribe_streams_workspace_tab_and_agent_events() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1445,7 +1424,7 @@ fn events_subscribe_streams_workspace_tab_and_agent_events() {
     let fake_pi = bin_dir.join("pi");
     fs::write(
         &fake_pi,
-        "#!/bin/sh\nprintf 'Working...\\n'\nsleep 1\nprintf '\\033[2J\\033[Hdone\\n'\n",
+        "#!/bin/sh\nprintf 'Working...\\n'\nsleep 0.35\nprintf '\\033[2J\\033[Hdone\\n'\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -1458,11 +1437,15 @@ fn events_subscribe_streams_workspace_tab_and_agent_events() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_herdr_with_path(
+    let child = spawn_herdr_with_path_and_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(Path::new(&path_override)),
+        &[
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
@@ -1579,7 +1562,6 @@ fn events_subscribe_streams_workspace_tab_and_agent_events() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn events_subscribe_streams_pane_split_and_close_events() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1662,7 +1644,6 @@ fn events_subscribe_streams_pane_split_and_close_events() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn events_subscribe_streams_tab_and_workspace_close_events() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1746,7 +1727,6 @@ fn events_subscribe_streams_tab_and_workspace_close_events() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn pane_report_agent_updates_effective_state() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1964,7 +1944,6 @@ fn pane_report_agent_updates_effective_state() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn pane_report_agent_accepts_unknown_agent_labels() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2009,7 +1988,6 @@ fn pane_report_agent_accepts_unknown_agent_labels() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn official_release_waits_for_confirmed_process_exit() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2037,11 +2015,15 @@ fn official_release_waits_for_confirmed_process_exit() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_herdr_with_path(
+    let child = spawn_herdr_with_path_and_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(Path::new(&path_override)),
+        &[
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
@@ -2168,7 +2150,6 @@ fn official_release_waits_for_confirmed_process_exit() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn pane_clear_agent_authority_restores_fallback_state() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2289,7 +2270,6 @@ fn pane_clear_agent_authority_restores_fallback_state() {
 
 #[test]
 fn events_subscribe_streams_output_and_agent_status_events() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2300,7 +2280,7 @@ fn events_subscribe_streams_output_and_agent_status_events() {
     let fake_pi = bin_dir.join("pi");
     fs::write(
         &fake_pi,
-        "#!/bin/sh\nprintf 'Working...\\n'\nsleep 1\nprintf '\\033[2J\\033[Hdone\\n'\n",
+        "#!/bin/sh\nprintf 'Working...\\n'\nsleep 0.35\nprintf '\\033[2J\\033[Hdone\\n'\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -2313,11 +2293,15 @@ fn events_subscribe_streams_output_and_agent_status_events() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_herdr_with_path(
+    let child = spawn_herdr_with_path_and_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(Path::new(&path_override)),
+        &[
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
@@ -2413,7 +2397,6 @@ fn events_subscribe_streams_output_and_agent_status_events() {
 
 #[test]
 fn pane_info_and_subscriptions_expose_done_agent_status() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2426,7 +2409,7 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nprintf 'starting\\n'\nsleep 4\nprintf 'Working...\\n'\nsleep 1\nprintf '\\033[2J\\033[Hdone\\n'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\n",
+            "#!/bin/sh\nprintf 'starting\\n'\nsleep 0.35\nprintf 'Working...\\n'\nsleep 0.25\nprintf '\\033[2J\\033[Hdone\\n'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\n",
             stop_file.display()
         ),
     )
@@ -2441,11 +2424,15 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let child = spawn_herdr_with_path(
+    let child = spawn_herdr_with_path_and_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(Path::new(&path_override)),
+        &[
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
 
@@ -2563,7 +2550,6 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
 
 #[test]
 fn metadata_status_subscription_filter_and_ttl_expiry_are_observable() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");

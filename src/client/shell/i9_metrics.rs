@@ -1,6 +1,4 @@
 use std::io;
-#[cfg(test)]
-use std::io::{BufRead, Read};
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -76,14 +74,14 @@ pub(crate) enum I9MetricsUpdate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MetricLevel {
+pub(super) enum MetricLevel {
     Good,
     High,
     Critical,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeaderDot {
+pub(super) enum HeaderDot {
     Open(MetricLevel),
     OpenMuted,
     Connecting,
@@ -91,13 +89,13 @@ enum HeaderDot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CompactText {
+pub(super) struct CompactText {
     bytes: [u8; 8],
     len: u8,
 }
 
 impl CompactText {
-    fn from_str(text: &str) -> Self {
+    pub(super) fn from_str(text: &str) -> Self {
         let mut bytes = [0u8; 8];
         let mut len = 0usize;
         for ch in text.chars() {
@@ -114,21 +112,21 @@ impl CompactText {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub(super) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RenderedMetricRow {
-    label: &'static str,
-    value: CompactText,
-    value_level: Option<MetricLevel>,
-    value_unavailable: bool,
-    pct: CompactText,
-    pct_level: Option<MetricLevel>,
-    bar_pct: Option<u8>,
-    bar_level: Option<MetricLevel>,
+pub(super) struct RenderedMetricRow {
+    pub(super) label: &'static str,
+    pub(super) value: CompactText,
+    pub(super) value_level: Option<MetricLevel>,
+    pub(super) value_unavailable: bool,
+    pub(super) pct: CompactText,
+    pub(super) pct_level: Option<MetricLevel>,
+    pub(super) bar_pct: Option<u8>,
+    pub(super) bar_level: Option<MetricLevel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,148 +279,6 @@ pub(crate) fn parse_sse_event(event: &str, data: &str) -> Option<I9MetricsUpdate
             RawReading::Failed {} => Some(I9MetricsUpdate::GpuFailed),
         },
         _ => None,
-    }
-}
-
-#[cfg(test)]
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    out: &mut String,
-    max_bytes: usize,
-) -> io::Result<usize> {
-    out.clear();
-    let mut total = 0usize;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(total);
-        }
-        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
-            Some(pos) => (pos + 1, true),
-            None => (available.len(), false),
-        };
-        if total + consume > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sse line exceeds maximum length",
-            ));
-        }
-        let slice = std::str::from_utf8(&available[..consume])
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        out.push_str(slice);
-        reader.consume(consume);
-        total += consume;
-        if found_newline {
-            return Ok(total);
-        }
-    }
-}
-
-#[cfg(test)]
-struct ChunkedReader<R> {
-    inner: R,
-    remaining: usize,
-    done: bool,
-}
-
-#[cfg(test)]
-impl<R: BufRead> ChunkedReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            done: false,
-        }
-    }
-
-    fn read_chunk_size(&mut self) -> io::Result<usize> {
-        let mut line = String::new();
-        loop {
-            let read = read_bounded_line(&mut self.inner, &mut line, MAX_LINE_BYTES)?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "eof before chunk size",
-                ));
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let hex = trimmed.split(';').next().unwrap_or(trimmed).trim();
-            return usize::from_str_radix(hex, 16)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-        }
-    }
-
-    fn consume_chunk_terminator(&mut self) -> io::Result<()> {
-        let mut first = [0u8; 1];
-        self.inner.read_exact(&mut first)?;
-        match first[0] {
-            b'\n' => Ok(()),
-            b'\r' => {
-                let mut second = [0u8; 1];
-                self.inner.read_exact(&mut second)?;
-                if second[0] == b'\n' {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "expected LF after CR in chunk terminator",
-                    ))
-                }
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid chunk terminator",
-            )),
-        }
-    }
-
-    fn drain_trailers(&mut self) -> io::Result<()> {
-        let mut line = String::new();
-        for _ in 0..MAX_HEADER_LINES {
-            let read = read_bounded_line(&mut self.inner, &mut line, MAX_LINE_BYTES)?;
-            if read == 0 || line.trim().is_empty() {
-                return Ok(());
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "too many chunked trailers",
-        ))
-    }
-}
-
-#[cfg(test)]
-impl<R: BufRead> Read for ChunkedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done || buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let size = self.read_chunk_size()?;
-            if size == 0 {
-                self.done = true;
-                let _ = self.drain_trailers();
-                return Ok(0);
-            }
-            self.remaining = size;
-        }
-        let max_len = buf.len().min(self.remaining);
-        let read = self.inner.read(&mut buf[..max_len])?;
-        if read == 0 {
-            self.done = true;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "eof inside chunk body",
-            ));
-        }
-        self.remaining -= read;
-        if self.remaining == 0 {
-            self.consume_chunk_terminator()?;
-        }
-        Ok(read)
     }
 }
 
@@ -813,7 +669,7 @@ pub(in crate::client) fn spawn_i9_metrics_reader(
     control_tx
 }
 
-fn ratio_of(used: f64, total: f64) -> Option<f64> {
+pub(super) fn ratio_of(used: f64, total: f64) -> Option<f64> {
     if used.is_finite() && total.is_finite() && total > 0.0 {
         Some((used / total).max(0.0))
     } else {
@@ -821,7 +677,7 @@ fn ratio_of(used: f64, total: f64) -> Option<f64> {
     }
 }
 
-fn level_of(share: f64) -> MetricLevel {
+pub(super) fn level_of(share: f64) -> MetricLevel {
     if share >= CRITICAL_THRESHOLD {
         MetricLevel::Critical
     } else if share >= HIGH_THRESHOLD {
@@ -861,7 +717,7 @@ fn worst_share(state: &I9MetricsState) -> Option<f64> {
     worst
 }
 
-fn format_bytes_compact(bytes: f64) -> CompactText {
+pub(super) fn format_bytes_compact(bytes: f64) -> CompactText {
     if !bytes.is_finite() || bytes < 0.0 {
         return CompactText::from_str("  --");
     }
@@ -881,7 +737,7 @@ fn format_bytes_compact(bytes: f64) -> CompactText {
     CompactText::from_str(&text)
 }
 
-fn format_celsius_compact(celsius: f64) -> CompactText {
+pub(super) fn format_celsius_compact(celsius: f64) -> CompactText {
     if !celsius.is_finite() {
         return CompactText::from_str(" -°C");
     }
@@ -909,7 +765,7 @@ fn format_pct_compact(share: Option<f64>) -> (CompactText, Option<MetricLevel>, 
     (CompactText::from_str(&text), Some(level), Some(bar_pct))
 }
 
-fn make_rendered_row(
+pub(super) fn make_rendered_row(
     label: &'static str,
     share: Option<f64>,
     value: CompactText,
@@ -1076,20 +932,27 @@ fn render_bar(
     }
 }
 
-pub(super) fn render_i9_metrics_section(
+pub(super) struct MetricsSectionRender<'a> {
+    pub(super) title: &'static str,
+    pub(super) header_dot: HeaderDot,
+    pub(super) stale: bool,
+    pub(super) rows: &'a [RenderedMetricRow],
+    pub(super) collapsed: bool,
+    pub(super) toggle_hovered: bool,
+    pub(super) shares_bottom_row: bool,
+}
+
+pub(super) fn render_metrics_section(
     buffer: &mut Buffer,
     area: Rect,
-    state: &I9MetricsState,
     config: &ClientShellConfig,
-    collapsed: bool,
-    toggle_hovered: bool,
-    hits: &mut ShellHitMap,
+    section: MetricsSectionRender<'_>,
+    toggle_hit: &mut Rect,
 ) {
-    if area.is_empty() || !state.enabled {
+    if area.is_empty() {
         return;
     }
     let palette = &config.palette;
-    let display = state.display_snapshot();
     put_repeated_chunk(
         buffer,
         area.x,
@@ -1103,13 +966,17 @@ pub(super) fn render_i9_metrics_section(
         return;
     }
     let header_y = area.y + 1;
-    let (dot_glyph, dot_color) = match display.header_dot {
+    let (dot_glyph, dot_color) = match section.header_dot {
         HeaderDot::Open(level) => ("●", color_for_level(level, palette)),
         HeaderDot::OpenMuted => ("●", palette.overlay0),
         HeaderDot::Connecting => ("◐", palette.yellow),
         HeaderDot::Lost => ("·", palette.overlay0),
     };
-    let dot_inset = if area.height == 2 { 2u16 } else { 0u16 };
+    let dot_inset = if area.height == 2 && section.shares_bottom_row {
+        2u16
+    } else {
+        0u16
+    };
     let right_limit = if area.width >= dot_inset + 3 {
         let dot_x = area.right().saturating_sub(1 + dot_inset);
         put_text(
@@ -1124,26 +991,31 @@ pub(super) fn render_i9_metrics_section(
     } else {
         area.width.saturating_sub(dot_inset)
     };
-    if config.mouse_capture || collapsed {
-        let hovered = toggle_hovered && config.mouse_capture;
+    let title_width = display_width(section.title);
+    if config.mouse_capture || section.collapsed {
+        let hovered = section.toggle_hovered && config.mouse_capture;
         if hovered {
-            let label = if collapsed { " ▸ i9 " } else { " ▾ i9 " };
-            let width = 6u16.min(right_limit);
+            let label = format!(
+                " {} {} ",
+                if section.collapsed { "▸" } else { "▾" },
+                section.title
+            );
+            let width = title_width.saturating_add(4).min(right_limit);
             put_text(
                 buffer,
                 area.x,
                 header_y,
                 width,
-                label,
+                &label,
                 Style::default()
                     .fg(palette.text)
                     .bg(palette.surface0)
                     .add_modifier(Modifier::BOLD),
             );
-            hits.i9_metrics_toggle = Rect::new(area.x, header_y, width, 1);
+            *toggle_hit = Rect::new(area.x, header_y, width, 1);
         } else {
-            let marker = if collapsed { " ▸" } else { " ▾" };
-            let width = 5u16.min(right_limit);
+            let marker = if section.collapsed { " ▸" } else { " ▾" };
+            let width = title_width.saturating_add(3).min(right_limit);
             if width >= 2 {
                 put_text(
                     buffer,
@@ -1155,50 +1027,57 @@ pub(super) fn render_i9_metrics_section(
                         .fg(palette.overlay1)
                         .add_modifier(Modifier::BOLD),
                 );
+                let title_text = format!(" {}", section.title);
                 put_text(
                     buffer,
                     area.x.saturating_add(2),
                     header_y,
                     width.saturating_sub(2),
-                    " i9",
+                    &title_text,
                     Style::default()
                         .fg(palette.overlay0)
                         .add_modifier(Modifier::BOLD),
                 );
             } else {
+                let label = format!(
+                    " {} {}",
+                    if section.collapsed { "▸" } else { "▾" },
+                    section.title
+                );
                 put_text(
                     buffer,
                     area.x,
                     header_y,
                     width,
-                    if collapsed { " ▸ i9" } else { " ▾ i9" },
+                    &label,
                     Style::default()
                         .fg(palette.overlay0)
                         .add_modifier(Modifier::BOLD),
                 );
             }
             if config.mouse_capture {
-                hits.i9_metrics_toggle = Rect::new(area.x, header_y, width, 1);
+                *toggle_hit = Rect::new(area.x, header_y, width, 1);
             }
         }
     } else {
+        let label = format!(" {}", section.title);
         put_text(
             buffer,
             area.x,
             header_y,
             right_limit,
-            " i9",
+            &label,
             Style::default()
                 .fg(palette.overlay0)
                 .add_modifier(Modifier::BOLD),
         );
     }
 
-    if collapsed || area.height < 3 {
+    if section.collapsed || area.height < 3 {
         return;
     }
 
-    let dim_if_stale = if display.stale {
+    let dim_if_stale = if section.stale {
         Modifier::DIM
     } else {
         Modifier::empty()
@@ -1207,7 +1086,7 @@ pub(super) fn render_i9_metrics_section(
     let left_pad = 1u16;
     let label_width = 3u16;
     let value_width = 4u16;
-    for (index, row) in display.rows.iter().take(body_rows).enumerate() {
+    for (index, row) in section.rows.iter().take(body_rows).enumerate() {
         let y = area.y + 2 + index as u16;
         let label_x = area.x.saturating_add(left_pad);
         put_text(
@@ -1271,16 +1150,45 @@ pub(super) fn render_i9_metrics_section(
             bar_width,
             row.bar_pct,
             row.bar_level,
-            display.stale,
+            section.stale,
             palette,
         );
     }
 }
 
+pub(super) fn render_i9_metrics_section(
+    buffer: &mut Buffer,
+    area: Rect,
+    state: &I9MetricsState,
+    config: &ClientShellConfig,
+    collapsed: bool,
+    toggle_hovered: bool,
+    shares_bottom_row: bool,
+    hits: &mut ShellHitMap,
+) {
+    if area.is_empty() || !state.enabled {
+        return;
+    }
+    let display = state.display_snapshot();
+    render_metrics_section(
+        buffer,
+        area,
+        config,
+        MetricsSectionRender {
+            title: "i9",
+            header_dot: display.header_dot,
+            stale: display.stale,
+            rows: &display.rows,
+            collapsed,
+            toggle_hovered,
+            shares_bottom_row,
+        },
+        &mut hits.i9_metrics_toggle,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read};
-
     use super::*;
 
     #[test]
@@ -1319,28 +1227,80 @@ mod tests {
         assert_eq!(parse_sse_event("servers", r#"{"_tag":"measured"}"#), None);
     }
 
-    #[test]
-    fn chunked_reader_reassembles_split_sse_lines() {
-        let payload =
-            b"11\r\nevent: system\ndat\r\n16\r\na: {\"_tag\":\"failed\"}\n\n\r\n0\r\n\r\n";
-        let mut reader = ChunkedReader::new(Cursor::new(&payload[..]));
-        let mut decoded = String::new();
-        reader.read_to_string(&mut decoded).unwrap();
-        assert_eq!(decoded, "event: system\ndata: {\"_tag\":\"failed\"}\n\n");
+    #[tokio::test]
+    async fn chunked_reader_reassembles_split_sse_lines() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let should_quit = AtomicBool::new(false);
+        let mut received_event = false;
+
+        let producer = tokio::spawn(async move {
+            for fragment in [
+                b"11\r\nevent: ".as_slice(),
+                b"system\ndat\r\n1",
+                b"6\r\na: {\"_tag\":",
+                b"\"failed\"}\n\n\r\n0\r\n\r\n",
+            ] {
+                writer.write_all(fragment).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        read_chunked_sse_async(
+            BufReader::new(reader),
+            &event_tx,
+            &should_quit,
+            &mut received_event,
+        )
+        .await
+        .unwrap();
+        producer.await.unwrap();
+
+        assert!(received_event);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(ClientLoopEvent::I9Metrics(I9MetricsUpdate::SystemFailed))
+        ));
+        assert!(event_rx.try_recv().is_err());
     }
 
-    #[test]
-    fn chunked_reader_rejects_bad_terminator_and_handles_bare_lf() {
-        let lf_payload = b"5\nhello\n0\n\n";
-        let mut reader = ChunkedReader::new(Cursor::new(&lf_payload[..]));
-        let mut decoded = String::new();
-        reader.read_to_string(&mut decoded).unwrap();
-        assert_eq!(decoded, "hello");
+    #[tokio::test]
+    async fn chunked_reader_rejects_bad_terminator_and_handles_bare_lf() {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+        let should_quit = AtomicBool::new(false);
+        let mut received_event = false;
 
-        let bad_payload = b"5\r\nhelloXX0\r\n\r\n";
-        let mut bad_reader = ChunkedReader::new(Cursor::new(&bad_payload[..]));
-        let mut out = String::new();
-        assert!(bad_reader.read_to_string(&mut out).is_err());
+        let lf_payload = b"b\nevent: gpu\n\n19\ndata: {\"_tag\":\"failed\"}\n\n\n0\n\n";
+        read_chunked_sse_async(
+            BufReader::new(&lf_payload[..]),
+            &event_tx,
+            &should_quit,
+            &mut received_event,
+        )
+        .await
+        .unwrap();
+        assert!(received_event);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(ClientLoopEvent::I9Metrics(I9MetricsUpdate::GpuFailed))
+        ));
+
+        for bad_payload in [
+            b"5\r\nhelloXX0\r\n\r\n".as_slice(),
+            b"5\r\nhello\rX0\r\n\r\n".as_slice(),
+        ] {
+            let mut bad_received = false;
+            let err = read_chunked_sse_async(
+                BufReader::new(bad_payload),
+                &event_tx,
+                &should_quit,
+                &mut bad_received,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(!bad_received);
+        }
     }
 
     #[test]

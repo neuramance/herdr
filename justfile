@@ -124,9 +124,7 @@ docs-contract-test:
 
 # Test bundled agent integration assets
 integration-assets-test:
-    bun test src/integration/assets/herdr-agent-state.test.ts
-    bun test src/integration/assets/opencode/herdr-agent-state.test.ts
-    bun test src/integration/assets/opencode/herdr-tui-session.test.ts
+    bun test src/integration/assets/herdr-agent-state.test.ts src/integration/assets/opencode/herdr-agent-state.test.ts src/integration/assets/opencode/herdr-tui-session.test.ts
 
 # Regenerate the C API bindings with bindgen-cli 0.72.1
 libghostty-bindings *clang_args:
@@ -260,3 +258,10 @@ release $version $preview:
 # Print default config
 default-config:
     cargo run --release --locked -- --default-config
+
+verify-fork:
+    cargo fmt --check
+    cargo clippy --all-targets --locked -- -D warnings
+    cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
+    {{python}} -m unittest scripts.test_ui_hot_path_architecture scripts.test_config_reference_check scripts.test_hermes_integration_asset scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty
+    just integration-assets-test

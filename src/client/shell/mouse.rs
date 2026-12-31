@@ -26,10 +26,16 @@ impl ClientShellState {
         if divider.height == 0 {
             return;
         }
-        let i9_height = crate::ui::i9_sidebar_section_height(
+        let m4_height = crate::ui::m4_sidebar_section_height(
+            divider.height,
+            self.m4_metrics.enabled,
+            self.m4_metrics_collapsed,
+        );
+        let i9_height = crate::ui::i9_sidebar_section_height_with_below(
             divider.height,
             self.i9_metrics.enabled,
             self.i9_metrics_collapsed,
+            m4_height > 0,
         );
         let soundboard_height =
             crate::ui::soundboard_sidebar_section_height(divider.height, self.soundboard_collapsed);
@@ -37,6 +43,7 @@ impl ClientShellState {
             crate::ui::pulse_sidebar_section_height(divider.height, self.pulse_collapsed);
         let available = divider
             .height
+            .saturating_sub(m4_height)
             .saturating_sub(i9_height)
             .saturating_sub(pulse_height)
             .saturating_sub(soundboard_height);
@@ -745,6 +752,13 @@ impl ClientShellState {
             if self.i9_metrics_toggle_hovered != i9_toggle_hovered {
                 self.i9_metrics_toggle_hovered = i9_toggle_hovered;
                 outcome.prewarm_sound |= i9_toggle_hovered;
+                outcome.repaint = true;
+            }
+            let m4_toggle_hovered =
+                interactive && super::contains(self.hits.m4_metrics_toggle, point);
+            if self.m4_metrics_toggle_hovered != m4_toggle_hovered {
+                self.m4_metrics_toggle_hovered = m4_toggle_hovered;
+                outcome.prewarm_sound |= m4_toggle_hovered;
                 outcome.repaint = true;
             }
             let soundboard_toggle_hovered =
@@ -2277,6 +2291,14 @@ impl ClientShellState {
                 if super::contains(self.hits.i9_metrics_toggle, point) {
                     self.i9_metrics_collapsed = !self.i9_metrics_collapsed;
                     self.i9_metrics_toggle_hovered = false;
+                    self.persist_chrome_preferences(outcome);
+                    outcome.ui_sound = Some(crate::sound::UiSound::Toggle);
+                    outcome.repaint = true;
+                    return;
+                }
+                if super::contains(self.hits.m4_metrics_toggle, point) {
+                    self.m4_metrics_collapsed = !self.m4_metrics_collapsed;
+                    self.m4_metrics_toggle_hovered = false;
                     self.persist_chrome_preferences(outcome);
                     outcome.ui_sound = Some(crate::sound::UiSound::Toggle);
                     outcome.repaint = true;

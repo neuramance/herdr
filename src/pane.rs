@@ -35,11 +35,12 @@ mod terminal;
 mod xtgettcap;
 
 use self::agent_detection::{
-    codex_prompt_ready, decide_detection_screen_read, decide_screen_detection_publish,
+    agent_detect_poll_interval, agent_startup_grace_window, codex_prompt_ready,
+    decide_detection_screen_read, decide_screen_detection_publish,
     detection_update_for_publish_with_osc, mark_detection_content_changed,
     observe_detection_content_change, DetectionPublishDecision, DetectionScreenReadDecision,
     DetectionScreenReadInput, DetectionTextCache, PendingIdleConfirmation,
-    ScreenDetectionPublishInput, AGENT_PENDING_IDLE_RECHECK, AGENT_STARTUP_GRACE_WINDOW,
+    ScreenDetectionPublishInput, AGENT_PENDING_IDLE_RECHECK,
 };
 use self::background_agent::{AgentJobStatus, AgentJobTracker};
 #[cfg(test)]
@@ -961,19 +962,26 @@ fn spawn_basic_detection_task(
         let mut pending_foreground_shell_clear = false;
         let mut foreground_shell_exit_reported = false;
         let mut release_was_active = false;
+        type CachedScreenDetection = (
+            (u64, u64, Agent, u64),
+            Option<crate::detect::AgentDetection>,
+        );
         let mut last_detection_text = DetectionTextCache::default();
         let mut last_screen_scan_detection_content_seq = None;
+        let mut cached_screen_detection: Option<CachedScreenDetection> = None;
         let mut agent_startup_grace_until = None;
         let mut pending_idle = PendingIdleConfirmation::default();
         let mut last_codex_prompt_ready = false;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
 
+        let detect_poll = agent_detect_poll_interval();
+        let pending_idle_recheck = AGENT_PENDING_IDLE_RECHECK.min(detect_poll);
         loop {
             let sleep_duration = if pending_idle.active() {
-                AGENT_PENDING_IDLE_RECHECK
+                pending_idle_recheck
             } else {
-                std::time::Duration::from_millis(300)
+                detect_poll
             };
             tokio::select! {
                 _ = tokio::time::sleep(sleep_duration) => {}
@@ -998,6 +1006,7 @@ fn spawn_basic_detection_task(
                     release_was_active = false;
                     last_detection_text.clear();
                     last_screen_scan_detection_content_seq = None;
+                    cached_screen_detection = None;
                     agent_startup_grace_until = None;
                     pending_idle.clear();
                     agent_job = AgentJobTracker::default();
@@ -1103,12 +1112,13 @@ fn spawn_basic_detection_task(
                         pending_idle.clear();
                         last_codex_prompt_ready = false;
                         last_screen_scan_detection_content_seq = None;
+                        cached_screen_detection = None;
                         // A replacement agent must not inherit OSC evidence
                         // from the previous process; a first acquisition keeps
                         // the evidence its own process already emitted.
                         clear_osc_evidence_for_agent_transition(&terminal, previous_agent);
                         if let Some(agent) = agent {
-                            agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
+                            agent_startup_grace_until = Some(now + agent_startup_grace_window());
                             state = AgentState::Unknown;
                             last_visible_idle = false;
                             last_visible_blocker = false;
@@ -1173,19 +1183,69 @@ fn spawn_basic_detection_task(
                 DetectionScreenReadDecision::Skip => continue,
             }
 
-            let content_changed = last_detection_text
-                .refresh(agent, &content_seq, || terminal.detection_text_for_cache());
+            let osc_seq_before = terminal.agent_osc_seq();
+            let manifest_epoch_before = crate::detect::manifest::manifest_epoch();
+            let seq_before = content_seq.load(Ordering::Acquire);
+            let cached_hit = (!process_exited && seq_before.is_multiple_of(2))
+                .then(|| {
+                    let identified = agent?;
+                    let (key, det) = cached_screen_detection?;
+                    (key == (
+                        seq_before,
+                        osc_seq_before,
+                        identified,
+                        manifest_epoch_before,
+                    ))
+                        .then_some(det)
+                })
+                .flatten();
+            let (content_changed, screen_detection) = if let Some(cached) = cached_hit {
+                last_screen_scan_detection_content_seq = current_detection_content_seq;
+                (false, cached)
+            } else {
+                let mut read_reusable = false;
+                let content_changed = last_detection_text.refresh(agent, &content_seq, || {
+                    let (text, reusable) = terminal.detection_text_for_cache();
+                    read_reusable = reusable;
+                    (text, reusable)
+                });
+                let content = &last_detection_text.text;
+                last_screen_scan_detection_content_seq = current_detection_content_seq;
+                let osc_title = terminal.agent_osc_title();
+                let osc_progress = terminal.agent_osc_progress();
+                let screen_detection = detection_update_for_publish_with_osc(
+                    agent,
+                    content,
+                    &osc_title,
+                    &osc_progress,
+                    process_exited,
+                );
+                let seq_after = content_seq.load(Ordering::Acquire);
+                let osc_seq_after = terminal.agent_osc_seq();
+                let manifest_epoch_after = crate::detect::manifest::manifest_epoch();
+                cached_screen_detection = (!process_exited
+                    && read_reusable
+                    && seq_before == seq_after
+                    && seq_before.is_multiple_of(2)
+                    && osc_seq_before == osc_seq_after
+                    && manifest_epoch_before == manifest_epoch_after)
+                    .then(|| {
+                        agent.map(|identified| {
+                            (
+                                (
+                                    seq_before,
+                                    osc_seq_before,
+                                    identified,
+                                    manifest_epoch_before,
+                                ),
+                                screen_detection,
+                            )
+                        })
+                    })
+                    .flatten();
+                (content_changed, screen_detection)
+            };
             let content = &last_detection_text.text;
-            last_screen_scan_detection_content_seq = current_detection_content_seq;
-            let osc_title = terminal.agent_osc_title();
-            let osc_progress = terminal.agent_osc_progress();
-            let screen_detection = detection_update_for_publish_with_osc(
-                agent,
-                content,
-                &osc_title,
-                &osc_progress,
-                process_exited,
-            );
             publish_codex_prompt_observation(
                 &state_events,
                 pane_id,
@@ -1719,6 +1779,52 @@ impl Drop for PaneRuntime {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_proc_stat_is_zombie(stat: &str) -> bool {
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    let Some(state) = stat
+        .get(close + 1..)
+        .and_then(|rest| rest.trim_start().chars().next())
+    else {
+        return false;
+    };
+    matches!(state, 'Z' | 'X' | 'x')
+}
+
+fn process_is_live_for_shutdown(pid: u32) -> bool {
+    if !crate::platform::process_exists(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !linux_proc_stat_is_zombie(&stat),
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+            )
+        };
+        ret == size && info.pbi_status != libc::SZOMB
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
+}
+
 fn process_alive_for_shutdown(
     pid: u32,
     child_pid: u32,
@@ -1746,7 +1852,7 @@ fn wait_for_processes_to_exit(
                 *pid,
                 child_pid,
                 child_wait_completed,
-                crate::platform::process_exists,
+                process_is_live_for_shutdown,
             )
         }) {
             return true;
@@ -2854,9 +2960,14 @@ impl PaneRuntime {
             use crate::detect;
             use std::time::{Duration, Instant};
 
-            const TICK_UNIDENTIFIED: Duration = Duration::from_millis(500);
-            const TICK_IDENTIFIED: Duration = Duration::from_millis(300);
             const TICK_PENDING_RELEASE: Duration = Duration::from_millis(50);
+            let tick_identified = agent_detect_poll_interval();
+            let tick_unidentified = if tick_identified == Duration::from_millis(300) {
+                Duration::from_millis(500)
+            } else {
+                tick_identified
+            };
+            let pending_idle_recheck = AGENT_PENDING_IDLE_RECHECK.min(tick_identified);
 
             let child_pid = child_pid.clone();
             let terminal = terminal.clone();
@@ -2891,8 +3002,13 @@ impl PaneRuntime {
                 let mut last_visible_blocker = false;
                 let mut last_visible_working = false;
                 let mut last_visible_signal_refresh = None;
+                type CachedScreenDetection = (
+                    (u64, u64, Agent, u64),
+                    Option<crate::detect::AgentDetection>,
+                );
                 let mut last_detection_text = DetectionTextCache::default();
                 let mut last_screen_scan_detection_content_seq = None;
+                let mut cached_screen_detection: Option<CachedScreenDetection> = None;
                 let mut agent_startup_grace_until = None;
                 let mut pending_idle = PendingIdleConfirmation::default();
                 let mut last_codex_prompt_ready = false;
@@ -2909,11 +3025,11 @@ impl PaneRuntime {
                     {
                         TICK_PENDING_RELEASE
                     } else if pending_idle.active() {
-                        AGENT_PENDING_IDLE_RECHECK
+                        pending_idle_recheck
                     } else if agent_presence.current_agent().is_none() {
-                        TICK_UNIDENTIFIED
+                        tick_unidentified
                     } else {
-                        TICK_IDENTIFIED
+                        tick_identified
                     };
                     tokio::select! {
                         _ = tokio::time::sleep(tick) => {}
@@ -2938,6 +3054,7 @@ impl PaneRuntime {
                             last_visible_signal_refresh = None;
                             last_detection_text.clear();
                             last_screen_scan_detection_content_seq = None;
+                            cached_screen_detection = None;
                             agent_startup_grace_until = None;
                             pending_idle.clear();
                             agent_job = AgentJobTracker::default();
@@ -2986,7 +3103,7 @@ impl PaneRuntime {
                         lifecycle_authority_active,
                         last_content_seq != Some(content_seq)
                             && (last_content_seq.is_some()
-                                || now.duration_since(last_observation.0) >= TICK_IDENTIFIED),
+                                || now.duration_since(last_observation.0) >= tick_identified),
                         now.duration_since(last_observation.0),
                         process_probe_input,
                     );
@@ -3079,6 +3196,7 @@ impl PaneRuntime {
                                     pending_idle.clear();
                                     last_codex_prompt_ready = false;
                                     last_screen_scan_detection_content_seq = None;
+                                    cached_screen_detection = None;
                                     // A replacement agent must not inherit OSC
                                     // evidence from the previous process; a first
                                     // acquisition keeps the evidence its own
@@ -3089,7 +3207,7 @@ impl PaneRuntime {
                                     );
                                     if let Some(agent) = agent {
                                         agent_startup_grace_until =
-                                            Some(now + AGENT_STARTUP_GRACE_WINDOW);
+                                            Some(now + agent_startup_grace_window());
                                         state = AgentState::Unknown;
                                         last_visible_idle = false;
                                         last_visible_blocker = false;
@@ -3184,21 +3302,70 @@ impl PaneRuntime {
                         DetectionScreenReadDecision::Skip => continue,
                     }
 
-                    let content_changed =
-                        last_detection_text.refresh(agent, &text_content_seq, || {
-                            terminal.detection_text_for_cache()
-                        });
+                    let osc_seq_before = terminal.agent_osc_seq();
+                    let manifest_epoch_before = crate::detect::manifest::manifest_epoch();
+                    let seq_before = text_content_seq.load(Ordering::Acquire);
+                    let cached_hit = (!process_exited && seq_before.is_multiple_of(2))
+                        .then(|| {
+                            let identified = agent?;
+                            let (key, det) = cached_screen_detection?;
+                            (key == (
+                                seq_before,
+                                osc_seq_before,
+                                identified,
+                                manifest_epoch_before,
+                            ))
+                                .then_some(det)
+                        })
+                        .flatten();
+                    let (content_changed, screen_detection) = if let Some(cached) = cached_hit {
+                        last_screen_scan_detection_content_seq = current_detection_content_seq;
+                        (false, cached)
+                    } else {
+                        let mut read_reusable = false;
+                        let content_changed =
+                            last_detection_text.refresh(agent, &text_content_seq, || {
+                                let (text, reusable) = terminal.detection_text_for_cache();
+                                read_reusable = reusable;
+                                (text, reusable)
+                            });
+                        let content = &last_detection_text.text;
+                        last_screen_scan_detection_content_seq = current_detection_content_seq;
+                        let osc_title = terminal.agent_osc_title();
+                        let osc_progress = terminal.agent_osc_progress();
+                        let screen_detection = detection_update_for_publish_with_osc(
+                            agent,
+                            content,
+                            &osc_title,
+                            &osc_progress,
+                            process_exited,
+                        );
+                        let seq_after = text_content_seq.load(Ordering::Acquire);
+                        let osc_seq_after = terminal.agent_osc_seq();
+                        let manifest_epoch_after = crate::detect::manifest::manifest_epoch();
+                        cached_screen_detection = (!process_exited
+                            && read_reusable
+                            && seq_before == seq_after
+                            && seq_before.is_multiple_of(2)
+                            && osc_seq_before == osc_seq_after
+                            && manifest_epoch_before == manifest_epoch_after)
+                            .then(|| {
+                                agent.map(|identified| {
+                                    (
+                                        (
+                                            seq_before,
+                                            osc_seq_before,
+                                            identified,
+                                            manifest_epoch_before,
+                                        ),
+                                        screen_detection,
+                                    )
+                                })
+                            })
+                            .flatten();
+                        (content_changed, screen_detection)
+                    };
                     let content = &last_detection_text.text;
-                    last_screen_scan_detection_content_seq = current_detection_content_seq;
-                    let osc_title = terminal.agent_osc_title();
-                    let osc_progress = terminal.agent_osc_progress();
-                    let screen_detection = detection_update_for_publish_with_osc(
-                        agent,
-                        content,
-                        &osc_title,
-                        &osc_progress,
-                        process_exited,
-                    );
                     publish_codex_prompt_observation(
                         &state_events,
                         pane_id,
@@ -3897,7 +4064,6 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);
-            let shell_cwd = absolute_process_cwd(pid);
             let foreground_pgid = self
                 .io
                 .foreground_process_group_id()
@@ -3908,8 +4074,10 @@ impl PaneRuntime {
             // process that chdirs elsewhere inside the same foreground group
             // must not override it. Scan other members only when the leader's
             // cwd cannot be read at all.
-            leader_cwd
-                .or_else(|| foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref()))
+            leader_cwd.or_else(|| {
+                let shell_cwd = absolute_process_cwd(pid);
+                foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref())
+            })
         }
 
         #[cfg(not(unix))]
@@ -4599,6 +4767,39 @@ mod tests {
     #[test]
     fn shutdown_liveness_treats_missing_process_as_gone() {
         assert!(!process_alive_for_shutdown(43, 42, false, |_| false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_stat_zombie_parser_handles_parens_and_dead_states() {
+        assert!(!linux_proc_stat_is_zombie("123 (sh) S 1 123 123"));
+        assert!(!linux_proc_stat_is_zombie(
+            "123 (cmd (with) parens) R 1 123"
+        ));
+        assert!(linux_proc_stat_is_zombie("123 (sh) Z 1 123 123"));
+        assert!(linux_proc_stat_is_zombie("123 (a ) b) Z 1 123 123"));
+        assert!(linux_proc_stat_is_zombie("123 (sh) X 1 123 123"));
+        assert!(linux_proc_stat_is_zombie("123 (sh) x 1 123 123"));
+        assert!(!linux_proc_stat_is_zombie("123 (truncated)"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn shutdown_liveness_treats_unreaped_zombie_child_as_gone() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while process_is_live_for_shutdown(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let exists = crate::platform::process_exists(pid);
+        let live = process_is_live_for_shutdown(pid);
+        let _ = child.wait();
+        assert!(exists, "child should still be an unreaped zombie");
+        assert!(!live, "unreaped zombie must not be treated as live");
     }
 
     #[cfg(unix)]

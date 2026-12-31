@@ -16,6 +16,157 @@ fn registry_lock_path() -> PathBuf {
     crate::config::config_dir().join(REGISTRY_LOCK_FILE)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStatStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegistryCacheStamp {
+    registry_path: PathBuf,
+    registry_file: Option<FileStatStamp>,
+    manifest_files: Vec<(PathBuf, Option<FileStatStamp>)>,
+    captured_at: std::time::SystemTime,
+}
+
+fn stat_stamp(path: &Path) -> std::io::Result<Option<FileStatStamp>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            Ok(Some(FileStatStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            }))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn stamp_is_racy(stamp: &FileStatStamp, captured_at: std::time::SystemTime) -> bool {
+    const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    let Some(modified) = stamp.modified else {
+        return true;
+    };
+    captured_at
+        .duration_since(modified)
+        .map(|age| age < RACY_WINDOW)
+        .unwrap_or(true)
+}
+
+fn manifest_stamp_path(raw_manifest_path: &str) -> PathBuf {
+    let path = PathBuf::from(raw_manifest_path);
+    if path.is_dir() {
+        path.join("herdr-plugin.toml")
+    } else {
+        path
+    }
+}
+
+pub(crate) struct PendingRegistryCacheStamp {
+    registry_path: PathBuf,
+    registry_file: Option<FileStatStamp>,
+    captured_at: std::time::SystemTime,
+}
+
+pub(crate) struct PendingManifestStamps {
+    files: Vec<(PathBuf, Option<FileStatStamp>)>,
+}
+
+pub(crate) fn begin_registry_cache_stamp() -> Option<PendingRegistryCacheStamp> {
+    let captured_at = std::time::SystemTime::now();
+    let path = registry_path();
+    let registry_file = stat_stamp(&path).ok()?;
+    Some(PendingRegistryCacheStamp {
+        registry_path: path,
+        registry_file,
+        captured_at,
+    })
+}
+
+pub(crate) fn capture_manifest_file_stamps<'a>(
+    raw_manifest_paths: impl IntoIterator<Item = &'a str>,
+) -> Option<PendingManifestStamps> {
+    let mut files = Vec::new();
+    for raw_path in raw_manifest_paths {
+        let mpath = manifest_stamp_path(raw_path);
+        let mstamp = stat_stamp(&mpath).ok()?;
+        files.push((mpath, mstamp));
+    }
+    Some(PendingManifestStamps { files })
+}
+
+pub(crate) fn finish_registry_cache_stamp(
+    pending_registry: Option<PendingRegistryCacheStamp>,
+    pending_manifests: Option<PendingManifestStamps>,
+) -> Option<RegistryCacheStamp> {
+    let pending_registry = pending_registry?;
+    let pending_manifests = pending_manifests?;
+    let current_path = registry_path();
+    if current_path != pending_registry.registry_path {
+        return None;
+    }
+    if stat_stamp(&current_path).ok()? != pending_registry.registry_file {
+        return None;
+    }
+    for (mpath, mstamp) in &pending_manifests.files {
+        if stat_stamp(mpath).ok()? != *mstamp {
+            return None;
+        }
+    }
+    Some(RegistryCacheStamp {
+        registry_path: pending_registry.registry_path,
+        registry_file: pending_registry.registry_file,
+        manifest_files: pending_manifests.files,
+        captured_at: pending_registry.captured_at,
+    })
+}
+
+pub(crate) fn registry_cache_stamp_is_current(cached: &RegistryCacheStamp) -> bool {
+    let current_path = registry_path();
+    if current_path != cached.registry_path {
+        return false;
+    }
+    let Ok(current_reg) = stat_stamp(&current_path) else {
+        return false;
+    };
+    if current_reg != cached.registry_file {
+        return false;
+    }
+    if let Some(ref reg_stamp) = cached.registry_file {
+        if stamp_is_racy(reg_stamp, cached.captured_at) {
+            return false;
+        }
+    }
+    for (mpath, mstamp) in &cached.manifest_files {
+        let Ok(current) = stat_stamp(mpath) else {
+            return false;
+        };
+        if current != *mstamp {
+            return false;
+        }
+        if let Some(ref file_stamp) = mstamp {
+            if stamp_is_racy(file_stamp, cached.captured_at) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn with_registry_lock<T>(
     operation: impl FnOnce() -> std::io::Result<T>,
 ) -> std::io::Result<T> {

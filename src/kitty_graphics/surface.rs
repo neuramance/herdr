@@ -755,7 +755,7 @@ pub(crate) fn collect_scene(
     };
     let mut assets = Vec::new();
     let mut available = asset_data.into_iter().collect::<Vec<_>>();
-    available.sort_by_key(|(key, _)| format!("{:?}", key.source));
+    available.sort_by(|(a, _), (b, _)| a.source.cmp(&b.source));
     let mut payload_bytes = 0usize;
     for (key, data) in available {
         if next.assets.contains(&key) {
@@ -779,14 +779,14 @@ pub(crate) fn collect_scene(
         });
         next.assets.insert(key);
     }
-    assets.sort_by_key(|asset| format!("{:?}", asset.key.source));
-    placements.sort_by_key(|placement| {
-        (
-            format!("{:?}", placement.asset.source),
-            placement.logical_placement_id,
-            placement.y,
-            placement.x,
-        )
+    assets.sort_by(|a, b| a.key.source.cmp(&b.key.source));
+    placements.sort_by(|a, b| {
+        a.asset
+            .source
+            .cmp(&b.asset.source)
+            .then_with(|| a.logical_placement_id.cmp(&b.logical_placement_id))
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.x.cmp(&b.x))
     });
     sources.retain(|key, _| next.assets.contains(key));
     (

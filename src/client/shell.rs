@@ -22,6 +22,12 @@ mod global_menu;
 mod graphics;
 mod i9_metrics;
 pub(super) use i9_metrics::{spawn_i9_metrics_reader, I9MetricsState, I9MetricsUpdate};
+mod m4_metrics;
+#[cfg(target_os = "macos")]
+pub(super) use m4_metrics::spawn_m4_metrics_reader;
+pub(super) use m4_metrics::M4MetricsState;
+#[cfg(any(target_os = "macos", test))]
+pub(super) use m4_metrics::M4MetricsUpdate;
 mod input;
 mod input_source;
 mod link_hover;

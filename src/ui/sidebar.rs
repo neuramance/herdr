@@ -53,6 +53,7 @@ pub(crate) struct ExpandedSidebarSections {
     pub(crate) agents: Rect,
     pub(crate) pulse_metrics: Rect,
     pub(crate) i9_metrics: Rect,
+    pub(crate) m4_metrics: Rect,
     pub(crate) soundboard: Rect,
 }
 
@@ -83,15 +84,53 @@ pub(crate) fn pulse_sidebar_section_height(total_height: u16, pulse_collapsed: b
     }
 }
 
-pub(crate) fn i9_sidebar_section_height(
+pub(crate) fn m4_sidebar_section_height(
+    total_height: u16,
+    m4_enabled: bool,
+    m4_collapsed: bool,
+) -> u16 {
+    if !m4_enabled {
+        return 0;
+    }
+    if m4_collapsed {
+        if total_height >= 26 {
+            2
+        } else {
+            0
+        }
+    } else if total_height >= 28 {
+        7
+    } else if total_height >= 26 {
+        2
+    } else {
+        0
+    }
+}
+
+pub(crate) fn i9_sidebar_section_height_with_below(
     total_height: u16,
     i9_enabled: bool,
     i9_collapsed: bool,
+    has_section_below: bool,
 ) -> u16 {
     if !i9_enabled {
         return 0;
     }
-    if i9_collapsed {
+    if has_section_below {
+        if i9_collapsed {
+            if total_height >= 12 {
+                2
+            } else {
+                0
+            }
+        } else if total_height >= 16 {
+            6
+        } else if total_height >= 12 {
+            2
+        } else {
+            0
+        }
+    } else if i9_collapsed {
         if total_height >= 8 {
             2
         } else {
@@ -106,7 +145,7 @@ pub(crate) fn i9_sidebar_section_height(
     }
 }
 
-pub(crate) fn expanded_sidebar_sections_with_i9(
+pub(crate) fn expanded_sidebar_sections_with_metrics(
     area: Rect,
     split_ratio: f32,
     agents_collapsed: bool,
@@ -114,6 +153,8 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     pulse_collapsed: bool,
     i9_enabled: bool,
     i9_collapsed: bool,
+    m4_enabled: bool,
+    m4_collapsed: bool,
 ) -> ExpandedSidebarSections {
     let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     if content.is_empty() {
@@ -121,9 +162,16 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
     }
     let soundboard_height = soundboard_sidebar_section_height(content.height, soundboard_collapsed);
     let pulse_height = pulse_sidebar_section_height(content.height, pulse_collapsed);
-    let i9_height = i9_sidebar_section_height(content.height, i9_enabled, i9_collapsed);
+    let m4_height = m4_sidebar_section_height(content.height, m4_enabled, m4_collapsed);
+    let i9_height = i9_sidebar_section_height_with_below(
+        content.height,
+        i9_enabled,
+        i9_collapsed,
+        m4_height > 0,
+    );
     let remaining_height = content
         .height
+        .saturating_sub(m4_height)
         .saturating_sub(i9_height)
         .saturating_sub(pulse_height)
         .saturating_sub(soundboard_height);
@@ -161,11 +209,18 @@ pub(crate) fn expanded_sidebar_sections_with_i9(
         content.width,
         i9_height,
     );
+    let m4_metrics = Rect::new(
+        content.x,
+        content.y + workspace_height + detail_height + soundboard_height + pulse_height + i9_height,
+        content.width,
+        m4_height,
+    );
     ExpandedSidebarSections {
         workspaces,
         agents,
         pulse_metrics,
         i9_metrics,
+        m4_metrics,
         soundboard,
     }
 }

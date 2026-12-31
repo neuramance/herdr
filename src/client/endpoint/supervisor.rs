@@ -560,14 +560,27 @@ fn handshake_error(error: crate::client::ClientError) -> std::io::Error {
     }
 }
 
+fn retry_delay_bounds() -> (Duration, Duration) {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_RECONNECT_BASE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        let base = Duration::from_millis(ms);
+        return (base, base.saturating_mul(8).min(MAX_RETRY_DELAY));
+    }
+    (INITIAL_RETRY_DELAY, MAX_RETRY_DELAY)
+}
+
 fn retry_delay(attempt: u32) -> Duration {
-    INITIAL_RETRY_DELAY
-        .saturating_mul(
-            1_u32
-                .checked_shl(attempt.saturating_sub(1).min(8))
-                .unwrap_or(u32::MAX),
-        )
-        .min(MAX_RETRY_DELAY)
+    let (base, max) = retry_delay_bounds();
+    base.saturating_mul(
+        1_u32
+            .checked_shl(attempt.saturating_sub(1).min(8))
+            .unwrap_or(u32::MAX),
+    )
+    .min(max)
 }
 
 #[cfg(test)]
@@ -1130,6 +1143,7 @@ mod tests {
 
     #[test]
     fn retry_backoff_is_bounded() {
+        assert_eq!(INITIAL_RETRY_DELAY, Duration::from_millis(500));
         assert_eq!(retry_delay(1), INITIAL_RETRY_DELAY);
         assert_eq!(retry_delay(100), MAX_RETRY_DELAY);
     }

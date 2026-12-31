@@ -45,7 +45,34 @@ pub struct GitStatusFingerprint {
     repository_context: RepoContext,
 }
 
-type RepoContext = (GitWorktreeInfo, bool, Vec<FileDep>, Option<ConfigCtx>);
+type RepoContext = (
+    GitWorktreeInfo,
+    bool,
+    Vec<FileDep>,
+    Option<ConfigCtx>,
+    Vec<(PathBuf, Option<Vec<u8>>)>,
+);
+
+fn read_reftable_tables_lists(info: &GitWorktreeInfo) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut paths = vec![info.git_common_dir.join("reftable").join("tables.list")];
+    if info.git_dir != info.git_common_dir {
+        paths.push(info.git_dir.join("reftable").join("tables.list"));
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).ok();
+            (path, bytes)
+        })
+        .collect()
+}
+
+fn reftable_tables_lists_current(expected: &[(PathBuf, Option<Vec<u8>>)]) -> bool {
+    !expected.is_empty()
+        && expected
+            .iter()
+            .all(|(path, bytes)| std::fs::read(path).ok() == *bytes)
+}
 
 fn repo_context(cwd: &Path) -> Option<RepoContext> {
     let info = git_worktree_info(cwd)?;
@@ -54,11 +81,16 @@ fn repo_context(cwd: &Path) -> Option<RepoContext> {
     paths.push(info.git_dir.join("HEAD"));
     paths.push(info.git_common_dir.join("config"));
     paths.extend((info.git_dir != info.git_common_dir).then(|| info.git_dir.join("config")));
+    let reftable_tables = if reftable {
+        read_reftable_tables_lists(&info)
+    } else {
+        Vec::new()
+    };
     let mut deps: Vec<_> = paths.into_iter().map(|path| stamp(path, None)).collect();
     deps[0].2 &= git_worktree_info(cwd).as_ref() == Some(&info)
         && git_ref_storage_is_reftable(&info.git_common_dir) == reftable
         && deps_current(&deps);
-    Some((info, reftable, deps, None))
+    Some((info, reftable, deps, None, reftable_tables))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,9 +143,67 @@ pub fn git_status_snapshot_for_cwd_with_demand(
         return (cached.snapshot.clone(), Some(cached.clone()));
     }
 
+    let cached_reftable_valid = cached
+        .and_then(|entry| entry.fingerprint.as_ref())
+        .filter(|fp| {
+            fp.repository_context.1
+                && deps_current(&fp.repository_context.2)
+                && reftable_tables_lists_current(&fp.repository_context.4)
+        });
+    if let Some(fp) = cached_reftable_valid {
+        let upstream_config_valid = !demand.ahead_behind
+            || match &fp.head {
+                GitHeadIdentity::Detached { .. } => true,
+                GitHeadIdentity::Branch { short_name, .. } => fp
+                    .repository_context
+                    .3
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.0 == *short_name && deps_current(&ctx.2)),
+            };
+        if upstream_config_valid {
+            let entry = cached.expect("cached entry present");
+            let auto_label = automatic_workspace_label(cwd, &fp.repository_context.0.repo_root);
+            let space = git_space_metadata_from_info(&fp.repository_context.0);
+            let branch = (demand.ahead_behind || demand.branch)
+                .then(|| fp.branch_name())
+                .flatten()
+                .map(str::to_string);
+            let ahead_behind = if demand.ahead_behind {
+                entry.snapshot.ahead_behind
+            } else {
+                None
+            };
+            let snapshot = WorkspaceGitStatusSnapshot {
+                auto_label,
+                branch,
+                ahead_behind,
+                space: Some(space),
+            };
+            let mut next_fp = fp.clone();
+            if !demand.ahead_behind {
+                next_fp.upstream = None;
+                next_fp.repository_context.3 = None;
+            }
+            return (
+                snapshot.clone(),
+                Some(GitStatusCacheEntry {
+                    fingerprint: Some(next_fp),
+                    retry_after: None,
+                    snapshot,
+                }),
+            );
+        }
+    }
+
     let repository_context = cached
         .and_then(|entry| entry.fingerprint.as_ref())
-        .map(|fingerprint| fingerprint.repository_context.clone())
+        .map(|fingerprint| {
+            let mut ctx = fingerprint.repository_context.clone();
+            if ctx.1 {
+                ctx.4 = read_reftable_tables_lists(&ctx.0);
+            }
+            ctx
+        })
         .filter(|context| deps_current(&context.2))
         .or_else(|| repo_context(cwd));
     let Some(repository_context) = repository_context else {
@@ -136,7 +226,12 @@ pub fn git_status_snapshot_for_cwd_with_demand(
     let space = git_space_metadata_from_info(&repository_context.0);
 
     if !demand.ahead_behind {
-        let fingerprint = fingerprint(repository_context, false);
+        let mut fingerprint = fingerprint(repository_context, false);
+        if let Some(fp) = fingerprint.as_mut() {
+            if fp.repository_context.1 && !reftable_tables_lists_current(&fp.repository_context.4) {
+                fp.repository_context.4.clear();
+            }
+        }
         let branch = demand
             .branch
             .then(|| fingerprint.as_ref()?.branch_name())
@@ -158,7 +253,7 @@ pub fn git_status_snapshot_for_cwd_with_demand(
         );
     }
 
-    let Some(fingerprint) = fingerprint(repository_context, true) else {
+    let Some(mut fingerprint) = fingerprint(repository_context, true) else {
         return (
             WorkspaceGitStatusSnapshot {
                 auto_label,
@@ -172,6 +267,11 @@ pub fn git_status_snapshot_for_cwd_with_demand(
     let branch = fingerprint.branch_name().map(str::to_string);
 
     if let Some(cached) = cached.filter(|entry| entry.fingerprint.as_ref() == Some(&fingerprint)) {
+        if fingerprint.repository_context.1
+            && !reftable_tables_lists_current(&fingerprint.repository_context.4)
+        {
+            fingerprint.repository_context.4.clear();
+        }
         let snapshot = WorkspaceGitStatusSnapshot {
             auto_label,
             branch,
@@ -192,6 +292,11 @@ pub fn git_status_snapshot_for_cwd_with_demand(
         .head_oid()
         .zip(fingerprint.upstream_oid())
         .and_then(|(head_oid, upstream_oid)| git_ahead_behind_between(cwd, head_oid, upstream_oid));
+    if fingerprint.repository_context.1
+        && !reftable_tables_lists_current(&fingerprint.repository_context.4)
+    {
+        fingerprint.repository_context.4.clear();
+    }
     let snapshot = WorkspaceGitStatusSnapshot {
         auto_label,
         branch,
@@ -347,7 +452,7 @@ mod tests {
     use super::*;
     use crate::workspace::git::{
         git_space_metadata,
-        test_support::{run_git, temp_test_dir, write_fake_tracked_repo},
+        test_support::{git_command, run_git, temp_test_dir, write_fake_tracked_repo},
     };
 
     #[cfg(target_os = "linux")]
@@ -629,17 +734,14 @@ mod tests {
     #[test]
     fn git_status_fingerprint_reads_reftable_branch_identity() {
         let root = temp_test_dir("reftable-fingerprint");
-        let root_arg = root.to_string_lossy().to_string();
-        let output = std::process::Command::new("git")
-            .args(["init", "--ref-format=reftable", "-b", "main", &root_arg])
+        let output = git_command(&root)
+            .args(["init", "--ref-format=reftable", "-b", "main"])
             .output()
             .unwrap();
         if !output.status.success() {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        run_git(&root, &["config", "user.email", "herdr@example.invalid"]);
-        run_git(&root, &["config", "user.name", "Herdr Test"]);
         run_git(&root, &["commit", "--allow-empty", "-m", "initial"]);
 
         let fingerprint = git_status_fingerprint(&root).unwrap();
@@ -665,8 +767,6 @@ mod tests {
         let remote_arg = remote.to_string_lossy().to_string();
         run_git(&base, &["init", "--bare", &remote_arg]);
         run_git(&repo, &["init"]);
-        run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
-        run_git(&repo, &["config", "user.name", "Herdr Test"]);
         run_git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
         run_git(&repo, &["branch", "-M", "main"]);
         run_git(&repo, &["remote", "add", "origin", &remote_arg]);

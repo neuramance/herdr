@@ -71,16 +71,6 @@ mod tests {
     use crate::terminal::TerminalState;
 
     #[cfg(unix)]
-    fn init_repo(path: &std::path::Path) {
-        let status = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git init failed for {}", path.display());
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn toast_message_uses_live_root_runtime_cwd_label() {
         let mut state = AppState::test_new();
@@ -102,33 +92,38 @@ mod tests {
         let live_cwd = temp_root.join("__herdr_projects__");
         std::fs::create_dir_all(&stale_cwd).unwrap();
         std::fs::create_dir_all(&live_cwd).unwrap();
-        init_repo(&stale_cwd);
-        init_repo(&live_cwd);
+        let stale_cwd = std::fs::canonicalize(&stale_cwd).unwrap();
+        let live_cwd = std::fs::canonicalize(&live_cwd).unwrap();
         state.workspaces[0].custom_name = None;
         state.workspaces[0].identity_cwd = stale_cwd.clone();
         let mut terminal = TerminalState::new(terminal_id.clone(), stale_cwd);
         terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
         state.terminals.insert(terminal_id.clone(), terminal);
         let (events, _) = tokio::sync::mpsc::channel(4);
-        let runtime = crate::terminal::TerminalRuntime::spawn(
+        let argv = [String::from("sleep"), String::from("30")];
+        let runtime = crate::terminal::TerminalRuntime::spawn_argv_command(
             root,
             24,
             80,
             live_cwd.clone(),
+            &argv,
+            &crate::pane::PaneLaunchEnv::default(),
+            crate::pane::AgentDetection::Disabled,
             0,
             crate::terminal_theme::TerminalTheme::default(),
             None,
-            crate::pane::PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
-            &crate::pane::PaneLaunchEnv::default(),
             events,
             std::sync::Arc::new(tokio::sync::Notify::new()),
             std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
         )
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while runtime.cwd() != Some(live_cwd.clone()) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        while runtime.cwd().as_deref() != Some(live_cwd.as_path())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+        assert_eq!(runtime.cwd().as_deref(), Some(live_cwd.as_path()));
         let mut terminal_runtimes = TerminalRuntimeRegistry::new();
         terminal_runtimes.insert(terminal_id, runtime);
 

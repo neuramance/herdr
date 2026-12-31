@@ -118,7 +118,7 @@ fn agent_wait_exits_when_done_status_matches() {
     let fake_pi = bin_dir.join("pi");
     fs::write(
         &fake_pi,
-        "#!/bin/sh\nprintf 'starting\\n'\nsleep 4\nprintf 'Working...\\n'\nsleep 1\nprintf '\\033[2J\\033[Hdone\\n'\n",
+        "#!/bin/sh\nprintf 'starting\\n'\nsleep 0.35\nprintf 'Working...\\n'\nsleep 0.25\nprintf '\\033[2J\\033[Hdone\\n'\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -131,11 +131,15 @@ fn agent_wait_exits_when_done_status_matches() {
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let path_override = format!("{}:{}", bin_dir.display(), inherited_path);
-    let herdr = spawn_herdr_with_path(
+    let herdr = spawn_herdr_with_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(Path::new(&path_override)),
+        &[
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
 
     wait_for_socket(&socket_path, Duration::from_secs(5));

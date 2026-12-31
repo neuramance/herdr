@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
+import net from "node:net";
+
+const originalEnvironment = {
+  HERDR_ENV: process.env.HERDR_ENV,
+  HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
+  HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+};
 
 const requests: unknown[] = [];
 const activeDisposers: Array<() => void> = [];
@@ -8,41 +15,7 @@ let importCounter = 0;
 let holdConnections = false;
 let failConnections = false;
 const connections: Array<() => void> = [];
-
-mock.module("node:net", () => ({
-  default: {
-    createConnection(_path: string, onConnect: () => void) {
-      const handlers = new Map<string, () => void>();
-      const client = {
-        destroyed: false,
-        write(input: string) {
-          if (client.destroyed) return;
-          const request = JSON.parse(input.trim());
-          requests.push(request);
-          if (isRecord(request) && isRecord(request.params) && request.params.state !== undefined) {
-            stateWaiters.shift()?.();
-          }
-          requestWaiters.shift()?.();
-          queueMicrotask(() => client.emit("data"));
-        },
-        setTimeout() {},
-        on(event: string, handler: () => void) {
-          handlers.set(event, handler);
-        },
-        destroy() {
-          client.destroyed = true;
-        },
-        emit(event: string) {
-          handlers.get(event)?.();
-        },
-      };
-      if (holdConnections) connections.push(onConnect);
-      else if (failConnections) queueMicrotask(() => client.emit("error"));
-      else queueMicrotask(onConnect);
-      return client;
-    },
-  },
-}));
+let createConnectionSpy: ReturnType<typeof spyOn> | undefined;
 
 beforeEach(() => {
   requests.length = 0;
@@ -54,17 +27,59 @@ beforeEach(() => {
   process.env.HERDR_ENV = "1";
   process.env.HERDR_SOCKET_PATH = "test.sock";
   process.env.HERDR_PANE_ID = "test:p1";
+  jest.useFakeTimers();
+  createConnectionSpy = spyOn(net, "createConnection").mockImplementation(((
+    _path: unknown,
+    onConnect?: () => void,
+  ) => {
+    const handlers = new Map<string, () => void>();
+    const client = {
+      destroyed: false,
+      write(input: string) {
+        if (client.destroyed) return;
+        const request = JSON.parse(input.trim());
+        requests.push(request);
+        if (isRecord(request) && isRecord(request.params) && request.params.state !== undefined) {
+          stateWaiters.shift()?.();
+        }
+        requestWaiters.shift()?.();
+        queueMicrotask(() => client.emit("data"));
+      },
+      setTimeout() {},
+      on(event: string, handler: () => void) {
+        handlers.set(event, handler);
+      },
+      destroy() {
+        client.destroyed = true;
+      },
+      emit(event: string) {
+        handlers.get(event)?.();
+      },
+    };
+    if (holdConnections) connections.push(() => onConnect?.());
+    else if (failConnections) queueMicrotask(() => client.emit("error"));
+    else queueMicrotask(() => onConnect?.());
+    return client;
+  }) as unknown as typeof net.createConnection);
 });
 
 afterEach(() => {
   for (const dispose of activeDisposers.splice(0)) {
     dispose();
   }
+  createConnectionSpy?.mockRestore();
+  createConnectionSpy = undefined;
+  jest.clearAllTimers();
+  jest.useRealTimers();
+  for (const [name, value] of Object.entries(originalEnvironment)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 });
 
 async function loadPlugin() {
   importCounter += 1;
-  const module = await import(`./herdr-tui-session.js?test=${importCounter}`);
+  const module = await import(`./herdr-tui-session.js?tui-test=${importCounter}`);
   return module.default;
 }
 
@@ -160,6 +175,7 @@ test("reports a root session when only the local route changes", async () => {
 
   const dispatched = waitForNextRequest();
   tui.select("session-a");
+  jest.advanceTimersByTime(100);
   await dispatched;
 
   expect(requests).toHaveLength(1);
@@ -175,7 +191,7 @@ test("retries an initial selection while Herdr detects the process", async () =>
   tui.select("session-a");
 
   await plugin.tui(tui.api);
-  await new Promise((resolve) => setTimeout(resolve, 125));
+  await advanceTimersByTimeAsync(125);
 
   const selections = requests.filter((request) => requestParam(request, "state") === undefined);
   expect(selections.length).toBeGreaterThanOrEqual(2);
@@ -190,7 +206,7 @@ test("does not report root sessions not selected by this TUI", async () => {
   tui.select("session-a");
   await plugin.tui(tui.api);
 
-  await new Promise((resolve) => setTimeout(resolve, 125));
+  await advanceTimersByTimeAsync(125);
 
   expect(requests.length).toBeGreaterThan(0);
   expect(requests.every((request) => requestParam(request, "agent_session_id") === "session-a")).toBe(
@@ -208,7 +224,7 @@ test("does not replace the root session with a selected child session", async ()
   await flushReports();
 
   tui.select("child-session");
-  await new Promise((resolve) => setTimeout(resolve, 125));
+  await advanceTimersByTimeAsync(125);
 
   expect(requests.length).toBeGreaterThan(0);
   expect(requests.every((r) => requestParam(r, "agent_session_id") === "root-session")).toBe(true);
@@ -222,7 +238,7 @@ test("stops route polling when the TUI plugin is disposed", async () => {
   tui.dispose();
   tui.select("session-a");
 
-  await new Promise((resolve) => setTimeout(resolve, 125));
+  await advanceTimersByTimeAsync(125);
 
   expect(requests).toHaveLength(0);
 });
@@ -277,7 +293,20 @@ function v2Api() {
   };
 }
 
-const flushReports = () => new Promise((resolve) => setTimeout(resolve, 10));
+async function flushReports() {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+async function advanceTimersByTimeAsync(ms: number) {
+  await flushReports();
+  let remaining = ms;
+  while (remaining > 0) {
+    const step = Math.min(remaining, 50);
+    jest.advanceTimersByTime(step);
+    remaining -= step;
+    await flushReports();
+  }
+}
 const states = () => requests.filter((r) => requestParam(r, "state") !== undefined)
   .map((r) => requestParam(r, "state"));
 
@@ -389,7 +418,7 @@ test("V1 retains replies received between failed hydration and its retry", async
   await (await loadPlugin()).tui(tui.api);
   await flushReports();
   tui.emit("permission.replied", { sessionID: "child", requestID: "p" });
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await advanceTimersByTimeAsync(650);
   expect(states().at(-1)).toBe("idle");
   expect(states()).not.toContain("blocked");
 });
@@ -469,7 +498,7 @@ test("V1 unknown tool evidence remains blocked and retries failed message reads"
   await flushReports();
   expect(states().at(-1)).toBe("blocked");
   tui.messages.set("m", { parts: [{ type: "tool", callID: "call", state: { status: "error" } }] });
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await advanceTimersByTimeAsync(650);
   expect(states().at(-1)).toBe("idle");
 });
 
@@ -504,7 +533,7 @@ test("V1 reselecting an aborted request does not resurrect it or poll completed 
   await flushReports();
   expect(states()).not.toContain("blocked");
   const reads = tui.calls.length;
-  await new Promise((resolve) => setTimeout(resolve, 650));
+  await advanceTimersByTimeAsync(650);
   expect(tui.calls).toHaveLength(reads);
 });
 
@@ -522,7 +551,7 @@ test("V1 home and selected-session deletion settle authority and retry a dropped
     } else tui.emit("session.deleted", { info: { id: "root" } });
     await flushReports();
     failConnections = false;
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await advanceTimersByTimeAsync(650);
     expect(states().at(-1)).toBe("idle");
     tui.dispose();
   }
@@ -621,7 +650,7 @@ test("V2 discards queued reports after selection changes and stops on disposal",
   dispose();
   expect(tui.listeners.size).toBe(0);
   tui.select("a");
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  await advanceTimersByTimeAsync(250);
   expect(requests).toHaveLength(0);
 });
 
@@ -632,14 +661,19 @@ test("V2 reconciles late blocker hydration without reviving an already-replied r
   activeDisposers.push(dispose);
   await flushReports();
   tui.permissions.set("child", [{ id: "late" }]);
-  await waitForStateReport();
+  const firstBlocked = waitForStateReport();
+  jest.advanceTimersByTime(100);
+  await firstBlocked;
   expect(states().at(-1)).toBe("blocked");
+  const cleared = waitForStateReport();
   tui.emit("permission.replied", { sessionID: "child", requestID: "late" });
-  await waitForStateReport();
+  await cleared;
   expect(states().at(-1)).toBe("idle");
   tui.permissions.set("child", []);
   tui.forms.set("child", [{ id: "second" }]);
-  await waitForStateReport();
+  const secondBlocked = waitForStateReport();
+  jest.advanceTimersByTime(100);
+  await secondBlocked;
   expect(states().at(-1)).toBe("blocked");
   tui.sessions.delete("child");
   tui.emit("session.deleted", { sessionID: "child" });
@@ -673,10 +707,7 @@ test("V2 settles a connection that never completes", async () => {
   holdConnections = true;
   const dispose = await plugin.setup(tui.api);
   activeDisposers.push(dispose);
-  const started = Date.now();
-  while (connections.length <= 1 && Date.now() - started < 2_000) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  await advanceTimersByTimeAsync(550);
   expect(connections.length).toBeGreaterThan(1);
   dispose();
 });
@@ -688,15 +719,16 @@ test("V2 resends the latest state after a failed delivery", async () => {
   activeDisposers.push(dispose);
   await flushReports();
   // Exhaust the selection retry schedule so only the event report remains.
-  await new Promise((resolve) => setTimeout(resolve, 1_600));
+  await advanceTimersByTimeAsync(1_600);
   requests.length = 0;
   tui.emit("session.execution.started", { sessionID: "a" });
   await flushReports();
   failConnections = true;
   tui.emit("session.execution.succeeded", { sessionID: "a" });
   const resend = waitForStateReport();
-  await new Promise((resolve) => setTimeout(resolve, 700));
+  await advanceTimersByTimeAsync(700);
   failConnections = false;
+  await advanceTimersByTimeAsync(500);
   await resend;
   expect(states().at(-1)).toBe("idle");
   dispose();

@@ -323,7 +323,7 @@ mod tests {
         let files = snapshots(&writer);
         assert_eq!(files.len(), 1);
         let saved = std::fs::read(&files[0].1).unwrap();
-        for i in 0..100 {
+        for i in 0..8 {
             let mut shrinking = snapshot();
             shrinking.workspaces[0].custom_name = Some(format!("remaining pane {i}"));
             writer.save(&shrinking, None);

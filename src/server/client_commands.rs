@@ -10,7 +10,7 @@ use super::client_transport::ServerEvent;
 pub(crate) const MAX_ENDPOINT_COMMAND_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ENDPOINT_BOOT_ID_BYTES: usize = 128;
 pub(crate) const MAX_ENDPOINT_REQUEST_ID_BYTES: usize = 128;
-const ENDPOINT_RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
+pub(crate) const ENDPOINT_RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
 
 pub(crate) fn supported_client_shell_method_names() -> &'static [&'static str] {
     crate::api::schema::operations::client_shell_method_names()
@@ -76,7 +76,7 @@ pub(crate) fn error_message(
     }
 }
 
-fn correlate_response_id(response: String, request_id: &str) -> String {
+pub(crate) fn correlate_response_id(response: String, request_id: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&response) else {
         return response;
     };
@@ -88,6 +88,108 @@ fn correlate_response_id(response: String, request_id: &str) -> String {
     }
     *id = serde_json::Value::String(request_id.to_owned());
     serde_json::to_string(&value).unwrap_or(response)
+}
+
+pub(crate) fn deliver_response_bytes(
+    client_id: u64,
+    boot_id: String,
+    request_id: String,
+    response: Vec<u8>,
+    server_event_tx: &tokio_mpsc::Sender<ServerEvent>,
+) -> io::Result<()> {
+    if response.len() <= ENDPOINT_RESPONSE_CHUNK_BYTES {
+        let event = ServerEvent::ClientShellEndpointResponseChunkReady {
+            client_id,
+            boot_id,
+            request_id,
+            final_chunk: true,
+            data: response,
+        };
+        return match server_event_tx.try_send(event) {
+            Ok(()) | Err(tokio_mpsc::error::TrySendError::Closed(_)) => Ok(()),
+            Err(tokio_mpsc::error::TrySendError::Full(event)) => {
+                let server_event_tx = server_event_tx.clone();
+                std::thread::Builder::new()
+                    .name("herdr-client-endpoint-response".into())
+                    .spawn(move || {
+                        let _ = server_event_tx.blocking_send(event);
+                    })
+                    .map(|_| ())
+            }
+        };
+    }
+
+    let chunk_count = response.len().div_ceil(ENDPOINT_RESPONSE_CHUNK_BYTES);
+    if server_event_tx.capacity() < chunk_count {
+        let server_event_tx = server_event_tx.clone();
+        return std::thread::Builder::new()
+            .name("herdr-client-endpoint-response".into())
+            .spawn(move || {
+                for (index, chunk) in response.chunks(ENDPOINT_RESPONSE_CHUNK_BYTES).enumerate() {
+                    if server_event_tx
+                        .blocking_send(ServerEvent::ClientShellEndpointResponseChunkReady {
+                            client_id,
+                            boot_id: boot_id.clone(),
+                            request_id: request_id.clone(),
+                            final_chunk: index + 1 == chunk_count,
+                            data: chunk.to_vec(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map(|_| ());
+    }
+
+    for (index, chunk) in response.chunks(ENDPOINT_RESPONSE_CHUNK_BYTES).enumerate() {
+        let event = ServerEvent::ClientShellEndpointResponseChunkReady {
+            client_id,
+            boot_id: boot_id.clone(),
+            request_id: request_id.clone(),
+            final_chunk: index + 1 == chunk_count,
+            data: chunk.to_vec(),
+        };
+        match server_event_tx.try_send(event) {
+            Ok(()) => {}
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            Err(tokio_mpsc::error::TrySendError::Full(unsent)) => {
+                let next_offset = (index + 1) * ENDPOINT_RESPONSE_CHUNK_BYTES;
+                let server_event_tx = server_event_tx.clone();
+                return std::thread::Builder::new()
+                    .name("herdr-client-endpoint-response".into())
+                    .spawn(move || {
+                        if server_event_tx.blocking_send(unsent).is_err() {
+                            return;
+                        }
+                        if next_offset >= response.len() {
+                            return;
+                        }
+                        let tail = &response[next_offset..];
+                        let tail_chunks = tail.len().div_ceil(ENDPOINT_RESPONSE_CHUNK_BYTES);
+                        for (tail_idx, tail_chunk) in
+                            tail.chunks(ENDPOINT_RESPONSE_CHUNK_BYTES).enumerate()
+                        {
+                            if server_event_tx
+                                .blocking_send(ServerEvent::ClientShellEndpointResponseChunkReady {
+                                    client_id,
+                                    boot_id: boot_id.clone(),
+                                    request_id: request_id.clone(),
+                                    final_chunk: tail_idx + 1 == tail_chunks,
+                                    data: tail_chunk.to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .map(|_| ());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn spawn_response_waiter(
@@ -393,5 +495,61 @@ mod tests {
         }
 
         assert_eq!(received, response.as_bytes());
+    }
+
+    #[test]
+    fn deliver_response_bytes_handles_sync_and_backpressured_chunks() {
+        let (event_tx, mut event_rx) = tokio_mpsc::channel(4);
+        deliver_response_bytes(
+            7,
+            "boot-a".into(),
+            "req-empty".into(),
+            Vec::new(),
+            &event_tx,
+        )
+        .unwrap();
+        let ServerEvent::ClientShellEndpointResponseChunkReady {
+            final_chunk, data, ..
+        } = event_rx.try_recv().expect("empty chunk")
+        else {
+            panic!("expected response chunk");
+        };
+        assert!(final_chunk);
+        assert!(data.is_empty());
+
+        let (small_tx, mut small_rx) = tokio_mpsc::channel(1);
+        let payload = vec![b'z'; ENDPOINT_RESPONSE_CHUNK_BYTES * 2 + 19];
+        deliver_response_bytes(
+            9,
+            "boot-b".into(),
+            "req-large".into(),
+            payload.clone(),
+            &small_tx,
+        )
+        .unwrap();
+        let mut assembled = Vec::new();
+        let mut chunks = 0usize;
+        loop {
+            let ServerEvent::ClientShellEndpointResponseChunkReady {
+                client_id,
+                boot_id,
+                request_id,
+                final_chunk,
+                data,
+            } = small_rx.blocking_recv().expect("backpressured chunk")
+            else {
+                panic!("expected response chunk");
+            };
+            assert_eq!(client_id, 9);
+            assert_eq!(boot_id, "boot-b");
+            assert_eq!(request_id, "req-large");
+            chunks += 1;
+            assembled.extend(data);
+            if final_chunk {
+                break;
+            }
+        }
+        assert_eq!(chunks, 3);
+        assert_eq!(assembled, payload);
     }
 }

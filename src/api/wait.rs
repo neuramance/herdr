@@ -19,6 +19,18 @@ use crate::ipc::LocalStream;
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
 
+fn agent_prompt_effect_timeout_ms() -> u64 {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_PROMPT_EFFECT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return ms;
+    }
+    AGENT_PROMPT_EFFECT_TIMEOUT_MS
+}
+
 pub(super) fn wait_for_output(
     request_id: String,
     params: crate::api::schema::PaneWaitForOutputParams,
@@ -251,15 +263,16 @@ pub(super) fn prompt_agent(
     let mut initial = prompted;
 
     if !prompt_activity_observed {
+        let prompt_effect_timeout_ms = agent_prompt_effect_timeout_ms();
         let remaining_timeout_ms = remaining_timeout_ms(wait.timeout_ms, wait_started);
         let (effect_timeout_ms, timeout_kind) = match remaining_timeout_ms {
-            Some(timeout_ms) if timeout_ms <= AGENT_PROMPT_EFFECT_TIMEOUT_MS => {
+            Some(timeout_ms) if timeout_ms <= prompt_effect_timeout_ms => {
                 (timeout_ms, AgentWaitTimeoutKind::Status)
             }
             _ => (
-                AGENT_PROMPT_EFFECT_TIMEOUT_MS,
+                prompt_effect_timeout_ms,
                 AgentWaitTimeoutKind::PromptStalled {
-                    timeout_ms: AGENT_PROMPT_EFFECT_TIMEOUT_MS,
+                    timeout_ms: prompt_effect_timeout_ms,
                 },
             ),
         };
@@ -850,5 +863,10 @@ mod tests {
         let unavailable: ErrorResponse = serde_json::from_str(&unavailable).unwrap();
         assert_eq!(unavailable.id, "wait");
         assert_eq!(unavailable.error.code, "server_unavailable");
+    }
+
+    #[test]
+    fn agent_prompt_effect_timeout_default_is_five_seconds() {
+        assert_eq!(AGENT_PROMPT_EFFECT_TIMEOUT_MS, 5_000);
     }
 }

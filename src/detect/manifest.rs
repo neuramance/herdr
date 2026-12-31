@@ -83,10 +83,39 @@ pub(crate) struct AgentManifestSummary {
 
 pub(crate) fn manifest_summaries() -> Vec<AgentManifestSummary> {
     let lock = manifest_cache();
-    let guard = match lock.read() {
+    let unloaded: Vec<Agent> = {
+        let guard = match lock.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let missing: Vec<Agent> = guard
+            .manifests
+            .iter()
+            .filter_map(|(agent, slot)| matches!(slot, CachedManifest::Unloaded).then_some(*agent))
+            .collect();
+        if missing.is_empty() {
+            return manifest_summaries_from_cache(&guard);
+        }
+        missing
+    };
+    let loaded: Vec<(Agent, Option<Arc<LoadedManifest>>)> = unloaded
+        .into_iter()
+        .map(|agent| (agent, load_manifest_uncached(agent)))
+        .collect();
+    let mut guard = match lock.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    for (agent, manifest) in loaded {
+        if let Some((_, slot)) = guard
+            .manifests
+            .iter_mut()
+            .find(|(cached_agent, _)| *cached_agent == agent)
+            .filter(|(_, slot)| matches!(slot, CachedManifest::Unloaded))
+        {
+            *slot = CachedManifest::Loaded(manifest);
+        }
+    }
     manifest_summaries_from_cache(&guard)
 }
 
@@ -125,6 +154,7 @@ struct LoadedManifest {
     manifest: AgentManifest,
     // Keep Regex search caches warm across manifest loads and pane polling.
     compiled_rules: Arc<[CompiledRule]>,
+    priority_order: Arc<[usize]>,
     source: ManifestSource,
     warning: Option<String>,
     cached_remote_version: Option<String>,
@@ -132,8 +162,25 @@ struct LoadedManifest {
 }
 
 #[derive(Debug, Clone)]
+enum CachedManifest {
+    Unloaded,
+    Loaded(Option<Arc<LoadedManifest>>),
+}
+
+#[derive(Debug, Clone)]
 struct ManifestCache {
-    manifests: Vec<(Agent, Option<LoadedManifest>)>,
+    manifests: Vec<(Agent, CachedManifest)>,
+}
+
+impl ManifestCache {
+    fn new_unloaded() -> Self {
+        Self {
+            manifests: Agent::SCREEN_MANIFEST_AGENTS
+                .into_iter()
+                .map(|agent| (agent, CachedManifest::Unloaded))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -198,9 +245,31 @@ struct ManifestGate {
     line_regex: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionSpec {
+    OscTitle,
+    OscProgress,
+    WholeRecent,
+    AfterLastPromptMarker,
+    BeforeCurrentPromptMarker,
+    WholeRecentWithoutCurrentPromptMarker,
+    CurrentPromptBlockMarker,
+    AfterCurrentPromptBlockMarker,
+    PromptBoxBody,
+    AbovePromptBox,
+    LastNonEmptyAbovePromptBox,
+    AfterLastHorizontalRule,
+    BottomLines(usize),
+    BottomNonEmptyLines(usize),
+    TopNonEmptyLines(usize),
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 struct CompiledRule {
     gate: CompiledGate,
+    region: RegionSpec,
+    uses_contains: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -263,7 +332,15 @@ const BUNDLED_MANIFESTS: &[(&str, &str)] = &[
 ];
 
 static MANIFEST_CACHE: OnceLock<RwLock<ManifestCache>> = OnceLock::new();
+static BUNDLED_MANIFEST_CACHE: [OnceLock<Option<Arc<LoadedManifest>>>;
+    Agent::SCREEN_MANIFEST_AGENTS.len()] =
+    [const { OnceLock::new() }; Agent::SCREEN_MANIFEST_AGENTS.len()];
 static MANIFEST_RELOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MANIFEST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn manifest_epoch() -> u64 {
+    MANIFEST_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
 
 const MAX_RULES_PER_MANIFEST: usize = 128;
 const MAX_GATE_DEPTH: usize = 8;
@@ -279,11 +356,13 @@ pub(crate) fn reload_manifests() -> Vec<AgentManifestSummary> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = build_manifest_cache();
     let summaries = manifest_summaries_from_cache(&cache);
-    let lock = MANIFEST_CACHE.get_or_init(|| RwLock::new(cache.clone()));
-    match lock.write() {
-        Ok(mut guard) => *guard = cache,
-        Err(poisoned) => *poisoned.into_inner() = cache,
-    }
+    let lock = manifest_cache();
+    let mut guard = match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = cache;
+    MANIFEST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     summaries
 }
 
@@ -307,25 +386,26 @@ pub(crate) fn reload_manifests_for_agents(agents: &[Agent]) {
         Err(poisoned) => poisoned.into_inner(),
     };
     for (agent, replacement) in replacements {
-        if let Some((_, loaded)) = cache
+        if let Some((_, slot)) = cache
             .manifests
             .iter_mut()
             .find(|(cached_agent, _)| *cached_agent == agent)
         {
-            *loaded = replacement;
+            *slot = CachedManifest::Loaded(replacement);
         }
     }
+    MANIFEST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 fn manifest_cache() -> &'static RwLock<ManifestCache> {
-    MANIFEST_CACHE.get_or_init(|| RwLock::new(build_manifest_cache()))
+    MANIFEST_CACHE.get_or_init(|| RwLock::new(ManifestCache::new_unloaded()))
 }
 
 fn build_manifest_cache() -> ManifestCache {
     ManifestCache {
         manifests: Agent::SCREEN_MANIFEST_AGENTS
             .into_iter()
-            .map(|agent| (agent, load_manifest_uncached(agent)))
+            .map(|agent| (agent, CachedManifest::Loaded(load_manifest_uncached(agent))))
             .collect(),
     }
 }
@@ -334,22 +414,23 @@ fn manifest_summaries_from_cache(cache: &ManifestCache) -> Vec<AgentManifestSumm
     cache
         .manifests
         .iter()
-        .filter_map(|(agent, loaded)| {
-            loaded
-                .clone()
-                .map(|loaded| manifest_summary_from_loaded(*agent, loaded))
+        .filter_map(|(agent, slot)| match slot {
+            CachedManifest::Loaded(Some(loaded)) => {
+                Some(manifest_summary_from_loaded(*agent, loaded))
+            }
+            CachedManifest::Loaded(None) | CachedManifest::Unloaded => None,
         })
         .collect()
 }
 
-fn manifest_summary_from_loaded(agent: Agent, loaded: LoadedManifest) -> AgentManifestSummary {
+fn manifest_summary_from_loaded(agent: Agent, loaded: &LoadedManifest) -> AgentManifestSummary {
     AgentManifestSummary {
         agent,
         active_version: loaded.manifest.version.as_ref().map(ToString::to_string),
-        active_source: loaded.source,
-        cached_remote_version: loaded.cached_remote_version,
+        active_source: loaded.source.clone(),
+        cached_remote_version: loaded.cached_remote_version.clone(),
         local_override_shadowing_remote: loaded.local_override_shadowing_remote,
-        warning: loaded.warning,
+        warning: loaded.warning.clone(),
     }
 }
 
@@ -367,9 +448,15 @@ pub fn detect(agent: Agent, screen_content: &str) -> AgentDetection {
 
 pub fn detect_with_osc(agent: Agent, input: DetectionInput<'_>) -> AgentDetection {
     let Some(loaded) = load_manifest(agent) else {
-        return fallback_explain(Some(agent), None, false).into_detection();
+        return AgentDetection {
+            state: AgentState::Idle,
+            skip_state_update: false,
+            visible_idle: false,
+            visible_blocker: false,
+            visible_working: false,
+        };
     };
-    evaluate_loaded_manifest(agent, input, loaded, false).into_detection()
+    detect_loaded_manifest(input, &loaded)
 }
 
 pub fn explain(agent: Agent, screen_content: &str) -> DetectionExplain {
@@ -387,7 +474,7 @@ pub fn explain_with_input(agent: Agent, input: DetectionInput<'_>) -> DetectionE
     let Some(loaded) = load_manifest(agent) else {
         return fallback_explain(Some(agent), None, true);
     };
-    evaluate_loaded_manifest(agent, input, loaded, true)
+    evaluate_loaded_manifest(agent, input, &loaded, true)
 }
 
 pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionExplain {
@@ -416,6 +503,7 @@ pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionEx
     explain(agent, screen_content)
 }
 
+#[cfg(test)]
 impl DetectionExplain {
     fn into_detection(self) -> AgentDetection {
         AgentDetection {
@@ -428,10 +516,54 @@ impl DetectionExplain {
     }
 }
 
+fn detect_loaded_manifest(input: DetectionInput<'_>, loaded: &LoadedManifest) -> AgentDetection {
+    let mut region_cache: Vec<(RegionSpec, &str, Option<String>)> = Vec::new();
+    for &idx in loaded.priority_order.iter() {
+        let compiled_rule = &loaded.compiled_rules[idx];
+        let spec = compiled_rule.region;
+        let cache_pos = if let Some(pos) = region_cache.iter().position(|(s, _, _)| *s == spec) {
+            pos
+        } else {
+            let text = region_by_spec(input, spec);
+            region_cache.push((spec, text, None));
+            region_cache.len() - 1
+        };
+        let (_, region_text, lower_slot) = &mut region_cache[cache_pos];
+        let matched = if compiled_rule.uses_contains {
+            let lower = lower_slot.get_or_insert_with(|| region_text.to_lowercase());
+            compiled_gate_matches(&compiled_rule.gate, region_text, Some(lower.as_str()))
+        } else {
+            compiled_gate_matches(&compiled_rule.gate, region_text, None)
+        };
+        if matched {
+            let rule = &loaded.manifest.rules[idx];
+            let state = rule
+                .state
+                .map(AgentState::from)
+                .unwrap_or(AgentState::Unknown);
+            return AgentDetection {
+                state,
+                skip_state_update: rule.skip_state_update,
+                visible_idle: rule.visible_idle && state == AgentState::Idle,
+                visible_blocker: rule.visible_blocker && state == AgentState::Blocked,
+                visible_working: rule.visible_working && state == AgentState::Working,
+            };
+        }
+    }
+
+    AgentDetection {
+        state: AgentState::Idle,
+        skip_state_update: false,
+        visible_idle: false,
+        visible_blocker: false,
+        visible_working: false,
+    }
+}
+
 fn evaluate_loaded_manifest(
     agent: Agent,
     input: DetectionInput<'_>,
-    loaded: LoadedManifest,
+    loaded: &LoadedManifest,
     include_update_status: bool,
 ) -> DetectionExplain {
     let mut matched: Option<(&ManifestRule, String)> = None;
@@ -443,7 +575,7 @@ fn evaluate_loaded_manifest(
         .iter()
         .zip(loaded.compiled_rules.iter())
     {
-        let region_text = region(input, &rule.region);
+        let region_text = region_by_spec(input, compiled_rule.region);
         let matched_rule = compiled_rule_matches(compiled_rule, region_text);
         evaluated_rules.push(EvaluatedRule {
             id: rule.id.clone(),
@@ -490,7 +622,7 @@ fn evaluate_loaded_manifest(
     DetectionExplain {
         agent: Some(agent_label(agent).to_string()),
         state,
-        source: Some(loaded.source),
+        source: Some(loaded.source.clone()),
         matched_rule: Some(MatchedRule {
             id: rule.id.clone(),
             priority: rule.priority,
@@ -505,9 +637,9 @@ fn evaluate_loaded_manifest(
         skipped_update_reason,
         fallback_reason: None,
         evaluated_rules,
-        warning: loaded.warning,
+        warning: loaded.warning.clone(),
         manifest_version: loaded.manifest.version.as_ref().map(ToString::to_string),
-        cached_remote_version: loaded.cached_remote_version,
+        cached_remote_version: loaded.cached_remote_version.clone(),
         local_override_shadowing_remote: loaded.local_override_shadowing_remote,
         remote_update_status: remote_update_status
             .as_ref()
@@ -518,7 +650,7 @@ fn evaluate_loaded_manifest(
 
 fn fallback_explain(
     agent: Option<Agent>,
-    context: Option<(LoadedManifest, Vec<EvaluatedRule>)>,
+    context: Option<(&LoadedManifest, Vec<EvaluatedRule>)>,
     include_update_status: bool,
 ) -> DetectionExplain {
     let (
@@ -531,11 +663,11 @@ fn fallback_explain(
     ) = context
         .map(|(loaded, evaluated)| {
             (
-                Some(loaded.source),
+                Some(loaded.source.clone()),
                 evaluated,
-                loaded.warning,
+                loaded.warning.clone(),
                 loaded.manifest.version.as_ref().map(ToString::to_string),
-                loaded.cached_remote_version,
+                loaded.cached_remote_version.clone(),
                 loaded.local_override_shadowing_remote,
             )
         })
@@ -573,21 +705,45 @@ fn fallback_explain(
     }
 }
 
-fn load_manifest(agent: Agent) -> Option<LoadedManifest> {
+fn load_manifest(agent: Agent) -> Option<Arc<LoadedManifest>> {
     let lock = manifest_cache();
-    let guard = match lock.read() {
+    {
+        let guard = match lock.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard
+            .manifests
+            .iter()
+            .find(|(cached_agent, _)| *cached_agent == agent)
+        {
+            Some((_, CachedManifest::Loaded(loaded))) => return loaded.as_ref().map(Arc::clone),
+            Some((_, CachedManifest::Unloaded)) => {}
+            None => return None,
+        }
+    }
+    let loaded = load_manifest_uncached(agent);
+    let mut guard = match lock.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard
+    if let Some((_, slot)) = guard
         .manifests
-        .iter()
+        .iter_mut()
         .find(|(cached_agent, _)| *cached_agent == agent)
-        .and_then(|(_, loaded)| loaded.clone())
+    {
+        match slot {
+            CachedManifest::Loaded(existing) => return existing.as_ref().map(Arc::clone),
+            CachedManifest::Unloaded => {
+                *slot = CachedManifest::Loaded(loaded.clone());
+            }
+        }
+    }
+    loaded
 }
 
-fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
-    let bundled = bundled_manifest(agent)?;
+fn load_manifest_uncached(agent: Agent) -> Option<Arc<LoadedManifest>> {
+    let bundled = bundled_loaded_manifest_arc(agent)?;
     let mut remote = read_remote_manifest(agent, &bundled);
     let cached_remote_version = remote.as_ref().and_then(|loaded| match &loaded.source {
         _ if loaded.cached_remote_version.is_some() => loaded.cached_remote_version.clone(),
@@ -595,12 +751,13 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
         _ => None,
     });
     let Some(path) = override_path(agent) else {
-        if let Some(loaded) = remote.as_mut() {
-            loaded.cached_remote_version = cached_remote_version.clone();
-        }
-        return Some(remote.unwrap_or_else(|| {
-            bundled_loaded_manifest(agent, bundled, None, cached_remote_version, false)
-        }));
+        return Some(match remote {
+            Some(mut loaded) => {
+                loaded.cached_remote_version = cached_remote_version;
+                Arc::new(loaded)
+            }
+            None => bundled,
+        });
     };
     let local_override_shadowing_remote = path.exists() && cached_remote_version.is_some();
     if let Some(loaded) = remote.as_mut() {
@@ -609,50 +766,27 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
     }
 
     if !path.exists() {
-        return Some(remote.unwrap_or_else(|| {
-            bundled_loaded_manifest(
-                agent,
-                bundled,
-                None,
-                cached_remote_version,
-                local_override_shadowing_remote,
-            )
-        }));
+        return Some(match remote {
+            Some(loaded) => Arc::new(loaded),
+            None => bundled,
+        });
     }
 
     match read_override_manifest(&path) {
-        Ok(manifest) if manifest_matches_agent(&manifest, agent) => {
-            match loaded_manifest(
+        Ok((manifest, compiled_rules)) if manifest_matches_agent(&manifest, agent) => {
+            Some(Arc::new(loaded_manifest_from_compiled(
                 manifest,
-                ManifestSource::Override(path.clone()),
+                compiled_rules,
+                ManifestSource::Override(path),
                 None,
-                cached_remote_version.clone(),
+                cached_remote_version,
                 local_override_shadowing_remote,
-            ) {
-                Ok(loaded) => Some(loaded),
-                Err(err) => {
-                    let mut loaded = remote.unwrap_or_else(|| {
-                        bundled_loaded_manifest(
-                            agent,
-                            bundled,
-                            None,
-                            cached_remote_version,
-                            local_override_shadowing_remote,
-                        )
-                    });
-                    loaded.warning = Some(format!(
-                        "ignored override {} because it could not be compiled: {err}",
-                        path.display()
-                    ));
-                    Some(loaded)
-                }
-            }
+            )))
         }
-        Ok(manifest) => {
+        Ok((manifest, _)) => {
             let mut loaded = remote.unwrap_or_else(|| {
-                bundled_loaded_manifest(
-                    agent,
-                    bundled,
+                bundled_with_metadata(
+                    &bundled,
                     None,
                     cached_remote_version,
                     local_override_shadowing_remote,
@@ -664,13 +798,12 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
                 manifest.id,
                 agent_label(agent)
             ));
-            Some(loaded)
+            Some(Arc::new(loaded))
         }
         Err(err) => {
             let mut loaded = remote.unwrap_or_else(|| {
-                bundled_loaded_manifest(
-                    agent,
-                    bundled,
+                bundled_with_metadata(
+                    &bundled,
                     None,
                     cached_remote_version,
                     local_override_shadowing_remote,
@@ -680,125 +813,119 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
                 "ignored override {} because it could not be loaded: {err}",
                 path.display()
             ));
-            Some(loaded)
+            Some(Arc::new(loaded))
         }
     }
 }
 
-fn loaded_manifest(
+fn loaded_manifest_from_compiled(
     manifest: AgentManifest,
+    compiled_rules: Vec<CompiledRule>,
     source: ManifestSource,
     warning: Option<String>,
     cached_remote_version: Option<String>,
     local_override_shadowing_remote: bool,
-) -> Result<LoadedManifest, String> {
-    let compiled_rules = compile_manifest(&manifest)?.into();
-    Ok(LoadedManifest {
+) -> LoadedManifest {
+    let mut priority_order: Vec<usize> = (0..manifest.rules.len()).collect();
+    priority_order.sort_by(|&a, &b| manifest.rules[b].priority.cmp(&manifest.rules[a].priority));
+    LoadedManifest {
         manifest,
-        compiled_rules,
+        compiled_rules: compiled_rules.into(),
+        priority_order: priority_order.into(),
         source,
         warning,
         cached_remote_version,
         local_override_shadowing_remote,
-    })
+    }
 }
 
-fn bundled_loaded_manifest(
-    agent: Agent,
-    manifest: AgentManifest,
+fn bundled_with_metadata(
+    bundled: &Arc<LoadedManifest>,
     warning: Option<String>,
     cached_remote_version: Option<String>,
     local_override_shadowing_remote: bool,
 ) -> LoadedManifest {
-    loaded_manifest(
-        manifest,
-        ManifestSource::Bundled,
-        warning,
-        cached_remote_version,
-        local_override_shadowing_remote,
-    )
-    .unwrap_or_else(|err| {
-        panic!(
-            "bundled {} manifest could not be compiled: {err}",
-            agent_label(agent)
-        )
-    })
+    let mut loaded = (**bundled).clone();
+    loaded.warning = warning;
+    loaded.cached_remote_version = cached_remote_version;
+    loaded.local_override_shadowing_remote = local_override_shadowing_remote;
+    loaded
 }
 
-fn bundled_manifest(agent: Agent) -> Option<AgentManifest> {
-    let id = agent_label(agent);
-    BUNDLED_MANIFESTS
+fn bundled_loaded_manifest_arc(agent: Agent) -> Option<Arc<LoadedManifest>> {
+    let slot = Agent::SCREEN_MANIFEST_AGENTS
         .iter()
-        .find(|(manifest_id, _)| *manifest_id == id)
-        .map(|(_, content)| {
-            parse_manifest(content)
-                .unwrap_or_else(|err| panic!("bundled {id} manifest is invalid: {err}"))
+        .position(|candidate| *candidate == agent)?;
+    BUNDLED_MANIFEST_CACHE[slot]
+        .get_or_init(|| {
+            let id = agent_label(agent);
+            let (_, content) = BUNDLED_MANIFESTS
+                .iter()
+                .find(|(manifest_id, _)| *manifest_id == id)?;
+            let (manifest, compiled_rules) = parse_and_compile_manifest(content)
+                .unwrap_or_else(|err| panic!("bundled {id} manifest is invalid: {err}"));
+            Some(Arc::new(loaded_manifest_from_compiled(
+                manifest,
+                compiled_rules,
+                ManifestSource::Bundled,
+                None,
+                None,
+                false,
+            )))
         })
+        .as_ref()
+        .map(Arc::clone)
 }
 
-fn read_override_manifest(path: &Path) -> Result<AgentManifest, String> {
+#[cfg(test)]
+fn bundled_manifest(agent: Agent) -> Option<AgentManifest> {
+    bundled_loaded_manifest_arc(agent).map(|loaded| loaded.manifest.clone())
+}
+
+fn read_override_manifest(path: &Path) -> Result<(AgentManifest, Vec<CompiledRule>), String> {
     let content = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
-    parse_manifest(&content)
+    parse_and_compile_manifest(&content)
 }
 
-fn read_remote_manifest(agent: Agent, bundled: &AgentManifest) -> Option<LoadedManifest> {
+fn read_remote_manifest(agent: Agent, bundled: &Arc<LoadedManifest>) -> Option<LoadedManifest> {
     let path = super::manifest_update::remote_manifest_path(agent);
     if !path.exists() {
         return None;
     }
     match std::fs::read_to_string(&path)
         .map_err(|err| err.to_string())
-        .and_then(|content| {
-            parse_remote_manifest_for_agent(agent, &content).map(|parsed| parsed.manifest)
-        }) {
-        Ok(manifest) => {
-            let version = manifest
+        .and_then(|content| parse_remote_manifest_for_agent(agent, &content))
+    {
+        Ok(parsed) => {
+            let version = parsed.version.to_string();
+            if let Some(bundled_version) = bundled
+                .manifest
                 .version
                 .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "unknown".to_string());
-            if let (Some(remote_version), Some(bundled_version)) =
-                (manifest.version.as_ref(), bundled.version.as_ref())
+                .filter(|version| &parsed.version < *version)
             {
-                if remote_version < bundled_version {
-                    return Some(bundled_loaded_manifest(
-                        agent,
-                        bundled.clone(),
-                        Some(format!(
-                            "ignored remote manifest {} because cached version {remote_version} is older than bundled {bundled_version}",
-                            path.display()
-                        )),
-                        Some(remote_version.to_string()),
-                        false,
-                    ));
-                }
+                return Some(bundled_with_metadata(
+                    bundled,
+                    Some(format!(
+                        "ignored remote manifest {} because cached version {} is older than bundled {bundled_version}",
+                        path.display(),
+                        parsed.version
+                    )),
+                    Some(version),
+                    false,
+                ));
             }
-            match loaded_manifest(
-                manifest,
-                ManifestSource::Remote {
-                    path: path.clone(),
-                    version,
-                },
+            Some(loaded_manifest_from_compiled(
+                parsed.manifest,
+                parsed.compiled_rules,
+                ManifestSource::Remote { path, version },
                 None,
                 None,
                 false,
-            ) {
-                Ok(loaded) => Some(loaded),
-                Err(err) => Some(bundled_loaded_manifest(
-                    agent,
-                    bundled.clone(),
-                    Some(format!(
-                        "ignored remote manifest {} because it could not be compiled: {err}",
-                        path.display()
-                    )),
-                    None,
-                    false,
-                )),
-            }
+            ))
         }
-        Err(err) => Some(bundled_loaded_manifest(
-            agent,
-            bundled.clone(),
+        Err(err) => Some(bundled_with_metadata(
+            bundled,
             Some(format!(
                 "ignored remote manifest {} because it could not be loaded: {err}",
                 path.display()
@@ -876,19 +1003,25 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
 pub(crate) struct ParsedRemoteManifest {
     pub(crate) manifest: AgentManifest,
     pub(crate) version: ManifestVersion,
+    compiled_rules: Vec<CompiledRule>,
 }
 
-pub(crate) fn parse_manifest(content: &str) -> Result<AgentManifest, String> {
+fn parse_and_compile_manifest(content: &str) -> Result<(AgentManifest, Vec<CompiledRule>), String> {
     let manifest = toml::from_str::<AgentManifest>(content).map_err(|err| err.to_string())?;
-    validate_manifest(&manifest)?;
-    Ok(manifest)
+    let compiled_rules = validate_and_compile_manifest(&manifest)?;
+    Ok((manifest, compiled_rules))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_manifest(content: &str) -> Result<AgentManifest, String> {
+    parse_and_compile_manifest(content).map(|(manifest, _)| manifest)
 }
 
 pub(crate) fn parse_remote_manifest_for_agent(
     agent: Agent,
     content: &str,
 ) -> Result<ParsedRemoteManifest, String> {
-    let manifest = parse_manifest(content)?;
+    let (manifest, compiled_rules) = parse_and_compile_manifest(content)?;
     if !manifest_matches_agent(&manifest, agent) {
         return Err(format!(
             "manifest id {} does not match {}",
@@ -909,10 +1042,14 @@ pub(crate) fn parse_remote_manifest_for_agent(
             super::manifest_update::MANIFEST_ENGINE_VERSION
         ));
     }
-    Ok(ParsedRemoteManifest { manifest, version })
+    Ok(ParsedRemoteManifest {
+        manifest,
+        version,
+        compiled_rules,
+    })
 }
 
-fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
+fn validate_and_compile_manifest(manifest: &AgentManifest) -> Result<Vec<CompiledRule>, String> {
     if manifest.rules.is_empty() {
         return Err("manifest must contain at least one rule".to_string());
     }
@@ -924,6 +1061,7 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
     }
 
     let mut complexity = ManifestComplexity::default();
+    let mut compiled_rules = Vec::with_capacity(manifest.rules.len());
     for rule in &manifest.rules {
         if rule.id.trim().is_empty() {
             return Err("manifest rule id must not be empty".to_string());
@@ -954,11 +1092,18 @@ fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {
                 rule.id, TOP_NON_EMPTY_LINES_ENGINE_VERSION
             ));
         }
-        validate_rule_gate(rule, &mut complexity)
-            .map_err(|err| format!("rule {} has invalid matcher gates: {err}", rule.id))?;
+        let gate =
+            validate_and_compile_gate(GateParts::from_rule(rule), "rule", 0, &mut complexity)
+                .map_err(|err| format!("rule {} has invalid matcher gates: {err}", rule.id))?;
+        let uses_contains = gate_uses_contains(&gate);
+        compiled_rules.push(CompiledRule {
+            gate,
+            region: parse_region_spec(&rule.region),
+            uses_contains,
+        });
     }
 
-    Ok(())
+    Ok(compiled_rules)
 }
 
 #[derive(Default)]
@@ -967,19 +1112,58 @@ struct ManifestComplexity {
     total_matchers: usize,
 }
 
-fn validate_rule_gate(
-    rule: &ManifestRule,
-    complexity: &mut ManifestComplexity,
-) -> Result<(), String> {
-    validate_gate(&manifest_gate_from_rule(rule), "rule", 0, complexity)
+#[derive(Clone, Copy)]
+struct GateParts<'a> {
+    all: &'a [ManifestGate],
+    any: &'a [ManifestGate],
+    not_gate: &'a [ManifestGate],
+    contains: &'a [String],
+    regex: &'a [String],
+    line_regex: &'a [String],
 }
 
-fn validate_gate(
-    gate: &ManifestGate,
+impl<'a> GateParts<'a> {
+    fn from_rule(rule: &'a ManifestRule) -> Self {
+        Self {
+            all: &rule.all,
+            any: &rule.any,
+            not_gate: &rule.not_gate,
+            contains: &rule.contains,
+            regex: &rule.regex,
+            line_regex: &rule.line_regex,
+        }
+    }
+
+    fn from_gate(gate: &'a ManifestGate) -> Self {
+        Self {
+            all: &gate.all,
+            any: &gate.any,
+            not_gate: &gate.not_gate,
+            contains: &gate.contains,
+            regex: &gate.regex,
+            line_regex: &gate.line_regex,
+        }
+    }
+
+    fn has_positive_matcher(&self) -> bool {
+        !self.contains.is_empty()
+            || !self.regex.is_empty()
+            || !self.line_regex.is_empty()
+            || !self.all.is_empty()
+            || !self.any.is_empty()
+    }
+
+    fn has_any_matcher(&self) -> bool {
+        self.has_positive_matcher() || !self.not_gate.is_empty()
+    }
+}
+
+fn validate_and_compile_gate(
+    gate: GateParts<'_>,
     context: &str,
     depth: usize,
     complexity: &mut ManifestComplexity,
-) -> Result<(), String> {
+) -> Result<CompiledGate, String> {
     if depth > MAX_GATE_DEPTH {
         return Err(format!("{context} exceeds max gate depth {MAX_GATE_DEPTH}"));
     }
@@ -988,31 +1172,66 @@ fn validate_gate(
         return Err(format!("manifest exceeds max gate count {MAX_TOTAL_GATES}"));
     }
     validate_matcher_limits(gate, context, complexity)?;
-    if !gate_has_positive_matcher(gate) {
+    if !gate.has_positive_matcher() {
         return Err(format!("{context} must contain a positive matcher"));
     }
-    validate_regex_patterns(&gate.regex, context, "regex")?;
-    validate_regex_patterns(&gate.line_regex, context, "line_regex")?;
-    for nested in &gate.all {
-        validate_gate(nested, "all gate", depth + 1, complexity)?;
-    }
-    for nested in &gate.any {
-        validate_gate(nested, "any gate", depth + 1, complexity)?;
-    }
-    for nested in &gate.not_gate {
-        if !gate_has_any_matcher(nested) {
-            return Err(format!("{context} contains an empty not gate"));
-        }
-        validate_not_gate(nested, depth + 1, complexity)?;
-    }
-    Ok(())
+    let regex = compile_regex_patterns(gate.regex, context, "regex")?;
+    let line_regex = compile_regex_patterns(gate.line_regex, context, "line_regex")?;
+    let all = gate
+        .all
+        .iter()
+        .map(|nested| {
+            validate_and_compile_gate(
+                GateParts::from_gate(nested),
+                "all gate",
+                depth + 1,
+                complexity,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let any = gate
+        .any
+        .iter()
+        .map(|nested| {
+            validate_and_compile_gate(
+                GateParts::from_gate(nested),
+                "any gate",
+                depth + 1,
+                complexity,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let not_gate = gate
+        .not_gate
+        .iter()
+        .map(|nested| {
+            let parts = GateParts::from_gate(nested);
+            if !parts.has_any_matcher() {
+                return Err(format!("{context} contains an empty not gate"));
+            }
+            validate_and_compile_not_gate(parts, depth + 1, complexity)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let contains = gate
+        .contains
+        .iter()
+        .map(|needle| needle.to_lowercase())
+        .collect();
+    Ok(CompiledGate {
+        all,
+        any,
+        not_gate,
+        contains,
+        regex,
+        line_regex,
+    })
 }
 
-fn validate_not_gate(
-    gate: &ManifestGate,
+fn validate_and_compile_not_gate(
+    gate: GateParts<'_>,
     depth: usize,
     complexity: &mut ManifestComplexity,
-) -> Result<(), String> {
+) -> Result<CompiledGate, String> {
     if depth > MAX_GATE_DEPTH {
         return Err(format!("not gate exceeds max gate depth {MAX_GATE_DEPTH}"));
     }
@@ -1021,25 +1240,59 @@ fn validate_not_gate(
         return Err(format!("manifest exceeds max gate count {MAX_TOTAL_GATES}"));
     }
     validate_matcher_limits(gate, "not gate", complexity)?;
-    if !gate_has_any_matcher(gate) {
+    if !gate.has_any_matcher() {
         return Err("not gate must contain a matcher".to_string());
     }
-    validate_regex_patterns(&gate.regex, "not gate", "regex")?;
-    validate_regex_patterns(&gate.line_regex, "not gate", "line_regex")?;
-    for nested in &gate.all {
-        validate_gate(nested, "not all gate", depth + 1, complexity)?;
-    }
-    for nested in &gate.any {
-        validate_gate(nested, "not any gate", depth + 1, complexity)?;
-    }
-    for nested in &gate.not_gate {
-        validate_not_gate(nested, depth + 1, complexity)?;
-    }
-    Ok(())
+    let regex = compile_regex_patterns(gate.regex, "not gate", "regex")?;
+    let line_regex = compile_regex_patterns(gate.line_regex, "not gate", "line_regex")?;
+    let all = gate
+        .all
+        .iter()
+        .map(|nested| {
+            validate_and_compile_gate(
+                GateParts::from_gate(nested),
+                "not all gate",
+                depth + 1,
+                complexity,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let any = gate
+        .any
+        .iter()
+        .map(|nested| {
+            validate_and_compile_gate(
+                GateParts::from_gate(nested),
+                "not any gate",
+                depth + 1,
+                complexity,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let not_gate = gate
+        .not_gate
+        .iter()
+        .map(|nested| {
+            validate_and_compile_not_gate(GateParts::from_gate(nested), depth + 1, complexity)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let contains = gate
+        .contains
+        .iter()
+        .map(|needle| needle.to_lowercase())
+        .collect();
+    Ok(CompiledGate {
+        all,
+        any,
+        not_gate,
+        contains,
+        regex,
+        line_regex,
+    })
 }
 
 fn validate_matcher_limits(
-    gate: &ManifestGate,
+    gate: GateParts<'_>,
     context: &str,
     complexity: &mut ManifestComplexity,
 ) -> Result<(), String> {
@@ -1070,25 +1323,19 @@ fn validate_matcher_limits(
     Ok(())
 }
 
-fn validate_regex_patterns(patterns: &[String], context: &str, field: &str) -> Result<(), String> {
-    for pattern in patterns {
-        Regex::new(pattern).map_err(|err| {
-            format!("{context} contains invalid {field} pattern {pattern:?}: {err}")
-        })?;
-    }
-    Ok(())
-}
-
-fn gate_has_positive_matcher(gate: &ManifestGate) -> bool {
-    !gate.contains.is_empty()
-        || !gate.regex.is_empty()
-        || !gate.line_regex.is_empty()
-        || !gate.all.is_empty()
-        || !gate.any.is_empty()
-}
-
-fn gate_has_any_matcher(gate: &ManifestGate) -> bool {
-    gate_has_positive_matcher(gate) || !gate.not_gate.is_empty()
+fn compile_regex_patterns(
+    patterns: &[String],
+    context: &str,
+    field: &str,
+) -> Result<Vec<Regex>, String> {
+    patterns
+        .iter()
+        .map(|pattern| {
+            Regex::new(pattern).map_err(|err| {
+                format!("{context} contains invalid {field} pattern {pattern:?}: {err}")
+            })
+        })
+        .collect()
 }
 
 fn validate_region_name(spec: &str) -> Result<(), String> {
@@ -1139,67 +1386,20 @@ fn manifest_matches_agent(manifest: &AgentManifest, agent: Agent) -> bool {
             .any(|alias| parse_agent_label(alias) == Some(agent))
 }
 
-fn manifest_gate_from_rule(rule: &ManifestRule) -> ManifestGate {
-    ManifestGate {
-        all: rule.all.clone(),
-        any: rule.any.clone(),
-        not_gate: rule.not_gate.clone(),
-        contains: rule.contains.clone(),
-        regex: rule.regex.clone(),
-        line_regex: rule.line_regex.clone(),
-    }
-}
-
-fn compile_manifest(manifest: &AgentManifest) -> Result<Vec<CompiledRule>, String> {
-    manifest
-        .rules
-        .iter()
-        .map(|rule| {
-            compile_gate(&manifest_gate_from_rule(rule))
-                .map(|gate| CompiledRule { gate })
-                .map_err(|err| format!("rule {} could not be compiled: {err}", rule.id))
-        })
-        .collect()
-}
-
-fn compile_gate(gate: &ManifestGate) -> Result<CompiledGate, String> {
-    Ok(CompiledGate {
-        all: gate
-            .all
-            .iter()
-            .map(compile_gate)
-            .collect::<Result<_, _>>()?,
-        any: gate
-            .any
-            .iter()
-            .map(compile_gate)
-            .collect::<Result<_, _>>()?,
-        not_gate: gate
-            .not_gate
-            .iter()
-            .map(compile_gate)
-            .collect::<Result<_, _>>()?,
-        contains: gate
-            .contains
-            .iter()
-            .map(|needle| needle.to_lowercase())
-            .collect(),
-        regex: gate
-            .regex
-            .iter()
-            .map(|pattern| Regex::new(pattern).map_err(|err| err.to_string()))
-            .collect::<Result<_, _>>()?,
-        line_regex: gate
-            .line_regex
-            .iter()
-            .map(|pattern| Regex::new(pattern).map_err(|err| err.to_string()))
-            .collect::<Result<_, _>>()?,
-    })
+fn gate_uses_contains(gate: &CompiledGate) -> bool {
+    !gate.contains.is_empty()
+        || gate.all.iter().any(gate_uses_contains)
+        || gate.any.iter().any(gate_uses_contains)
+        || gate.not_gate.iter().any(gate_uses_contains)
 }
 
 fn compiled_rule_matches(rule: &CompiledRule, text: &str) -> bool {
-    let lower_text = text.to_lowercase();
-    compiled_gate_matches(&rule.gate, text, &lower_text)
+    if rule.uses_contains {
+        let lower_text = text.to_lowercase();
+        compiled_gate_matches(&rule.gate, text, Some(&lower_text))
+    } else {
+        compiled_gate_matches(&rule.gate, text, None)
+    }
 }
 
 fn rule_evidence(rule: &ManifestRule, region_text: &str) -> RuleEvidence {
@@ -1224,13 +1424,12 @@ fn bounded_preview(text: &str) -> String {
     preview
 }
 
-fn compiled_gate_matches(gate: &CompiledGate, text: &str, lower_text: &str) -> bool {
-    if !gate
-        .contains
-        .iter()
-        .all(|needle| lower_text.contains(needle))
-    {
-        return false;
+fn compiled_gate_matches(gate: &CompiledGate, text: &str, lower_text: Option<&str>) -> bool {
+    if !gate.contains.is_empty() {
+        let lower = lower_text.unwrap_or(text);
+        if !gate.contains.iter().all(|needle| lower.contains(needle)) {
+            return false;
+        }
     }
 
     if !gate.regex.iter().all(|regex| regex.is_match(text)) {
@@ -1273,43 +1472,66 @@ fn compiled_gate_matches(gate: &CompiledGate, text: &str, lower_text: &str) -> b
     true
 }
 
-fn region<'a>(input: DetectionInput<'a>, spec: &str) -> &'a str {
+fn parse_region_spec(spec: &str) -> RegionSpec {
     let trimmed = spec.trim();
-    // OSC regions source from their dedicated fields, not the screen.
     match trimmed {
-        "osc_title" => return input.osc_title,
-        "osc_progress" => return input.osc_progress,
-        _ => {}
-    }
-    // All other regions operate on the screen content as before.
-    let content = input.screen;
-    match trimmed {
-        "whole_recent" => content,
-        "after_last_prompt_marker" => after_last_prompt_marker(content),
-        "before_current_prompt_marker" => before_current_prompt_marker(content),
+        "osc_title" => RegionSpec::OscTitle,
+        "osc_progress" => RegionSpec::OscProgress,
+        "whole_recent" => RegionSpec::WholeRecent,
+        "after_last_prompt_marker" => RegionSpec::AfterLastPromptMarker,
+        "before_current_prompt_marker" => RegionSpec::BeforeCurrentPromptMarker,
         "whole_recent_without_current_prompt_marker" => {
-            whole_recent_without_current_prompt_marker(content)
+            RegionSpec::WholeRecentWithoutCurrentPromptMarker
         }
-        "current_prompt_block_marker" => current_prompt_block_marker(content).unwrap_or(""),
-        "after_current_prompt_block_marker" => {
-            after_current_prompt_block_marker(content).unwrap_or("")
-        }
-        "prompt_box_body" => prompt_box_body(content).unwrap_or(""),
-        "above_prompt_box" => above_prompt_box(content),
-        "last_non_empty_above_prompt_box" => last_non_empty_line(above_prompt_box(content)),
-        "after_last_horizontal_rule" => after_last_horizontal_rule(content),
+        "current_prompt_block_marker" => RegionSpec::CurrentPromptBlockMarker,
+        "after_current_prompt_block_marker" => RegionSpec::AfterCurrentPromptBlockMarker,
+        "prompt_box_body" => RegionSpec::PromptBoxBody,
+        "above_prompt_box" => RegionSpec::AbovePromptBox,
+        "last_non_empty_above_prompt_box" => RegionSpec::LastNonEmptyAbovePromptBox,
+        "after_last_horizontal_rule" => RegionSpec::AfterLastHorizontalRule,
         _ => {
             if let Some(count) = region_count(trimmed, "bottom_lines") {
-                return bottom_lines(content, count);
+                return RegionSpec::BottomLines(count);
             }
             if let Some(count) = region_count(trimmed, "bottom_non_empty_lines") {
-                return bottom_non_empty_lines(content, count);
+                return RegionSpec::BottomNonEmptyLines(count);
             }
             if let Some(count) = top_region_count(trimmed) {
-                return top_non_empty_lines(content, count);
+                return RegionSpec::TopNonEmptyLines(count);
             }
-            ""
+            RegionSpec::Unknown
         }
+    }
+}
+
+#[cfg(test)]
+fn region<'a>(input: DetectionInput<'a>, spec: &str) -> &'a str {
+    region_by_spec(input, parse_region_spec(spec))
+}
+
+fn region_by_spec<'a>(input: DetectionInput<'a>, spec: RegionSpec) -> &'a str {
+    let content = input.screen;
+    match spec {
+        RegionSpec::OscTitle => input.osc_title,
+        RegionSpec::OscProgress => input.osc_progress,
+        RegionSpec::WholeRecent => content,
+        RegionSpec::AfterLastPromptMarker => after_last_prompt_marker(content),
+        RegionSpec::BeforeCurrentPromptMarker => before_current_prompt_marker(content),
+        RegionSpec::WholeRecentWithoutCurrentPromptMarker => {
+            whole_recent_without_current_prompt_marker(content)
+        }
+        RegionSpec::CurrentPromptBlockMarker => current_prompt_block_marker(content).unwrap_or(""),
+        RegionSpec::AfterCurrentPromptBlockMarker => {
+            after_current_prompt_block_marker(content).unwrap_or("")
+        }
+        RegionSpec::PromptBoxBody => prompt_box_body(content).unwrap_or(""),
+        RegionSpec::AbovePromptBox => above_prompt_box(content),
+        RegionSpec::LastNonEmptyAbovePromptBox => last_non_empty_line(above_prompt_box(content)),
+        RegionSpec::AfterLastHorizontalRule => after_last_horizontal_rule(content),
+        RegionSpec::BottomLines(count) => bottom_lines(content, count),
+        RegionSpec::BottomNonEmptyLines(count) => bottom_non_empty_lines(content, count),
+        RegionSpec::TopNonEmptyLines(count) => top_non_empty_lines(content, count),
+        RegionSpec::Unknown => "",
     }
 }
 

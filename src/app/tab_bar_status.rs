@@ -589,12 +589,12 @@ mod tests {
             7,
             3,
             command,
-            Duration::from_secs(1),
+            Duration::from_millis(60),
             Vec::new(),
             None,
         );
 
-        std::thread::sleep(Duration::from_millis(1100));
+        std::thread::sleep(Duration::from_millis(100));
         let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
             .await
             .expect("status command timed out")
@@ -606,7 +606,7 @@ mod tests {
             AppEvent::TabBarCommandFinished {
                 result: Err(ref error),
                 ..
-            } if error == "timed out after 1s"
+            } if error == "timed out after 0s"
         ));
         assert!(!command_ran, "status command ran after its deadline");
     }
@@ -665,15 +665,31 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn descendant_exited(pid: libc::pid_t) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return true;
+        };
+        stat.rfind(')')
+            .and_then(|end| stat[end + 1..].split_whitespace().next())
+            .is_some_and(|state| matches!(state, "Z" | "X" | "x"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn descendant_exited(pid: libc::pid_t) -> bool {
+        let missing = unsafe { libc::kill(pid, 0) != 0 };
+        missing && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "current_thread")]
     async fn reload_aborts_an_in_flight_command_task_and_its_descendants() {
         let descendant_started = unique_temp_path("descendant-started");
         let survived = unique_temp_path("survived");
         let command = format!(
-            "(printf descendant-started > {}; sleep 0.3; printf survived > {}) & wait",
-            descendant_started.display(),
-            survived.display()
+            "(sleep 0.15; printf survived > {}) & printf '%s\\n' \"$!\" > {}; wait",
+            survived.display(),
+            descendant_started.display()
         );
         let mut app = test_app();
         app.configure_tab_bar_status(
@@ -685,16 +701,24 @@ mod tests {
             " ",
         );
         app.handle_tab_bar_status_tasks(std::time::Instant::now());
-        for _ in 0..50 {
-            if descendant_started.exists() {
+        let mut descendant_pid = None;
+        for _ in 0..100 {
+            descendant_pid = std::fs::read_to_string(&descendant_started)
+                .ok()
+                .and_then(|contents| {
+                    contents
+                        .strip_suffix('\n')?
+                        .trim()
+                        .parse::<libc::pid_t>()
+                        .ok()
+                })
+                .filter(|&pid| pid > 0);
+            if descendant_pid.is_some() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(
-            descendant_started.exists(),
-            "status command descendant did not start"
-        );
+        let descendant_pid = descendant_pid.expect("status command descendant did not start");
 
         app.configure_tab_bar_status(
             &[TabBarRightEntryConfig::Text {
@@ -703,17 +727,23 @@ mod tests {
             " ",
         );
 
-        // Task cancellation is delivered when Tokio next polls the task. Block
-        // this current-thread test runtime long enough for the descendant to
-        // run, proving config reload kills its process group synchronously.
-        std::thread::sleep(Duration::from_millis(400));
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline
+            && !survived.exists()
+            && !descendant_exited(descendant_pid)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let descendant_survived = survived.exists();
+        let exited = descendant_exited(descendant_pid);
         let _ = std::fs::remove_file(&descendant_started);
         let _ = std::fs::remove_file(&survived);
+        assert!(exited, "status command descendant stayed alive");
         assert!(!descendant_survived, "status command descendant survived");
 
+        tokio::task::yield_now().await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), app.event_rx.recv())
+            tokio::time::timeout(Duration::from_millis(20), app.event_rx.recv())
                 .await
                 .is_err()
         );

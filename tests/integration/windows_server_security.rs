@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

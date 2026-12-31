@@ -29,6 +29,14 @@ const CLIENT_MESSAGE_ENDPOINT_CONTROL: u32 = 20;
 pub fn isolate_herdr_test_process(command: &mut CommandBuilder) {
     command.env_remove("HERDR_STARTUP_CWD");
     command.env_remove("HERDR_SESSION");
+    command.env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    if !command
+        .iter_extra_env_as_str()
+        .any(|(key, _)| key == "GIT_CONFIG_GLOBAL")
+    {
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
 }
 
 pub fn register_spawned_herdr_pid(pid: Option<u32>) {
@@ -431,7 +439,7 @@ pub fn send_detach(stream: &mut UnixStream) -> Result<(), String> {
 
 pub fn drain_messages(stream: &mut UnixStream) {
     stream
-        .set_read_timeout(Some(Duration::from_millis(200)))
+        .set_read_timeout(Some(Duration::from_millis(40)))
         .unwrap();
     while read_server_message(stream).is_ok() {}
     stream.set_read_timeout(None).unwrap();
@@ -528,7 +536,7 @@ pub fn wait_for_disconnect(stream: &mut UnixStream, timeout: Duration) -> Result
                     || err.contains("Resource temporarily unavailable") =>
             {
                 let idle_started = *idle_since.get_or_insert_with(Instant::now);
-                if idle_started.elapsed() >= Duration::from_millis(200) {
+                if idle_started.elapsed() >= Duration::from_millis(40) {
                     break Ok(true);
                 }
             }
@@ -946,5 +954,31 @@ mod tests {
                 binary.display()
             );
         }
+    }
+
+    #[test]
+    fn isolate_herdr_test_process_strips_pane_env_and_isolates_git() {
+        use std::ffi::OsStr;
+
+        let mut cmd = CommandBuilder::new("herdr");
+        cmd.env("HERDR_STARTUP_CWD", "/tmp/inherited");
+        cmd.env("HERDR_SESSION", "inherited");
+        isolate_herdr_test_process(&mut cmd);
+        assert_eq!(cmd.get_env("HERDR_STARTUP_CWD"), None);
+        assert_eq!(cmd.get_env("HERDR_SESSION"), None);
+        assert_eq!(cmd.get_env("GIT_CONFIG_NOSYSTEM"), Some(OsStr::new("1")));
+        assert_eq!(cmd.get_env("GIT_TERMINAL_PROMPT"), Some(OsStr::new("0")));
+        assert_eq!(
+            cmd.get_env("GIT_CONFIG_GLOBAL"),
+            Some(OsStr::new("/dev/null"))
+        );
+
+        let mut custom = CommandBuilder::new("herdr");
+        custom.env("GIT_CONFIG_GLOBAL", "/tmp/custom-gitconfig");
+        isolate_herdr_test_process(&mut custom);
+        assert_eq!(
+            custom.get_env("GIT_CONFIG_GLOBAL"),
+            Some(OsStr::new("/tmp/custom-gitconfig"))
+        );
     }
 }

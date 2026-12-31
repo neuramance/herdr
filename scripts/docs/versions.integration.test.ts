@@ -133,7 +133,22 @@ async function read(root: string, path: string) {
 }
 
 function git(root: string, args: string[]) {
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: 'pipe' });
+  const nullConfig = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  return execFileSync(
+    'git',
+    ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args],
+    {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: nullConfig,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+    },
+  );
 }
 
 function runScript(root: string, args: string[]) {

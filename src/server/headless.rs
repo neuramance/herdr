@@ -133,6 +133,8 @@ fn non_empty_body(value: &str) -> Option<String> {
 /// Events that the headless server event loop can process.
 enum LoopEvent {
     Timer,
+    #[cfg(unix)]
+    ClientListenerError,
     Internal(AppEvent),
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
@@ -157,13 +159,7 @@ enum RenderImpact {
 #[allow(dead_code)]
 const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often the idle headless loop wakes to poll the local listener for new
-/// client connections.
-///
-/// The listener is non-blocking and not integrated into `tokio::select!`, so
-/// a low-frequency wake is required to notice new thin-client attaches while
-/// otherwise idle. Keep this much slower than the old resize-poll cadence to
-/// avoid reintroducing the idle CPU spin.
+#[cfg(unix)]
 const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 // Split shell redraws need several early updates; sustained output still coalesces.
@@ -430,6 +426,9 @@ impl HeadlessServer {
         let mut needs_render = true;
         let mut needs_full_render = true;
         let mut needs_graphics_render = false;
+        #[cfg(unix)]
+        let mut client_listener_async =
+            register_client_listener_async(&self.client_listener, &self.client_socket_identity);
 
         loop {
             crate::render_prof::event("loop.tick");
@@ -486,7 +485,7 @@ impl HeadlessServer {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.api_requests");
             }
-            if self.should_quit.load(Ordering::Acquire) {
+            if self.should_quit.load(Ordering::Acquire) || self.app.state.should_quit {
                 continue;
             }
 
@@ -494,6 +493,16 @@ impl HeadlessServer {
             self.app.sync_session_save_schedule();
 
             // 4. Accept new client connections.
+            #[cfg(unix)]
+            if client_listener_async.as_ref().is_none_or(|registered| {
+                registered.raw_fd != local_listener_raw_fd(&self.client_listener)
+                    || registered.socket_identity != self.client_socket_identity
+            }) {
+                client_listener_async = register_client_listener_async(
+                    &self.client_listener,
+                    &self.client_socket_identity,
+                );
+            }
             self.accept_client_connections()?;
 
             // 5. Drain server events from client threads.
@@ -606,16 +615,28 @@ impl HeadlessServer {
                 continue;
             }
 
+            if self.shutting_down
+                || self.app.state.should_quit
+                || self.should_quit.load(Ordering::Acquire)
+                || self.host_shutdown_requested()
+            {
+                continue;
+            }
+
             // 8. Wait for next event.
-            let next_deadline = self
-                .app
-                .next_headless_loop_deadline_with_git_refresh(
-                    now,
-                    needs_render,
-                    self.git_refresh_scheduled(),
-                )
-                .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
-                .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL));
+            let next_deadline = self.app.next_headless_loop_deadline_with_git_refresh(
+                now,
+                needs_render,
+                self.git_refresh_scheduled(),
+            );
+            #[cfg(unix)]
+            let next_deadline = if client_listener_async.is_none() {
+                next_deadline
+                    .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
+                    .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL))
+            } else {
+                next_deadline
+            };
             let next_deadline = self
                 .pending_alt_screen_reads
                 .iter()
@@ -623,8 +644,37 @@ impl HeadlessServer {
                 .fold(next_deadline, |deadline, pending| {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
                 });
+            #[cfg(unix)]
             let event = {
                 tokio::select! {
+                    _ = self.server_stop.notify().notified() => LoopEvent::Timer,
+                    maybe_api = self.app.api_rx.recv() => match maybe_api {
+                        Some(msg) => LoopEvent::Api(Box::new(msg)),
+                        None => LoopEvent::Timer,
+                    },
+                    maybe_ev = self.app.event_rx.recv() => match maybe_ev {
+                        Some(ev) => LoopEvent::Internal(ev),
+                        None => LoopEvent::Timer,
+                    },
+                    maybe_server_ev = self.server_event_rx.recv() => match maybe_server_ev {
+                        Some(ev) => LoopEvent::ServerEvent(ev),
+                        None => LoopEvent::Timer,
+                    },
+                    ready = wait_client_listener_readable(client_listener_async.as_ref()) => {
+                        if ready {
+                            LoopEvent::Timer
+                        } else {
+                            LoopEvent::ClientListenerError
+                        }
+                    },
+                    _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
+                    _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
+                }
+            };
+            #[cfg(not(unix))]
+            let event = {
+                tokio::select! {
+                    _ = self.server_stop.notify().notified() => LoopEvent::Timer,
                     maybe_api = self.app.api_rx.recv() => match maybe_api {
                         Some(msg) => LoopEvent::Api(Box::new(msg)),
                         None => LoopEvent::Timer,
@@ -666,6 +716,10 @@ impl HeadlessServer {
 
             match event {
                 LoopEvent::Timer => {}
+                #[cfg(unix)]
+                LoopEvent::ClientListenerError => {
+                    client_listener_async = None;
+                }
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
                         needs_render = true;
@@ -1096,7 +1150,7 @@ impl HeadlessServer {
             .state
             .terminals
             .keys()
-            .find(|id| id.to_string() == terminal_id)
+            .find(|id| id.as_str() == terminal_id)
             .cloned()
     }
 
@@ -1585,16 +1639,7 @@ impl HeadlessServer {
         msg: &ServerMessage,
         max_frame_size: usize,
     ) -> Result<Vec<u8>, protocol::FramingError> {
-        let mut framed = Vec::new();
-        protocol::write_message(&mut framed, msg)?;
-        let payload_len = framed.len().saturating_sub(4);
-        if payload_len > max_frame_size {
-            return Err(protocol::FramingError::Oversized {
-                claimed: payload_len,
-                max: max_frame_size,
-            });
-        }
-        Ok(framed)
+        protocol::encode_framed_message_with_max(msg, max_frame_size)
     }
 
     /// Sends a message to all connected clients.
@@ -2587,68 +2632,13 @@ impl HeadlessServer {
                 request_id,
                 final_chunk,
                 data,
-            } => {
-                let command_surface_revision = self.clients.get(&client_id).and_then(|client| {
-                    (matches!(client.mode, ClientConnectionMode::ClientShell)
-                        && client.shell_endpoint_command_in_flight
-                        && boot_id == self.client_shell_boot_id)
-                        .then_some(client.shell_endpoint_command_surface_revision)
-                        .flatten()
-                });
-                let Some(command_surface_revision) = command_surface_revision else {
-                    return false;
-                };
-                let completed_deferred_response =
-                    self.clients.get_mut(&client_id).and_then(|client| {
-                        let response = client.shell_deferred_navigation_response.as_mut()?;
-                        response.extend_from_slice(&data);
-                        final_chunk
-                            .then(|| client.shell_deferred_navigation_response.take())
-                            .flatten()
-                    });
-                if final_chunk {
-                    if let Some(client) = self.clients.get_mut(&client_id) {
-                        client.shell_endpoint_command_in_flight = false;
-                        client.shell_endpoint_command_surface_revision = None;
-                        client.shell_deferred_navigation_request_id = None;
-                    }
-                }
-                let deferred_tab_id = completed_deferred_response
-                    .as_deref()
-                    .and_then(Self::deferred_endpoint_navigation_tab_id);
-                let focus_before = self.shell_focus_target(client_id);
-                let focused_tabs_before = self.focused_shell_tabs();
-                let navigation_changed = self.clients.get(&client_id).is_some_and(|client| {
-                    client.is_active_shell_client()
-                        && client.shell_projection_revision == command_surface_revision
-                }) && deferred_tab_id
-                    .as_deref()
-                    .is_some_and(|tab_id| self.focus_shell_client_on_tab(client_id, tab_id));
-                let geometry_changed =
-                    navigation_changed && self.claim_shell_tab_geometry(client_id, false);
-                if navigation_changed {
-                    self.reconcile_client_shell_locations();
-                    let focus_after = self.shell_focus_target(client_id);
-                    let focused_tabs_after = self.focused_shell_tabs();
-                    self.app.accept_current_focus_without_events();
-                    self.send_shell_navigation_focus_events(
-                        focus_before.as_ref(),
-                        focus_after.as_ref(),
-                        &focused_tabs_before,
-                        &focused_tabs_after,
-                    );
-                }
-                self.send_to_client(
-                    client_id,
-                    ServerMessage::ClientShellEndpointResponseChunk {
-                        boot_id,
-                        request_id,
-                        final_chunk,
-                        data,
-                    },
-                );
-                navigation_changed | geometry_changed
-            }
+            } => self.handle_client_shell_endpoint_response_chunk_ready(
+                client_id,
+                boot_id,
+                request_id,
+                final_chunk,
+                data,
+            ),
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
                 self.send_terminal_stream_detach_shutdown(client_id);
@@ -2895,7 +2885,14 @@ impl HeadlessServer {
             let Ok(msg) = self.app.api_rx.try_recv() else {
                 break;
             };
+            let is_handoff = matches!(
+                msg.request.method,
+                api::schema::Method::ServerLiveHandoff(_)
+            );
             changed |= self.handle_api_request_with_shutdown_check(msg);
+            if is_handoff {
+                break;
+            }
         }
         changed
     }
@@ -3015,10 +3012,11 @@ impl HeadlessServer {
         let toast_before = self.app.state.toast.clone();
         let pane_states_before: Vec<(
             usize,
+            usize,
             crate::layout::PaneId,
             crate::detect::AgentState,
             Option<String>,
-        )> = {
+        )> = if api::request_changes_ui(&msg.request) {
             let terminals = &self.app.state.terminals;
             self.app
                 .state
@@ -3026,11 +3024,12 @@ impl HeadlessServer {
                 .iter()
                 .enumerate()
                 .flat_map(|(ws_idx, ws)| {
-                    ws.tabs.iter().flat_map(move |tab| {
+                    ws.tabs.iter().enumerate().flat_map(move |(tab_idx, tab)| {
                         tab.panes.iter().filter_map(move |(&pane_id, pane)| {
                             terminals.get(&pane.attached_terminal_id).map(|terminal| {
                                 (
                                     ws_idx,
+                                    tab_idx,
                                     pane_id,
                                     terminal.state,
                                     terminal.effective_agent_label().map(str::to_string),
@@ -3040,6 +3039,8 @@ impl HeadlessServer {
                     })
                 })
                 .collect()
+        } else {
+            Vec::new()
         };
 
         self.sync_foreground_client_state();
@@ -3096,7 +3097,7 @@ impl HeadlessServer {
             })
             .unwrap_or_else(|err| {
                 serde_json::to_string(&api::schema::ErrorResponse {
-                    id: String::new(),
+                    id: msg.request.id.clone(),
                     error: api::schema::ErrorBody {
                         code: "serialization_error".into(),
                         message: err.to_string(),
@@ -3145,20 +3146,20 @@ impl HeadlessServer {
         // Forward new toast state only when a client-local delivery mode is selected.
         // Herdr delivery renders the toast in-frame and must not ask clients to
         // show a terminal or system notification.
-        let toast_after = self.app.state.toast.clone();
-        let forwarded_toast_from_state = if should_forward_toast_to_clients(
-            self.app.state.toast_config.delivery,
-        ) && toast_after.is_some()
-            && toast_after != toast_before
+        let forwarded_toast_from_state = if let Some(kind) =
+            toast_notify_kind(self.app.state.toast_config.delivery)
         {
-            if let Some(toast) = &toast_after {
+            if let Some(toast) = self
+                .app
+                .state
+                .toast
+                .as_ref()
+                .filter(|after| Some(*after) != toast_before.as_ref())
+            {
                 debug!(title = %toast.title, body = %toast.context, "forwarding toast notification from API request");
-                self.send_notify_to_foreground_client(
-                    toast_notify_kind(self.app.state.toast_config.delivery)
-                        .expect("toast forwarding requires a client notification kind"),
-                    &toast.title,
-                    non_empty_body(&toast.context),
-                );
+                let title = toast.title.clone();
+                let body = non_empty_body(&toast.context);
+                self.send_notify_to_foreground_client(kind, &title, body);
                 true
             } else {
                 false
@@ -3170,20 +3171,24 @@ impl HeadlessServer {
         // Forward notifications for effective pane state changes that occurred
         // during the API request. Hook authority is already folded into
         // pane.state, so raw hook transitions must not produce separate sounds.
-        for (ws_idx, pane_id, prev_state, prev_agent_label) in &pane_states_before {
-            let pane_after = self
-                .app
-                .state
-                .workspaces
-                .get(*ws_idx)
-                .and_then(|ws| ws.tabs.iter().find_map(|tab| tab.panes.get(pane_id)));
+        for (ws_idx, tab_idx, pane_id, prev_state, prev_agent_label) in &pane_states_before {
+            let pane_after = self.app.state.workspaces.get(*ws_idx).and_then(|ws| {
+                ws.tabs
+                    .get(*tab_idx)
+                    .and_then(|tab| tab.panes.get(pane_id))
+                    .or_else(|| ws.tabs.iter().find_map(|tab| tab.panes.get(pane_id)))
+            });
 
             let Some(pane_after) = pane_after else {
                 continue;
             };
-            let terminal_id = pane_after.attached_terminal_id.clone();
 
-            let Some(terminal_after) = self.app.state.terminals.get(&terminal_id) else {
+            let Some(terminal_after) = self
+                .app
+                .state
+                .terminals
+                .get(&pane_after.attached_terminal_id)
+            else {
                 continue;
             };
 
@@ -3194,6 +3199,7 @@ impl HeadlessServer {
             {
                 continue;
             }
+            let terminal_id = pane_after.attached_terminal_id.clone();
 
             let is_active_tab = self.app.state.pane_is_in_active_tab(*ws_idx, *pane_id);
             let suppress_active_tab_notifications =
@@ -3432,6 +3438,52 @@ impl Drop for HeadlessServer {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+struct RegisteredClientListener {
+    raw_fd: std::os::fd::RawFd,
+    socket_identity: SocketFileIdentity,
+    async_fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+fn local_listener_raw_fd(listener: &LocalListener) -> std::os::fd::RawFd {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let interprocess::local_socket::Listener::UdSocket(inner) = listener;
+    inner.as_fd().as_raw_fd()
+}
+
+#[cfg(unix)]
+fn register_client_listener_async(
+    listener: &LocalListener,
+    socket_identity: &SocketFileIdentity,
+) -> Option<RegisteredClientListener> {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let interprocess::local_socket::Listener::UdSocket(inner) = listener;
+    let raw_fd = inner.as_fd().as_raw_fd();
+    let dup_fd = inner.as_fd().try_clone_to_owned().ok()?;
+    let async_fd =
+        tokio::io::unix::AsyncFd::with_interest(dup_fd, tokio::io::Interest::READABLE).ok()?;
+    Some(RegisteredClientListener {
+        raw_fd,
+        socket_identity: socket_identity.clone(),
+        async_fd,
+    })
+}
+
+#[cfg(unix)]
+async fn wait_client_listener_readable(listener: Option<&RegisteredClientListener>) -> bool {
+    let Some(registered) = listener else {
+        return std::future::pending().await;
+    };
+    match registered.async_fd.readable().await {
+        Ok(mut guard) => {
+            guard.clear_ready();
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 /// Sleep until a deadline, or return pending if none.
 async fn sleep_until_or_pending(deadline: Option<Instant>) {

@@ -100,12 +100,26 @@ pub(super) fn api_client() -> io::Result<ApiClient> {
     })
 }
 
+const REMOTE_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn remote_status_timeout() -> std::time::Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_REMOTE_STATUS_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    REMOTE_STATUS_TIMEOUT
+}
+
 pub(super) fn server_status(
     client: &ApiClient,
 ) -> Result<crate::api::RuntimeStatus, crate::api::client::ApiClientError> {
     let probe = || {
         if is_remote() {
-            client.status_with_timeout(std::time::Duration::from_secs(15))
+            client.status_with_timeout(remote_status_timeout())
         } else {
             client.status()
         }
@@ -472,5 +486,10 @@ mod tests {
             input.extend(args(command));
             assert!(validate_machine_command(&input).is_ok(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn remote_status_timeout_default_is_fifteen_seconds() {
+        assert_eq!(REMOTE_STATUS_TIMEOUT, std::time::Duration::from_secs(15));
     }
 }

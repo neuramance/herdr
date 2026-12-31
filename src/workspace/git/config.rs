@@ -587,29 +587,60 @@ fn normalize_gitdir_include_pattern(pattern: &str, config_path: &Path) -> String
 }
 
 fn wildcard_match(pattern: &str, value: &str, case_insensitive: bool) -> bool {
-    let pattern = if case_insensitive {
-        pattern.to_ascii_lowercase()
-    } else {
-        pattern.to_string()
-    };
-    let value = if case_insensitive {
-        value.to_ascii_lowercase()
-    } else {
-        value.to_string()
-    };
-    wildcard_match_bytes(pattern.as_bytes(), value.as_bytes())
+    wildcard_match_bytes(pattern.as_bytes(), value.as_bytes(), case_insensitive)
 }
 
-fn wildcard_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => value.is_empty(),
-        Some((&b'*', rest)) => {
-            wildcard_match_bytes(rest, value)
-                || (!value.is_empty() && wildcard_match_bytes(pattern, &value[1..]))
+fn wildcard_match_bytes(pattern: &[u8], value: &[u8], case_insensitive: bool) -> bool {
+    let mut pi = 0usize;
+    let mut vi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_vi = 0usize;
+
+    while vi < value.len() {
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            while pi < pattern.len() && pattern[pi] == b'*' {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_vi = vi;
+        } else if pi < pattern.len()
+            && if case_insensitive {
+                pattern[pi].eq_ignore_ascii_case(&value[vi])
+            } else {
+                pattern[pi] == value[vi]
+            }
+        {
+            pi += 1;
+            vi += 1;
+        } else if let Some(saved_pi) = star_pi {
+            star_vi += 1;
+            vi = star_vi;
+            pi = saved_pi;
+        } else {
+            return false;
         }
-        Some((&expected, rest)) => value.split_first().is_some_and(|(&actual, value_rest)| {
-            actual == expected && wildcard_match_bytes(rest, value_rest)
-        }),
+    }
+
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::wildcard_match;
+
+    #[test]
+    fn wildcard_match_handles_pathological_multi_star_linearly() {
+        let pattern = "**/a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b/**";
+        let value = format!("/{}/x", "a".repeat(64));
+        assert!(!wildcard_match(pattern, &value, false));
+        assert!(!wildcard_match(pattern, &value, true));
+        assert!(wildcard_match("**/Repo/**", "/home/w/REPO/src", true));
+        assert!(!wildcard_match("**/Repo/**", "/home/w/REPO/src", false));
+        assert!(wildcard_match("", "", false));
+        assert!(wildcard_match("***", "anything", false));
     }
 }
 

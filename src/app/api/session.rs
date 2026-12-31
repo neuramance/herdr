@@ -14,17 +14,24 @@ impl App {
     }
 
     pub(crate) fn session_snapshot(&self) -> SessionSnapshot {
-        self.session_snapshot_with_pane_info(Self::pane_info)
+        self.session_snapshot_with_options(Self::pane_info, true).0
     }
 
+    #[cfg(test)]
     pub(crate) fn session_metadata_snapshot(&self) -> SessionSnapshot {
-        self.session_snapshot_with_pane_info(Self::pane_metadata)
+        self.session_snapshot_with_options(Self::pane_metadata, true)
+            .0
     }
 
-    fn session_snapshot_with_pane_info(
+    pub(crate) fn session_metadata_snapshot_for_shell(&self) -> (SessionSnapshot, Vec<bool>) {
+        self.session_snapshot_with_options(Self::pane_metadata, false)
+    }
+
+    fn session_snapshot_with_options(
         &self,
         pane_info: fn(&Self, usize, crate::layout::PaneId) -> Option<PaneInfo>,
-    ) -> SessionSnapshot {
+        include_layouts: bool,
+    ) -> (SessionSnapshot, Vec<bool>) {
         let focused_workspace_id = self
             .state
             .active
@@ -38,41 +45,53 @@ impl App {
             self.public_pane_id(ws_idx, ws.focused_pane_id()?)
         });
 
-        let mut workspaces = Vec::new();
+        let mut workspaces = Vec::with_capacity(self.state.workspaces.len());
         let mut tabs = Vec::new();
         let mut layouts = Vec::new();
         let mut panes = Vec::new();
+        let mut pane_right_click_passthrough = Vec::new();
+        let mut agents = Vec::new();
         for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
             workspaces.push(self.workspace_info(ws_idx));
             for tab_idx in 0..ws.tabs.len() {
                 if let Some(tab) = self.tab_info(ws_idx, tab_idx) {
                     tabs.push(tab);
                 }
-                if let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) {
-                    layouts.push(layout);
+                if include_layouts {
+                    if let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) {
+                        layouts.push(layout);
+                    }
                 }
-                panes.extend(
-                    ws.tabs[tab_idx]
-                        .layout
-                        .pane_ids()
-                        .into_iter()
-                        .filter_map(|pane_id| pane_info(self, ws_idx, pane_id)),
-                );
+                for pane_id in ws.tabs[tab_idx].layout.pane_ids() {
+                    if let Some(pane) = pane_info(self, ws_idx, pane_id) {
+                        if let Some(agent) = self.agent_info_from_pane(ws_idx, pane_id, &pane) {
+                            agents.push(agent);
+                        }
+                        pane_right_click_passthrough.push(
+                            ws.pane_state(pane_id)
+                                .is_some_and(|state| state.right_click_passthrough),
+                        );
+                        panes.push(pane);
+                    }
+                }
             }
         }
 
-        SessionSnapshot {
-            version: crate::build_info::version(),
-            protocol: crate::protocol::PROTOCOL_VERSION,
-            focused_workspace_id,
-            focused_tab_id,
-            focused_pane_id,
-            workspaces,
-            tabs,
-            panes,
-            layouts,
-            agents: self.collect_agent_infos(),
-        }
+        (
+            SessionSnapshot {
+                version: crate::build_info::version(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                focused_workspace_id,
+                focused_tab_id,
+                focused_pane_id,
+                workspaces,
+                tabs,
+                panes,
+                layouts,
+                agents,
+            },
+            pane_right_click_passthrough,
+        )
     }
 }
 

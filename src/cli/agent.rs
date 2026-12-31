@@ -9,6 +9,18 @@ use crate::api::schema::{
 const AGENT_START_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PANE_SHELL_READINESS_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn pane_shell_readiness_retry_timeout() -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_SHELL_READINESS_RETRY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    PANE_SHELL_READINESS_RETRY_TIMEOUT
+}
+
 pub(crate) mod bindings;
 #[cfg(test)]
 mod bindings_tests;
@@ -264,7 +276,7 @@ fn agent_start(params: AgentStartParams) -> std::io::Result<i32> {
     };
     let expected_kind = crate::detect::agent_label(expected_kind).to_string();
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
-    let retryable_timeout = timeout > crate::app::AGENT_START_SETTLE_DELAY
+    let retryable_timeout = timeout > crate::app::agent_start_settle_delay()
         && timeout <= crate::app::MAX_AGENT_START_TIMEOUT;
     let pinned_terminal_id = pane_terminal_id(&pane_id)?;
     let mut retry_deadline = None;
@@ -303,7 +315,7 @@ fn agent_start(params: AgentStartParams) -> std::io::Result<i32> {
         }
 
         let deadline = *retry_deadline
-            .get_or_insert_with(|| Instant::now() + PANE_SHELL_READINESS_RETRY_TIMEOUT);
+            .get_or_insert_with(|| Instant::now() + pane_shell_readiness_retry_timeout());
         previous_busy_response = Some(response);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -613,4 +625,14 @@ fn agent_read(params: AgentReadParams) -> std::io::Result<i32> {
         method: Method::AgentRead(params),
     })?;
     super::print_read_response(&response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_shell_readiness_retry_timeout_default_is_two_seconds() {
+        assert_eq!(PANE_SHELL_READINESS_RETRY_TIMEOUT, Duration::from_secs(2));
+    }
 }

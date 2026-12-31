@@ -7,6 +7,19 @@ use std::time::{Duration, Instant};
 // Allow slow desktop startup, but never let a clipboard operation wedge the client.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+pub(super) const TEST_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[cfg(test)]
+pub(super) fn run_with_timeout(
+    command: Command,
+    input: Option<&[u8]>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    run(command, input, max_bytes, Instant::now() + timeout)
+}
+
 struct Helper {
     child: Child,
     completed: bool,

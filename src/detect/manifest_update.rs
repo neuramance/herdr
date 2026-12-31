@@ -608,6 +608,10 @@ contains = ["{contains}"]
     }
 
     fn with_state_dir<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        with_state_dir_for(name, &[Agent::Codex], f)
+    }
+
+    fn with_state_dir_for<T>(name: &str, agents: &[Agent], f: impl FnOnce() -> T) -> T {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let old_config = std::env::var_os("XDG_CONFIG_HOME");
         let old_state = std::env::var_os("XDG_STATE_HOME");
@@ -620,7 +624,7 @@ contains = ["{contains}"]
         let _ = fs::remove_dir_all(&dir);
         std::env::set_var("XDG_CONFIG_HOME", &config_dir);
         std::env::set_var("XDG_STATE_HOME", &state_dir);
-        crate::detect::manifest::reload_manifests();
+        crate::detect::manifest::reload_manifests_for_agents(agents);
         let result = f();
         match old_config {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
@@ -630,7 +634,7 @@ contains = ["{contains}"]
             Some(value) => std::env::set_var("XDG_STATE_HOME", value),
             None => std::env::remove_var("XDG_STATE_HOME"),
         }
-        crate::detect::manifest::reload_manifests();
+        crate::detect::manifest::reload_manifests_for_agents(agents);
         let _ = fs::remove_dir_all(&dir);
         result
     }
@@ -744,7 +748,7 @@ path = "codex.toml"
         with_state_dir("auto-update-reloads-current-cache", || {
             let initial = remote_manifest("9999.01.01.1", "initial-ready");
             process_agent_manifest(Agent::Codex, &initial, 1).unwrap();
-            crate::detect::manifest::reload_manifests();
+            crate::detect::manifest::reload_manifests_for_agents(&[Agent::Codex]);
 
             let old_catalog_url = std::env::var_os(CATALOG_URL_ENV);
             let web_dir = std::env::temp_dir().join(format!(
@@ -807,24 +811,30 @@ path = "codex.toml"
 
     #[test]
     fn auto_update_does_not_reload_agents_whose_check_failed() {
-        with_state_dir("auto-update-skips-failed-agent", || {
-            let initial_codex = remote_manifest("9999.01.01.1", "codex-initial-ready");
-            process_agent_manifest(Agent::Codex, &initial_codex, 1).unwrap();
-            let initial_cursor =
-                remote_manifest_for("cursor", "9999.01.01.1", "cursor-initial-ready");
-            process_agent_manifest(Agent::Cursor, &initial_cursor, 1).unwrap();
-            crate::detect::manifest::reload_manifests();
+        with_state_dir_for(
+            "auto-update-skips-failed-agent",
+            &[Agent::Codex, Agent::Cursor],
+            || {
+                let initial_codex = remote_manifest("9999.01.01.1", "codex-initial-ready");
+                process_agent_manifest(Agent::Codex, &initial_codex, 1).unwrap();
+                let initial_cursor =
+                    remote_manifest_for("cursor", "9999.01.01.1", "cursor-initial-ready");
+                process_agent_manifest(Agent::Cursor, &initial_cursor, 1).unwrap();
+                crate::detect::manifest::reload_manifests_for_agents(&[
+                    Agent::Codex,
+                    Agent::Cursor,
+                ]);
 
-            let old_catalog_url = std::env::var_os(CATALOG_URL_ENV);
-            let web_dir = std::env::temp_dir().join(format!(
-                "herdr-manifest-update-partial-web-{}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&web_dir);
-            fs::create_dir_all(&web_dir).unwrap();
-            fs::write(
-                web_dir.join("index.toml"),
-                r#"
+                let old_catalog_url = std::env::var_os(CATALOG_URL_ENV);
+                let web_dir = std::env::temp_dir().join(format!(
+                    "herdr-manifest-update-partial-web-{}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&web_dir);
+                fs::create_dir_all(&web_dir).unwrap();
+                fs::write(
+                    web_dir.join("index.toml"),
+                    r#"
 schema_version = 1
 
 [[agents]]
@@ -835,60 +845,64 @@ path = "codex.toml"
 id = "cursor"
 path = "missing-cursor.toml"
 "#,
-            )
-            .unwrap();
-            let current_codex = remote_manifest("9999.01.01.2", "codex-current-ready");
-            fs::write(web_dir.join("codex.toml"), &current_codex).unwrap();
-            fs::write(remote_manifest_path(Agent::Codex), current_codex).unwrap();
-            fs::write(
-                remote_manifest_path(Agent::Cursor),
-                remote_manifest_for("cursor", "9999.01.01.2", "cursor-current-ready"),
-            )
-            .unwrap();
-            std::env::set_var(
-                CATALOG_URL_ENV,
-                format!(
-                    "file:///{}",
-                    web_dir
-                        .join("index.toml")
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .trim_start_matches('/')
-                ),
-            );
+                )
+                .unwrap();
+                let current_codex = remote_manifest("9999.01.01.2", "codex-current-ready");
+                fs::write(web_dir.join("codex.toml"), &current_codex).unwrap();
+                fs::write(remote_manifest_path(Agent::Codex), current_codex).unwrap();
+                fs::write(
+                    remote_manifest_path(Agent::Cursor),
+                    remote_manifest_for("cursor", "9999.01.01.2", "cursor-current-ready"),
+                )
+                .unwrap();
+                std::env::set_var(
+                    CATALOG_URL_ENV,
+                    format!(
+                        "file:///{}",
+                        web_dir
+                            .join("index.toml")
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
+                    ),
+                );
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            auto_update(tx);
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                auto_update(tx);
 
-            let event = rx.try_recv().expect("manifest update event");
-            let crate::events::AppEvent::AgentDetectionManifestsUpdated {
-                updated, activated, ..
-            } = event
-            else {
-                panic!("unexpected event");
-            };
-            assert!(updated.is_empty());
-            assert_eq!(activated, vec![Agent::Codex]);
+                let event = rx.try_recv().expect("manifest update event");
+                let crate::events::AppEvent::AgentDetectionManifestsUpdated {
+                    updated,
+                    activated,
+                    ..
+                } = event
+                else {
+                    panic!("unexpected event");
+                };
+                assert!(updated.is_empty());
+                assert_eq!(activated, vec![Agent::Codex]);
 
-            let codex = crate::detect::manifest::explain(Agent::Codex, "codex-current-ready");
-            assert_eq!(codex.manifest_version.as_deref(), Some("9999.01.01.2"));
-            assert_eq!(
-                codex.matched_rule.as_ref().map(|rule| rule.id.as_str()),
-                Some("idle")
-            );
-            let cursor = crate::detect::manifest::explain(Agent::Cursor, "cursor-initial-ready");
-            assert_eq!(cursor.manifest_version.as_deref(), Some("9999.01.01.1"));
-            assert_eq!(
-                cursor.matched_rule.as_ref().map(|rule| rule.id.as_str()),
-                Some("idle")
-            );
+                let codex = crate::detect::manifest::explain(Agent::Codex, "codex-current-ready");
+                assert_eq!(codex.manifest_version.as_deref(), Some("9999.01.01.2"));
+                assert_eq!(
+                    codex.matched_rule.as_ref().map(|rule| rule.id.as_str()),
+                    Some("idle")
+                );
+                let cursor =
+                    crate::detect::manifest::explain(Agent::Cursor, "cursor-initial-ready");
+                assert_eq!(cursor.manifest_version.as_deref(), Some("9999.01.01.1"));
+                assert_eq!(
+                    cursor.matched_rule.as_ref().map(|rule| rule.id.as_str()),
+                    Some("idle")
+                );
 
-            match old_catalog_url {
-                Some(value) => std::env::set_var(CATALOG_URL_ENV, value),
-                None => std::env::remove_var(CATALOG_URL_ENV),
-            }
-            let _ = fs::remove_dir_all(&web_dir);
-        });
+                match old_catalog_url {
+                    Some(value) => std::env::set_var(CATALOG_URL_ENV, value),
+                    None => std::env::remove_var(CATALOG_URL_ENV),
+                }
+                let _ = fs::remove_dir_all(&web_dir);
+            },
+        );
     }
 
     #[test]
@@ -896,7 +910,7 @@ path = "missing-cursor.toml"
         with_state_dir("cache-reload-ignores-retained-status", || {
             let initial = remote_manifest("9999.01.01.1", "initial-ready");
             process_agent_manifest(Agent::Codex, &initial, 1).unwrap();
-            crate::detect::manifest::reload_manifests();
+            crate::detect::manifest::reload_manifests_for_agents(&[Agent::Codex]);
             fs::write(
                 remote_manifest_path(Agent::Codex),
                 remote_manifest("9999.01.01.2", "current-ready"),

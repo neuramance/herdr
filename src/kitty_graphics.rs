@@ -705,14 +705,25 @@ pub(crate) fn write_kitty_data(
     let Some(first) = chunks.next() else {
         return Ok(());
     };
-    let more = if chunks.peek().is_some() { 1 } else { 0 };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(first);
-    write!(out, "\x1b_G{control},m={more};{encoded}\x1b\\")?;
+    let mut encoded = [0u8; 4096];
+    let n = base64::engine::general_purpose::STANDARD
+        .encode_slice(first, &mut encoded)
+        .expect("kitty chunk fits in 4096-byte base64 buffer");
+    let more = if chunks.peek().is_some() { b'1' } else { b'0' };
+    out.write_all(b"\x1b_G")?;
+    out.write_all(control.as_bytes())?;
+    out.write_all(&[b',', b'm', b'=', more, b';'])?;
+    out.write_all(&encoded[..n])?;
+    out.write_all(b"\x1b\\")?;
 
     while let Some(chunk) = chunks.next() {
-        let more = if chunks.peek().is_some() { 1 } else { 0 };
-        let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
-        write!(out, "\x1b_Gm={more};{encoded}\x1b\\")?;
+        let n = base64::engine::general_purpose::STANDARD
+            .encode_slice(chunk, &mut encoded)
+            .expect("kitty chunk fits in 4096-byte base64 buffer");
+        let more = if chunks.peek().is_some() { b'1' } else { b'0' };
+        out.write_all(&[0x1b, b'_', b'G', b'm', b'=', more, b';'])?;
+        out.write_all(&encoded[..n])?;
+        out.write_all(b"\x1b\\")?;
     }
     Ok(())
 }

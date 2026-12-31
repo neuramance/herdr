@@ -1411,16 +1411,6 @@ mod tests {
     use super::*;
     use crate::detect::{Agent, AgentState};
 
-    #[cfg(unix)]
-    fn init_repo(path: &std::path::Path) {
-        let status = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git init failed for {}", path.display());
-    }
-
     fn app_with_overlay(
         workspace: crate::workspace::Workspace,
         overlay_pane: crate::layout::PaneId,
@@ -1834,8 +1824,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn herdr_toast_context_uses_live_root_runtime_cwd_label() {
+    async fn live_root_runtime_toast_app(
+        prefix: &str,
+        delay_seconds: u64,
+    ) -> (App, std::path::PathBuf) {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
@@ -1850,7 +1842,7 @@ mod tests {
         let root = workspace.tabs[0].root_pane;
         let terminal_id = workspace.terminal_id(root).cloned().unwrap();
         let temp_root = std::env::temp_dir().join(format!(
-            "herdr-toast-context-{}-{}",
+            "{prefix}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1861,8 +1853,8 @@ mod tests {
         let live_cwd = temp_root.join("__herdr_projects__");
         std::fs::create_dir_all(&stale_cwd).unwrap();
         std::fs::create_dir_all(&live_cwd).unwrap();
-        init_repo(&stale_cwd);
-        init_repo(&live_cwd);
+        let stale_cwd = std::fs::canonicalize(&stale_cwd).unwrap();
+        let live_cwd = std::fs::canonicalize(&live_cwd).unwrap();
 
         workspace.identity_cwd = stale_cwd.clone();
         app.state.workspaces = vec![workspace];
@@ -1872,28 +1864,33 @@ mod tests {
         app.state.selected = 0;
         app.state.mode = Mode::Terminal;
         app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
-        app.state.toast_config.delay_seconds = 0;
+        app.state.toast_config.delay_seconds = delay_seconds;
 
         let (events, _) = tokio::sync::mpsc::channel(4);
-        let runtime = crate::terminal::TerminalRuntime::spawn(
+        let argv = [String::from("sleep"), String::from("30")];
+        let runtime = crate::terminal::TerminalRuntime::spawn_argv_command(
             root,
             24,
             80,
             live_cwd.clone(),
+            &argv,
+            &crate::pane::PaneLaunchEnv::default(),
+            crate::pane::AgentDetection::Disabled,
             0,
             crate::terminal_theme::TerminalTheme::default(),
             None,
-            crate::pane::PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
-            &crate::pane::PaneLaunchEnv::default(),
             events,
             std::sync::Arc::new(tokio::sync::Notify::new()),
             std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
         )
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while runtime.cwd() != Some(live_cwd.clone()) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        while runtime.cwd().as_deref() != Some(live_cwd.as_path())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+        assert_eq!(runtime.cwd().as_deref(), Some(live_cwd.as_path()));
         app.terminal_runtimes.insert(terminal_id, runtime);
 
         app.handle_internal_event(AppEvent::StateChanged {
@@ -1914,6 +1911,14 @@ mod tests {
             process_exited: false,
             observed_at: std::time::Instant::now(),
         });
+
+        (app, temp_root)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn herdr_toast_context_uses_live_root_runtime_cwd_label() {
+        let (mut app, temp_root) = live_root_runtime_toast_app("herdr-toast-context", 0).await;
 
         assert_eq!(
             app.state.toast.as_ref().map(|toast| toast.context.as_str()),
@@ -1929,84 +1934,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn delayed_herdr_toast_context_uses_live_root_runtime_cwd_label() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-
-        let mut workspace = crate::workspace::Workspace::test_new("stale");
-        workspace.custom_name = None;
-        let root = workspace.tabs[0].root_pane;
-        let terminal_id = workspace.terminal_id(root).cloned().unwrap();
-        let temp_root = std::env::temp_dir().join(format!(
-            "herdr-delayed-toast-context-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let stale_cwd = temp_root.join("__herdr_original__");
-        let live_cwd = temp_root.join("__herdr_projects__");
-        std::fs::create_dir_all(&stale_cwd).unwrap();
-        std::fs::create_dir_all(&live_cwd).unwrap();
-        init_repo(&stale_cwd);
-        init_repo(&live_cwd);
-
-        workspace.identity_cwd = stale_cwd.clone();
-        app.state.workspaces = vec![workspace];
-        app.state.ensure_test_terminals();
-        app.state.terminals.get_mut(&terminal_id).unwrap().cwd = stale_cwd;
-        app.state.active = None;
-        app.state.selected = 0;
-        app.state.mode = Mode::Terminal;
-        app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
-        app.state.toast_config.delay_seconds = 1;
-
-        let (events, _) = tokio::sync::mpsc::channel(4);
-        let runtime = crate::terminal::TerminalRuntime::spawn(
-            root,
-            24,
-            80,
-            live_cwd.clone(),
-            0,
-            crate::terminal_theme::TerminalTheme::default(),
-            None,
-            crate::pane::PaneShellConfig::new("/bin/sh", crate::config::ShellModeConfig::NonLogin),
-            &crate::pane::PaneLaunchEnv::default(),
-            events,
-            std::sync::Arc::new(tokio::sync::Notify::new()),
-            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while runtime.cwd() != Some(live_cwd.clone()) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        app.terminal_runtimes.insert(terminal_id, runtime);
-
-        app.handle_internal_event(AppEvent::StateChanged {
-            pane_id: root,
-            agent: Some(Agent::Codex),
-            state: AgentState::Working,
-            visible_blocker: false,
-            visible_working: false,
-            process_exited: false,
-            observed_at: std::time::Instant::now(),
-        });
-        app.handle_internal_event(AppEvent::StateChanged {
-            pane_id: root,
-            agent: Some(Agent::Codex),
-            state: AgentState::Idle,
-            visible_blocker: false,
-            visible_working: false,
-            process_exited: false,
-            observed_at: std::time::Instant::now(),
-        });
+        let (mut app, temp_root) =
+            live_root_runtime_toast_app("herdr-delayed-toast-context", 1).await;
 
         let notification_deadline = app
             .state

@@ -19,8 +19,6 @@ pub(super) fn temp_test_dir(name: &str) -> PathBuf {
 fn init_repo_with_commit(repo: &Path) {
     std::fs::create_dir_all(repo).unwrap();
     run_git(repo, &["init", "--quiet"]);
-    run_git(repo, &["config", "user.email", "herdr@example.invalid"]);
-    run_git(repo, &["config", "user.name", "Herdr Test"]);
     run_git(
         repo,
         &["commit", "--quiet", "--allow-empty", "-m", "initial"],
@@ -97,13 +95,29 @@ pub(super) fn write_fake_tracked_repo(root: &Path) {
     .unwrap();
 }
 
-pub(super) fn run_git(cwd: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
+pub(super) fn git_command(cwd: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.stdin(std::process::Stdio::null())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "user.name=Herdr Test",
+            "-c",
+            "user.email=herdr@example.invalid",
+        ])
         .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .unwrap();
+        .arg(cwd);
+    cmd
+}
+
+pub(super) fn run_git(cwd: &Path, args: &[&str]) {
+    let output = git_command(cwd).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "git {:?} failed: {}",

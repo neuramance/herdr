@@ -1,47 +1,55 @@
 //! Gate B integration tests for the ClientShell protocol.
 
-#![cfg(unix)]
-
-pub mod support;
+use crate::support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde_json::Value;
-use support::{
+use crate::support::{
     cleanup_test_base, client_shell_handshake, drain_messages, register_runtime_dir,
     register_spawned_herdr_pid, send_client_shell_focus, send_detach, unregister_spawned_herdr_pid,
     wait_for_client_shell_bootstrap, wait_for_message_variant, wait_for_message_variants,
     CURRENT_ENDPOINT_PROTOCOL_GENERATION as CURRENT_PROTOCOL, SERVER_MESSAGE_PANE_SURFACE,
     SERVER_MESSAGE_PANE_SURFACE_PATCH,
 };
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde_json::Value;
 
 fn unique_test_dir() -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     PathBuf::from(format!(
-        "/tmp/herdr-multi-client-{}-{nanos}",
+        "/tmp/herdr-multi-client-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
 
 struct SpawnedHerdr {
-    _master: Box<dyn MasterPty + Send>,
+    _master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+impl SpawnedHerdr {
+    fn close_master(&mut self) {
+        drop(self._master.take());
+    }
 }
 
 impl Drop for SpawnedHerdr {
     fn drop(&mut self) {
         let pid = self.child.process_id();
         support::stop_spawned_herdr(&mut *self.child);
+        self.close_master();
         if let Some(pid) = pid {
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
@@ -57,11 +65,44 @@ impl Drop for SpawnedHerdr {
     }
 }
 
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+fn wait_for_client_attach(client: &SpawnedHerdr, timeout: Duration) {
+    let attached = Arc::new(AtomicBool::new(false));
+    let flag = attached.clone();
+    let mut reader = client
+        ._master
+        .as_deref()
+        .expect("client master")
+        .try_clone_reader()
+        .expect("clone client reader");
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut output = String::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !flag.load(Ordering::Acquire) {
+                        output.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if output.contains('\u{2500}')
+                            || output.contains("workspace")
+                            || output.contains("pane")
+                            || output.contains("terminal")
+                        {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if attached.load(Ordering::Acquire) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("client did not render initial frame before timeout");
 }
 
 fn wait_for_socket(path: &Path, timeout: Duration) {
@@ -101,7 +142,7 @@ fn spawn_server(config: &Path, runtime: &Path, api: &Path) -> SpawnedHerdr {
     register_spawned_herdr_pid(child.process_id());
     drop(pair.slave);
     SpawnedHerdr {
-        _master: pair.master,
+        _master: Some(pair.master),
         child,
     }
 }
@@ -130,7 +171,7 @@ fn spawn_client(config: &Path, runtime: &Path, api: &Path) -> SpawnedHerdr {
     register_spawned_herdr_pid(child.process_id());
     drop(pair.slave);
     SpawnedHerdr {
-        _master: pair.master,
+        _master: Some(pair.master),
         child,
     }
 }
@@ -268,7 +309,6 @@ fn wait_for_tty_size(
 
 #[test]
 fn same_tab_geometry_follows_meaningful_client_activity() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config = base.join("config");
     let runtime = base.join("runtime");
@@ -301,7 +341,6 @@ fn same_tab_geometry_follows_meaningful_client_activity() {
 
 #[test]
 fn api_pane_output_is_fanned_out_as_pane_surface_updates() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config = base.join("config");
     let runtime = base.join("runtime");
@@ -335,7 +374,6 @@ fn api_pane_output_is_fanned_out_as_pane_surface_updates() {
 
 #[test]
 fn crashed_client_shell_does_not_affect_survivor() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config = base.join("config");
     let runtime = base.join("runtime");
@@ -345,14 +383,13 @@ fn crashed_client_shell_does_not_affect_survivor() {
     wait_for_socket(&api, Duration::from_secs(10));
     wait_for_socket(&clients, Duration::from_secs(10));
     let mut survivor = shell(&clients, 100, 30);
-    let crashed = spawn_client(&config, &runtime, &api);
-    // Give the supported client process time to complete its ClientShell hello;
-    // the point of this test is a connected peer dying, not a failed launch.
-    thread::sleep(Duration::from_secs(1));
+    let mut crashed = spawn_client(&config, &runtime, &api);
+    wait_for_client_attach(&crashed, Duration::from_secs(5));
     let pid = crashed.child.process_id().unwrap();
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
+    crashed.close_master();
     drop(crashed);
     let response = api_request(&api, r#"{"id":"ping","method":"ping","params":{}}"#);
     assert!(response.to_string().contains("pong"));
@@ -368,7 +405,6 @@ fn crashed_client_shell_does_not_affect_survivor() {
 
 #[test]
 fn rapid_client_shell_connect_disconnect_remains_healthy() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config = base.join("config");
     let runtime = base.join("runtime");

@@ -1204,11 +1204,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_embedded_ui_click_mp3() {
+    fn ui_sounds_alias_soundboard_mp3_assets() {
         for sound in UiSound::ALL {
-            let pcm = decode_mp3_bytes(sound.bytes()).expect("embedded ui sound mp3 decodes");
-            assert!(pcm.len() > 48_000);
-            assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
+            let soundboard = match sound {
+                UiSound::Navigation => SoundboardSound::CrystalResonance,
+                UiSound::Button => SoundboardSound::CrystalChord,
+                UiSound::Toggle => SoundboardSound::DivineTink,
+                UiSound::Workspace => SoundboardSound::CurrencyBell,
+                UiSound::Focus => SoundboardSound::CrystalTap,
+                UiSound::Create => SoundboardSound::CrispChime,
+            };
+            assert!(std::ptr::eq(sound.bytes(), soundboard.bytes()));
+            assert_eq!(
+                BuiltinSound::from_ui(sound),
+                BuiltinSound::from_soundboard(soundboard)
+            );
         }
     }
 

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{App, SESSION_SAVE_DEBOUNCE};
+use super::{session_save_debounce, App};
 
 enum SessionSaveJob {
     Clear,
@@ -14,7 +14,7 @@ impl App {
     pub(super) fn schedule_session_save(&mut self) {
         if self.policy.persist_session {
             self.pane_exit_checkpoint_pending = false;
-            self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
+            self.session_save_deadline = Some(Instant::now() + session_save_debounce());
         }
     }
 

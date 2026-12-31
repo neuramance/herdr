@@ -85,7 +85,6 @@ enum PtyIoDataCommand {
 enum PtyIoControlCommand {
     BeginHandoff(std_mpsc::Sender<std::io::Result<()>>),
     DuplicateForHandoff(std_mpsc::Sender<std::io::Result<RawFd>>),
-    ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
     RollbackHandoff(std_mpsc::Sender<std::io::Result<()>>),
     ReleaseAfterCommit(std_mpsc::Sender<std::io::Result<()>>),
     Shutdown,
@@ -99,6 +98,7 @@ pub(crate) struct PtyIoActorHandle {
     user_writes: Arc<Mutex<UserWriteGate>>,
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
+    tty_fd: Arc<std::sync::RwLock<Option<Arc<std::fs::File>>>>,
     input_guard: crate::platform::PtyInputGuard,
 }
 
@@ -306,12 +306,12 @@ impl PtyIoActorHandle {
     }
 
     pub(crate) fn foreground_process_group_id(&self) -> Option<u32> {
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.control_tx
-            .send(PtyIoControlCommand::ForegroundProcessGroup(reply_tx))
-            .ok()?;
-        self.wake_actor();
-        reply_rx.recv_timeout(Duration::from_secs(1)).ok()?
+        let guard = self
+            .tty_fd
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file = guard.as_ref()?;
+        crate::platform::foreground_process_group_id_for_tty_fd(file.as_raw_fd())
     }
 
     pub(crate) fn rollback_handoff(&self) -> std::io::Result<()> {
@@ -400,6 +400,7 @@ impl PtyIoActor {
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let response_order = Arc::new(Mutex::new(()));
         let file = Arc::new(std::fs::File::from(config.master_fd));
+        let tty_fd = Arc::new(std::sync::RwLock::new(Some(Arc::clone(&file))));
         let handle = PtyIoActorHandle {
             data_tx,
             control_tx,
@@ -407,12 +408,14 @@ impl PtyIoActor {
             user_writes,
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
+            tty_fd: Arc::clone(&tty_fd),
             input_guard: crate::platform::PtyInputGuard::new(&file),
         };
 
         let mut runner = PtyIoActorRunner {
             pane_id: config.pane_id,
             file,
+            tty_fd,
             data_rx,
             control_rx,
             state: if config.initially_quiesced {
@@ -452,6 +455,7 @@ impl PtyIoActor {
 struct PtyIoActorRunner {
     pane_id: u32,
     file: Arc<std::fs::File>,
+    tty_fd: Arc<std::sync::RwLock<Option<Arc<std::fs::File>>>>,
     data_rx: mpsc::Receiver<PtyIoDataCommand>,
     control_rx: std_mpsc::Receiver<PtyIoControlCommand>,
     state: ActorState,
@@ -696,11 +700,6 @@ impl PtyIoActorRunner {
                 };
                 let _ = reply.send(result);
             }
-            PtyIoControlCommand::ForegroundProcessGroup(reply) => {
-                let result =
-                    crate::platform::foreground_process_group_id_for_tty_fd(self.file.as_raw_fd());
-                let _ = reply.send(result);
-            }
             PtyIoControlCommand::RollbackHandoff(reply) => {
                 self.pending_handoff.take();
                 let result = if self.state == ActorState::Released {
@@ -717,6 +716,10 @@ impl PtyIoActorRunner {
             PtyIoControlCommand::ReleaseAfterCommit(reply) => {
                 self.state = ActorState::Released;
                 self.pending_writes.clear();
+                *self
+                    .tty_fd
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 let _ = reply.send(Ok(()));
                 return true;
             }
@@ -1048,6 +1051,15 @@ impl PtyIoActorRunner {
     }
 }
 
+impl Drop for PtyIoActorRunner {
+    fn drop(&mut self) {
+        *self
+            .tty_fd
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
 fn input_submission_closed_error() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
@@ -1118,9 +1130,11 @@ mod tests {
         let (_data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (_control_tx, control_rx) = std_mpsc::channel();
         let wake_pipe = fd::create_wake_pipe().expect("wake pipe");
+        let file = Arc::new(std::fs::File::from(owned));
         let runner = PtyIoActorRunner {
             pane_id: 1,
-            file: Arc::new(std::fs::File::from(owned)),
+            tty_fd: Arc::new(std::sync::RwLock::new(Some(Arc::clone(&file)))),
+            file,
             data_rx,
             control_rx,
             state: ActorState::Running,
@@ -1665,6 +1679,7 @@ mod tests {
             user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
             controls: Arc::clone(&controls),
             response_order: Arc::new(Mutex::new(())),
+            tty_fd: Arc::new(std::sync::RwLock::new(None)),
             input_guard: Default::default(),
         };
 
@@ -1715,9 +1730,11 @@ mod tests {
         let response_order = Arc::new(Mutex::new(()));
         let light = Arc::new(AtomicBool::new(false));
         let query_light = Arc::clone(&light);
+        let file = Arc::new(std::fs::File::from(owned));
         let runner = PtyIoActorRunner {
             pane_id: 1,
-            file: Arc::new(std::fs::File::from(owned)),
+            tty_fd: Arc::new(std::sync::RwLock::new(Some(Arc::clone(&file)))),
+            file,
             data_rx,
             control_rx,
             state: ActorState::Running,
@@ -1746,6 +1763,7 @@ mod tests {
             user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
             controls,
             response_order,
+            tty_fd: Arc::clone(&runner.tty_fd),
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
@@ -1816,6 +1834,7 @@ mod tests {
             user_writes: Arc::new(Mutex::new(UserWriteGate { accepting: true })),
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
+            tty_fd: Arc::new(std::sync::RwLock::new(None)),
             input_guard: Default::default(),
         };
 
@@ -1851,11 +1870,13 @@ mod tests {
                 b"queued-before-ack",
             )))
             .expect("queued write");
+        let file = Arc::new(std::fs::File::from(unsafe {
+            OwnedFd::from_raw_fd(actor_socket.into_raw_fd())
+        }));
         let mut runner = PtyIoActorRunner {
             pane_id: 1,
-            file: Arc::new(std::fs::File::from(unsafe {
-                OwnedFd::from_raw_fd(actor_socket.into_raw_fd())
-            })),
+            tty_fd: Arc::new(std::sync::RwLock::new(Some(Arc::clone(&file)))),
+            file,
             data_rx,
             control_rx,
             state: ActorState::Running,

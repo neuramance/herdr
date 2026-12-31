@@ -56,10 +56,14 @@ impl RenderSignal {
     }
 
     pub(crate) fn set_immediate_pty_sources(&self, sources: HashSet<PaneId>) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .immediate_pty_sources = sources;
+        let old = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut state.immediate_pty_sources, sources)
+        };
+        drop(old);
     }
 
     pub(crate) fn has_immediate_work(&self) -> bool {

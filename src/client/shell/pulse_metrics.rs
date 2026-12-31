@@ -1348,8 +1348,9 @@ impl Canvas {
             let seg_hi = cy.max(cy_prev).max(cy_next);
             let slope = (val_prev - val_next) * ph;
             let inv_norm = 1.0 / (1.0 + slope * slope).sqrt();
+            let y_top = ((seg_lo - half - 1.5).floor() as i32).max(iy0);
 
-            for y in iy0..=iy1 {
+            for y in y_top..=iy1 {
                 let py = y as f32 + 0.5;
                 let dy = py - cy;
                 if py <= y1 && dy > -1.0 && style.fill_top_alpha > 0.0 {

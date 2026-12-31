@@ -34,11 +34,28 @@ impl App {
         &self,
         target: &str,
     ) -> Result<TerminalTarget, TerminalTargetError> {
-        let terminal_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| candidate.terminal_id == target)
-            .collect();
+        let mut terminal_matches = Vec::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                if !tab
+                    .panes
+                    .values()
+                    .any(|pane| pane.attached_terminal_id.as_str() == target)
+                {
+                    continue;
+                }
+                for pane_id in tab.layout.pane_ids() {
+                    if tab.terminal_id(pane_id).map(|id| id.as_str()) == Some(target) {
+                        terminal_matches.push(TerminalTarget {
+                            ws_idx,
+                            tab_idx,
+                            pane_id,
+                            terminal_id: target.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
         if let Some(resolved) = self.single_terminal_match(target, terminal_matches)? {
             return Ok(resolved);
         }
@@ -49,19 +66,49 @@ impl App {
             }
         }
 
-        let agent_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| {
-                self.state
-                    .terminals
-                    .get(candidate.terminal_id.as_str())
-                    .is_some_and(|terminal| {
-                        terminal.agent_name.as_deref() == Some(target)
-                            || terminal.effective_agent_label() == Some(target)
-                    })
-            })
-            .collect();
+        let mut agent_matches = Vec::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                let mut tab_has_match = false;
+                for pane in tab.panes.values() {
+                    if self
+                        .state
+                        .terminals
+                        .get(pane.attached_terminal_id.as_str())
+                        .is_some_and(|terminal| {
+                            terminal.agent_name.as_deref() == Some(target)
+                                || terminal.effective_agent_label() == Some(target)
+                        })
+                    {
+                        tab_has_match = true;
+                        break;
+                    }
+                }
+                if !tab_has_match {
+                    continue;
+                }
+                for pane_id in tab.layout.pane_ids() {
+                    if let Some(terminal_id) = tab.terminal_id(pane_id) {
+                        if self
+                            .state
+                            .terminals
+                            .get(terminal_id)
+                            .is_some_and(|terminal| {
+                                terminal.agent_name.as_deref() == Some(target)
+                                    || terminal.effective_agent_label() == Some(target)
+                            })
+                        {
+                            agent_matches.push(TerminalTarget {
+                                ws_idx,
+                                tab_idx,
+                                pane_id,
+                                terminal_id: terminal_id.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if let Some(resolved) = self.single_terminal_match(target, agent_matches)? {
             return Ok(resolved);
         }
@@ -84,16 +131,43 @@ impl App {
             }
         }
 
-        let name_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| {
-                self.state
-                    .terminals
-                    .get(candidate.terminal_id.as_str())
-                    .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
-            })
-            .collect();
+        let mut name_matches = Vec::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                let mut tab_has_match = false;
+                for pane in tab.panes.values() {
+                    if self
+                        .state
+                        .terminals
+                        .get(pane.attached_terminal_id.as_str())
+                        .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
+                    {
+                        tab_has_match = true;
+                        break;
+                    }
+                }
+                if !tab_has_match {
+                    continue;
+                }
+                for pane_id in tab.layout.pane_ids() {
+                    if let Some(terminal_id) = tab.terminal_id(pane_id) {
+                        if self
+                            .state
+                            .terminals
+                            .get(terminal_id)
+                            .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
+                        {
+                            name_matches.push(TerminalTarget {
+                                ws_idx,
+                                tab_idx,
+                                pane_id,
+                                terminal_id: terminal_id.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if let Some(resolved) = self.single_terminal_match(target, name_matches)? {
             return Ok(resolved);
         }
@@ -130,6 +204,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn terminal_targets(&self) -> Vec<TerminalTarget> {
         self.state
             .workspaces

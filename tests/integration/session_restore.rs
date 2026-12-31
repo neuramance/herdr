@@ -1,7 +1,6 @@
 //! Session restore must not wait for optional repository metadata.
-#![cfg(unix)]
 
-pub mod support;
+use crate::support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -58,11 +57,16 @@ fn server_restores_while_git_metadata_is_blocked() {
     use std::os::unix::fs::OpenOptionsExt;
 
     for saved_membership in [false, true] {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = PathBuf::from(format!("/tmp/herdr-restore-{}-{nonce}", std::process::id()));
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = PathBuf::from(format!(
+            "/tmp/herdr-restore-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir_all(&base).unwrap();
         let base = fs::canonicalize(base).unwrap();
         let config_home = base.join("config");
@@ -99,7 +103,21 @@ fn server_restores_while_git_metadata_is_blocked() {
         });
         let healthy = base.join("healthy");
         assert!(Command::new("git")
-            .args(["init", "--quiet", "--initial-branch=main"])
+            .stdin(Stdio::null())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "init",
+                "--quiet",
+                "--initial-branch=main",
+            ])
             .arg(&healthy)
             .status()
             .unwrap()
@@ -133,6 +151,9 @@ fn server_restores_while_git_metadata_is_blocked() {
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("HERDR_SOCKET_PATH", &socket_path)
             .env("SHELL", "/bin/sh")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("HERDR_CLIENT_SOCKET_PATH")
             .env_remove("HERDR_STARTUP_CWD")
             .env_remove("HERDR_SESSION")

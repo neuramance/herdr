@@ -600,6 +600,15 @@ impl ClientState {
         } else {
             frame_data
         };
+        if !self.repaint_pending
+            && graphics.is_empty()
+            && self.pending_native_cleanup.is_empty()
+            && self
+                .blit_encoder
+                .is_current_with_suppressed_visible_cursor(&frame_data, self.draw_host_cursor)
+        {
+            return true;
+        }
         let encoded = if self.draw_host_cursor {
             self.blit_encoder
                 .encode_with_suppressed_visible_cursor(&frame_data, self.repaint_pending)

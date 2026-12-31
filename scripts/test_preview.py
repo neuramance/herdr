@@ -120,11 +120,14 @@ class PreviewNotesTests(unittest.TestCase):
             repo = Path(tmp)
 
             def git(*args: str) -> str:
+                env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
                 return subprocess.check_output(
-                    ["git", *args],
+                    ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
                     cwd=repo,
                     text=True,
+                    stdin=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=env,
                 ).strip()
 
             git("init")

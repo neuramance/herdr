@@ -1300,19 +1300,110 @@ impl Terminal {
         row: u32,
         mut visit: impl FnMut(CellWide, &[u32]),
     ) -> Result<(), Error> {
-        if row as usize >= self.total_rows()? {
+        let total_rows = self.total_rows()?;
+        if row as usize >= total_rows {
             return Ok(());
         }
         let cols = self.cols()?;
-        let mut grid_ref = self.grid_ref(ghostty_screen_point(0, row))?;
+        let active_rows = usize::from(self.rows()?);
+        let point = screen_point_for_row(row, total_rows, active_rows);
+        let mut grid_ref = self.grid_ref(point)?;
+        let packed = packed_cell_layout();
         let mut graphemes = Vec::new();
         for x in 0..cols {
             grid_ref.x = x;
-            let wide = grid_ref_wide(&grid_ref)?;
-            grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
-            visit(wide, &graphemes);
+            if let Some(packed) = packed {
+                let mut raw = ffi::GhosttyCell::default();
+                unsafe {
+                    ffi::ghostty_grid_ref_cell(&grid_ref, &mut raw).into_result()?;
+                }
+                let wide = packed.wide(raw);
+                match packed.content_tag(raw) {
+                    CellContentTag::BgColorPalette | CellContentTag::BgColorRgb => {
+                        visit(wide, &[]);
+                    }
+                    CellContentTag::Codepoint => {
+                        let cp = packed.codepoint(raw);
+                        if cp == 0 {
+                            visit(wide, &[]);
+                        } else {
+                            visit(wide, &[cp]);
+                        }
+                    }
+                    CellContentTag::CodepointGrapheme => {
+                        grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                        visit(wide, &graphemes);
+                    }
+                }
+            } else {
+                let wide = grid_ref_wide(&grid_ref)?;
+                grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                visit(wide, &graphemes);
+            }
         }
         Ok(())
+    }
+
+    pub fn active_screen_has_non_whitespace(&self) -> Result<bool, Error> {
+        let total_rows = self.total_rows()?;
+        let cols = self.cols()?;
+        let active_rows = usize::from(self.rows()?);
+        if total_rows == 0 || cols == 0 || active_rows == 0 {
+            return Ok(false);
+        }
+        let packed = packed_cell_layout();
+        let mut graphemes = Vec::new();
+        let rows_to_check = active_rows.min(total_rows) as u32;
+        for y in (0..rows_to_check).rev() {
+            let mut grid_ref = self.grid_ref(ghostty_active_point(0, y))?;
+            for x in 0..cols {
+                grid_ref.x = x;
+                if let Some(packed) = packed {
+                    let mut raw = ffi::GhosttyCell::default();
+                    unsafe {
+                        ffi::ghostty_grid_ref_cell(&grid_ref, &mut raw).into_result()?;
+                    }
+                    if packed.is_default_blank(raw) || packed.wide(raw) == CellWide::SpacerTail {
+                        continue;
+                    }
+                    match packed.content_tag(raw) {
+                        CellContentTag::BgColorPalette | CellContentTag::BgColorRgb => {}
+                        CellContentTag::Codepoint => {
+                            let cp = packed.codepoint(raw);
+                            if cp != 0
+                                && cp != KITTY_UNICODE_PLACEHOLDER
+                                && char::from_u32(cp).is_some_and(|ch| !ch.is_whitespace())
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        CellContentTag::CodepointGrapheme => {
+                            grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                            if graphemes.first().copied() != Some(KITTY_UNICODE_PLACEHOLDER)
+                                && graphemes.iter().any(|&cp| {
+                                    char::from_u32(cp).is_some_and(|ch| !ch.is_whitespace())
+                                })
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                } else {
+                    if grid_ref_wide(&grid_ref)? == CellWide::SpacerTail {
+                        continue;
+                    }
+                    grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                    if graphemes.first().copied() != Some(KITTY_UNICODE_PLACEHOLDER)
+                        && graphemes
+                            .iter()
+                            .any(|&cp| char::from_u32(cp).is_some_and(|ch| !ch.is_whitespace()))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn screen_text_rows_range(
@@ -1324,20 +1415,43 @@ impl Terminal {
         let start_row = start_row.min(total_rows);
         let end_row_exclusive = end_row_exclusive.min(total_rows).max(start_row);
         let cols = self.cols()?;
+        let active_rows = usize::from(self.rows()?);
+        let packed = packed_cell_layout();
         let mut rows = Vec::with_capacity(end_row_exclusive.saturating_sub(start_row));
         for y in start_row..end_row_exclusive {
             let Some(y) = u32::try_from(y).ok() else {
                 break;
             };
-            let mut grid_ref = self.grid_ref(ghostty_screen_point(0, y))?;
+            let mut grid_ref = self.grid_ref(screen_point_for_row(y, total_rows, active_rows))?;
             let (soft_wrapped, wrap_continuation) = grid_ref_wrap_state(&grid_ref)?;
             let mut cells = Vec::with_capacity(usize::from(cols));
             for x in 0..cols {
                 grid_ref.x = x;
-                cells.push(ScreenTextCell {
-                    wide: grid_ref_wide(&grid_ref)?,
-                    graphemes: grid_ref_graphemes(&grid_ref)?,
-                });
+                if let Some(packed) = packed {
+                    let mut raw = ffi::GhosttyCell::default();
+                    unsafe {
+                        ffi::ghostty_grid_ref_cell(&grid_ref, &mut raw).into_result()?;
+                    }
+                    let wide = packed.wide(raw);
+                    let graphemes = match packed.content_tag(raw) {
+                        CellContentTag::BgColorPalette | CellContentTag::BgColorRgb => Vec::new(),
+                        CellContentTag::Codepoint => {
+                            let cp = packed.codepoint(raw);
+                            if cp == 0 {
+                                Vec::new()
+                            } else {
+                                vec![cp]
+                            }
+                        }
+                        CellContentTag::CodepointGrapheme => grid_ref_graphemes(&grid_ref)?,
+                    };
+                    cells.push(ScreenTextCell { wide, graphemes });
+                } else {
+                    cells.push(ScreenTextCell {
+                        wide: grid_ref_wide(&grid_ref)?,
+                        graphemes: grid_ref_graphemes(&grid_ref)?,
+                    });
+                }
             }
             rows.push(ScreenTextRow {
                 cells,
@@ -1346,19 +1460,6 @@ impl Terminal {
             });
         }
         Ok(rows)
-    }
-
-    fn viewport_graphemes_and_style(&self, x: u16, y: u32) -> Result<(Vec<u32>, CellStyle), Error> {
-        let grid_ref = self.grid_ref(ghostty_viewport_point(x, y))?;
-        let graphemes = grid_ref_graphemes(&grid_ref)?;
-        let mut style = ffi::GhosttyStyle {
-            size: mem::size_of::<ffi::GhosttyStyle>(),
-            ..Default::default()
-        };
-        unsafe {
-            ffi::ghostty_grid_ref_style(&grid_ref, &mut style).into_result()?;
-        }
-        Ok((graphemes, style.into()))
     }
 
     pub fn viewport_hyperlink_uri(&self, x: u16, y: u32) -> Result<Option<String>, Error> {
@@ -1927,9 +2028,29 @@ impl Terminal {
         let _guard = KittyPlacementIteratorGuard { raw: iterator };
 
         let mut placements = Vec::new();
+        let mut virtual_specs = Vec::new();
         let mut storage_has_placements = false;
         while unsafe { ffi::ghostty_kitty_graphics_placement_next(iterator) } {
             storage_has_placements = true;
+            if kitty_placement_bool(iterator, KITTY_PLACEMENT_DATA_IS_VIRTUAL)? {
+                virtual_specs.push(KittyVirtualPlacementSpec {
+                    image_id: kitty_placement_u32(
+                        iterator,
+                        ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
+                    )?,
+                    placement_id: kitty_placement_u32(
+                        iterator,
+                        ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
+                    )?,
+                    columns: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_COLUMNS)?,
+                    rows: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_ROWS)?,
+                    z: kitty_placement_i32(
+                        iterator,
+                        ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
+                    )?,
+                });
+                continue;
+            }
             if let Some(placement) =
                 self.kitty_image_placement(graphics, iterator, &mut needs_data)?
             {
@@ -1942,7 +2063,13 @@ impl Terminal {
             return Ok(Vec::new());
         }
 
-        placements.extend(self.kitty_virtual_image_placements(graphics, &mut needs_data)?);
+        if !virtual_specs.is_empty() {
+            placements.extend(self.kitty_virtual_image_placements(
+                graphics,
+                &virtual_specs,
+                &mut needs_data,
+            )?);
+        }
         placements.sort_by_key(|placement| placement.z);
         self.prune_kitty_fingerprints(graphics);
         Ok(placements)
@@ -2172,12 +2299,12 @@ impl Terminal {
     fn kitty_virtual_image_placements<F>(
         &self,
         graphics: ffi::GhosttyKittyGraphics,
+        specs: &[KittyVirtualPlacementSpec],
         needs_data: &mut F,
     ) -> Result<Vec<KittyImagePlacement>, Error>
     where
         F: FnMut(KittyImageDescriptor) -> bool,
     {
-        let specs = kitty_virtual_placement_specs(graphics)?;
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2186,12 +2313,46 @@ impl Terminal {
         let viewport_rows = self.rows()?.max(1);
         let cell_width = (self.width_px()? / u32::from(viewport_cols)).max(1);
         let cell_height = (self.height_px()? / u32::from(viewport_rows)).max(1);
+        let packed = packed_cell_layout();
+        let mut graphemes = Vec::new();
         let mut runs = Vec::new();
         for y in 0..viewport_rows {
+            let mut grid_ref = self.grid_ref(ghostty_viewport_point(0, u32::from(y)))?;
+            if !grid_ref_row_has_kitty_virtual_placeholder(&grid_ref)? {
+                continue;
+            }
             let mut current: Option<KittyVirtualRun> = None;
             for x in 0..viewport_cols {
-                let (graphemes, style) = self.viewport_graphemes_and_style(x, u32::from(y))?;
-                let cell = kitty_virtual_cell(x, y, &graphemes, style);
+                grid_ref.x = x;
+                let cell = if let Some(packed) = packed {
+                    let mut raw = ffi::GhosttyCell::default();
+                    unsafe {
+                        ffi::ghostty_grid_ref_cell(&grid_ref, &mut raw).into_result()?;
+                    }
+                    let maybe_placeholder = matches!(
+                        packed.content_tag(raw),
+                        CellContentTag::Codepoint | CellContentTag::CodepointGrapheme
+                    ) && packed.codepoint(raw) == KITTY_UNICODE_PLACEHOLDER;
+                    if maybe_placeholder {
+                        let style = grid_ref_style(&grid_ref)?;
+                        if packed.content_tag(raw) == CellContentTag::Codepoint {
+                            kitty_virtual_cell(x, y, &[KITTY_UNICODE_PLACEHOLDER], style)
+                        } else {
+                            grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                            kitty_virtual_cell(x, y, &graphemes, style)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                    if graphemes.first().copied() == Some(KITTY_UNICODE_PLACEHOLDER) {
+                        let style = grid_ref_style(&grid_ref)?;
+                        kitty_virtual_cell(x, y, &graphemes, style)
+                    } else {
+                        None
+                    }
+                };
                 match cell {
                     Some(cell) => {
                         if let Some(run) = current.as_mut() {
@@ -2217,7 +2378,7 @@ impl Terminal {
         let mut placements = Vec::new();
         for run in runs {
             let image_id = run.image_id();
-            let Some(spec) = find_virtual_placement_spec(&specs, image_id, run.placement_id())
+            let Some(spec) = find_virtual_placement_spec(specs, image_id, run.placement_id())
             else {
                 continue;
             };
@@ -2330,6 +2491,55 @@ fn ghostty_screen_point(x: u16, y: u32) -> ffi::GhosttyPoint {
             coordinate: ffi::GhosttyPointCoordinate { x, y },
         },
     }
+}
+
+fn ghostty_active_point(x: u16, y: u32) -> ffi::GhosttyPoint {
+    ffi::GhosttyPoint {
+        tag: ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_ACTIVE,
+        value: ffi::GhosttyPointValue {
+            coordinate: ffi::GhosttyPointCoordinate { x, y },
+        },
+    }
+}
+
+fn screen_point_for_row(row: u32, total_rows: usize, active_rows: usize) -> ffi::GhosttyPoint {
+    if active_rows > 0 && total_rows >= active_rows {
+        let active_start = total_rows - active_rows;
+        if (row as usize) >= active_start {
+            return ghostty_active_point(0, (row as usize - active_start) as u32);
+        }
+    }
+    ghostty_screen_point(0, row)
+}
+
+fn grid_ref_row_has_kitty_virtual_placeholder(
+    grid_ref: &ffi::GhosttyGridRef,
+) -> Result<bool, Error> {
+    let mut row = 0;
+    unsafe {
+        ffi::ghostty_grid_ref_row(grid_ref, &mut row).into_result()?;
+    }
+    let mut has_placeholder = false;
+    unsafe {
+        ffi::ghostty_row_get(
+            row,
+            ffi::GhosttyRowData_GHOSTTY_ROW_DATA_KITTY_VIRTUAL_PLACEHOLDER,
+            (&mut has_placeholder as *mut bool).cast(),
+        )
+        .into_result()?;
+    }
+    Ok(has_placeholder)
+}
+
+fn grid_ref_style(grid_ref: &ffi::GhosttyGridRef) -> Result<CellStyle, Error> {
+    let mut style = ffi::GhosttyStyle {
+        size: mem::size_of::<ffi::GhosttyStyle>(),
+        ..Default::default()
+    };
+    unsafe {
+        ffi::ghostty_grid_ref_style(grid_ref, &mut style).into_result()?;
+    }
+    Ok(style.into())
 }
 
 fn grid_ref_graphemes(grid_ref: &ffi::GhosttyGridRef) -> Result<Vec<u32>, Error> {
@@ -2451,47 +2661,6 @@ fn kitty_placement_bool(
             .into_result()?;
     }
     Ok(out)
-}
-
-fn kitty_virtual_placement_specs(
-    graphics: ffi::GhosttyKittyGraphics,
-) -> Result<Vec<KittyVirtualPlacementSpec>, Error> {
-    let mut iterator: ffi::GhosttyKittyGraphicsPlacementIterator = ptr::null_mut();
-    unsafe {
-        ffi::ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut iterator)
-            .into_result()?;
-        ffi::ghostty_kitty_graphics_get(
-            graphics,
-            ffi::GhosttyKittyGraphicsData_GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
-            (&mut iterator as *mut ffi::GhosttyKittyGraphicsPlacementIterator).cast(),
-        )
-        .into_result()?;
-    }
-    let _guard = KittyPlacementIteratorGuard { raw: iterator };
-
-    let mut specs = Vec::new();
-    while unsafe { ffi::ghostty_kitty_graphics_placement_next(iterator) } {
-        if !kitty_placement_bool(iterator, KITTY_PLACEMENT_DATA_IS_VIRTUAL)? {
-            continue;
-        }
-        specs.push(KittyVirtualPlacementSpec {
-            image_id: kitty_placement_u32(
-                iterator,
-                ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
-            )?,
-            placement_id: kitty_placement_u32(
-                iterator,
-                ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
-            )?,
-            columns: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_COLUMNS)?,
-            rows: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_ROWS)?,
-            z: kitty_placement_i32(
-                iterator,
-                ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
-            )?,
-        });
-    }
-    Ok(specs)
 }
 
 fn find_virtual_placement_spec(
@@ -3246,13 +3415,17 @@ impl Drop for MouseEncoder {
 fn encode_with_retry(
     mut encode: impl FnMut(*mut c_char, usize, *mut usize) -> ffi::GhosttyResult,
 ) -> Result<Vec<u8>, Error> {
-    let mut required = 0usize;
-    let result = encode(ptr::null_mut(), 0, &mut required);
-    if result != ffi::GhosttyResult_GHOSTTY_OUT_OF_SPACE {
-        result.into_result()?;
-    }
-    let mut buffer = vec![0u8; required.max(16)];
+    let mut stack = [0 as c_char; 64];
     let mut written = 0usize;
+    let first = encode(stack.as_mut_ptr(), stack.len(), &mut written);
+    if first == ffi::GhosttyResult_GHOSTTY_SUCCESS {
+        return Ok(stack[..written].iter().map(|&b| b as u8).collect());
+    }
+    if first != ffi::GhosttyResult_GHOSTTY_OUT_OF_SPACE {
+        first.into_result()?;
+    }
+    let mut buffer = vec![0u8; written.max(128)];
+    written = 0;
     encode(
         buffer.as_mut_ptr().cast::<c_char>(),
         buffer.len(),
@@ -3465,7 +3638,7 @@ pub enum CellContentTag {
     BgColorRgb,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BitField {
     lsb: u8,
     width: u8,
@@ -3728,6 +3901,12 @@ fn parse_packed_cell_layout_from_json(json: &str) -> Option<PackedCellLayout> {
     let codepoint_arm = json_object_slice(arms, "CODEPOINT")?;
     let codepoint_bits = json_object_slice(codepoint_arm, "bits")?;
     let codepoint = json_bit_field(codepoint_bits, "codepoint", content.width)?;
+    if let Some(grapheme_arm) = json_object_slice(arms, "CODEPOINT_GRAPHEME") {
+        let grapheme_bits = json_object_slice(grapheme_arm, "bits")?;
+        if json_bit_field(grapheme_bits, "codepoint", content.width) != Some(codepoint) {
+            return None;
+        }
+    }
     let palette_arm = json_object_slice(arms, "BG_COLOR_PALETTE")?;
     let palette_bits = json_object_slice(palette_arm, "bits")?;
     let palette_index = json_bit_field(palette_bits, "index", content.width)?;

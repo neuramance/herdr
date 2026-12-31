@@ -65,17 +65,22 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
-    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base, "0.4");
+    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base, "0.15");
     let config = format!(
         "onboarding = false\n[terminal]\ndefault_shell = {:?}\nshell_mode = \"non_login\"\n",
         delayed_shell.to_str().unwrap()
     );
-    let herdr = spawn_herdr_with_config(
+    let herdr = spawn_herdr_with_config_and_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(&bin),
         &config,
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     let seed = run_cli_json(
@@ -101,7 +106,7 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
         .unwrap();
     assert!(!created["result"]["root_pane"]["focused"].as_bool().unwrap());
 
-    let started = run_cli_json(
+    let started = run_cli_json_with_env(
         &socket_path,
         &[
             "agent",
@@ -112,11 +117,15 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
             "--pane",
             pane_id,
             "--timeout",
-            "8000",
+            "4000",
             "--",
             "--no-context-files",
             "--no-skills",
             "--no-extensions",
+        ],
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_SHELL_READINESS_RETRY_MS", "1000"),
         ],
     );
 
@@ -146,17 +155,22 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
-    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base, "2.3");
+    let (bin, delayed_shell, invocations) = write_delayed_shell_and_fake_pi(&base, "0.5");
     let config = format!(
         "onboarding = false\n[terminal]\ndefault_shell = {:?}\nshell_mode = \"non_login\"\n",
         delayed_shell.to_str().unwrap()
     );
-    let herdr = spawn_herdr_with_config(
+    let herdr = spawn_herdr_with_config_and_env(
         &config_home,
         &runtime_dir,
         &socket_path,
         Some(&bin),
         &config,
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
     );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     let created = run_cli_json(
@@ -166,7 +180,7 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
     let pane_id = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
 
     let started_at = Instant::now();
-    let unavailable = run_cli(
+    let unavailable = run_cli_with_env(
         &socket_path,
         &[
             "agent",
@@ -177,17 +191,21 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
             "--pane",
             pane_id,
             "--timeout",
-            "8000",
+            "4000",
+        ],
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_SHELL_READINESS_RETRY_MS", "250"),
         ],
     );
     assert_eq!(unavailable.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&unavailable.stderr).unwrap();
     assert_eq!(error["error"]["code"], "agent_pane_busy");
-    assert!(started_at.elapsed() >= Duration::from_secs(2));
-    assert!(started_at.elapsed() < Duration::from_secs(4));
+    assert!(started_at.elapsed() >= Duration::from_millis(250));
+    assert!(started_at.elapsed() < Duration::from_secs(2));
     assert!(!invocations.exists());
 
-    let retried = run_cli_json(
+    let retried = run_cli_json_with_env(
         &socket_path,
         &[
             "agent",
@@ -198,7 +216,11 @@ fn agent_start_stops_retrying_when_the_pane_shell_stays_busy() {
             "--pane",
             pane_id,
             "--timeout",
-            "8000",
+            "4000",
+        ],
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_SHELL_READINESS_RETRY_MS", "1500"),
         ],
     );
     assert_eq!(retried["result"]["type"], "agent_started");
@@ -232,7 +254,18 @@ fn agent_start_command_works() {
     .unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let herdr = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&bin));
+    let herdr = spawn_herdr_with_env(
+        &config_home,
+        &runtime_dir,
+        &socket_path,
+        Some(&bin),
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_PROMPT_EFFECT_TIMEOUT_MS", "300"),
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
+    );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     let created = run_cli_json(
         &socket_path,
@@ -280,8 +313,8 @@ fn agent_start_command_works() {
         assert_eq!(error["error"]["code"], "invalid_agent_argument");
     }
 
-    for invalid_timeout in ["3000", "300001", "18446744073709551615"] {
-        let rejected = run_cli(
+    for invalid_timeout in ["100", "300001", "18446744073709551615"] {
+        let rejected = run_cli_with_env(
             &socket_path,
             &[
                 "agent",
@@ -294,13 +327,14 @@ fn agent_start_command_works() {
                 "--timeout",
                 invalid_timeout,
             ],
+            &[("HERDR_TEST_AGENT_START_SETTLE_MS", "100")],
         );
         assert_eq!(rejected.status.code(), Some(1));
         let error: serde_json::Value = serde_json::from_slice(&rejected.stderr).unwrap();
         assert_eq!(error["error"]["code"], "invalid_agent_timeout");
     }
 
-    let started = run_cli_json(
+    let started = run_cli_json_with_env(
         &socket_path,
         &[
             "agent",
@@ -311,12 +345,13 @@ fn agent_start_command_works() {
             "--pane",
             &pane_id,
             "--timeout",
-            "8000",
+            "4000",
             "--",
             "--name",
             "scratch",
             "--no-session",
         ],
+        &[("HERDR_TEST_AGENT_START_SETTLE_MS", "100")],
     );
     assert_eq!(started["result"]["type"], "agent_started");
     assert_eq!(started["result"]["agent"]["name"], "main");
@@ -389,7 +424,7 @@ fn agent_start_command_works() {
     assert_eq!(blocked_prompt.status.code(), Some(1));
     let blocked_prompt: serde_json::Value = serde_json::from_slice(&blocked_prompt.stderr).unwrap();
     assert_eq!(blocked_prompt["error"]["code"], "agent_blocked");
-    thread::sleep(Duration::from_millis(400));
+    thread::sleep(Duration::from_millis(150));
     assert_eq!(fs::read(&captured_prompts).unwrap(), prompts_before_blocked);
 
     let report_agent = |state| {
@@ -426,12 +461,12 @@ fn agent_start_command_works() {
     };
 
     assert!(report_agent("idle"));
-    let stale_idle = prompt_wait("do not transition", "500");
+    let stale_idle = prompt_wait("do not transition", "100");
     assert_eq!(stale_idle.status.code(), Some(1));
     let stale_idle: serde_json::Value = serde_json::from_slice(&stale_idle.stderr).unwrap();
     assert_eq!(stale_idle["error"]["code"], "timeout");
 
-    let stalled = prompt_wait("do not transition", "6000");
+    let stalled = prompt_wait("do not transition", "1000");
     assert_eq!(stalled.status.code(), Some(1));
     let stalled: serde_json::Value = serde_json::from_slice(&stalled.stderr).unwrap();
     assert_eq!(stalled["error"]["code"], "agent_prompt_stalled");
@@ -440,7 +475,7 @@ fn agent_start_command_works() {
         .is_some_and(|message| message.contains("no observed working or blocked state")));
 
     for prompt in ["done churn", "session churn"] {
-        let settled_only = prompt_wait(prompt, "500");
+        let settled_only = prompt_wait(prompt, "250");
         assert_eq!(settled_only.status.code(), Some(1));
         let settled_only: serde_json::Value = serde_json::from_slice(&settled_only.stderr).unwrap();
         assert_eq!(settled_only["error"]["code"], "timeout");
@@ -551,12 +586,22 @@ fn agent_start_timeout_releases_the_name_for_reuse() {
     let fake_pi = bin.join("pi");
     fs::write(
         &fake_pi,
-        "#!/bin/sh\nunset HERDR_AGENT\nexec /bin/sleep 20\n",
+        "#!/bin/sh\nunset HERDR_AGENT\nexec /bin/sleep 5\n",
     )
     .unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let herdr = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&bin));
+    let herdr = spawn_herdr_with_env(
+        &config_home,
+        &runtime_dir,
+        &socket_path,
+        Some(&bin),
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
+    );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     let created = run_cli_json(
         &socket_path,
@@ -592,7 +637,7 @@ fn agent_start_timeout_releases_the_name_for_reuse() {
     .status
     .success());
 
-    let started = run_cli(
+    let started = run_cli_with_env(
         &socket_path,
         &[
             "agent",
@@ -603,8 +648,9 @@ fn agent_start_timeout_releases_the_name_for_reuse() {
             "--pane",
             &pane_id,
             "--timeout",
-            "3100",
+            "250",
         ],
+        &[("HERDR_TEST_AGENT_START_SETTLE_MS", "100")],
     );
     assert_eq!(started.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&started.stderr).unwrap();
@@ -631,14 +677,20 @@ fn agent_start_reports_detected_kind_mismatch_before_released_name() {
     let bin = base.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let fake_pi = bin.join("pi");
-    fs::write(
-        &fake_pi,
-        "#!/bin/sh\nHERDR_AGENT=codex exec /bin/sleep 10\n",
-    )
-    .unwrap();
+    fs::write(&fake_pi, "#!/bin/sh\nHERDR_AGENT=codex exec /bin/sleep 5\n").unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let herdr = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&bin));
+    let herdr = spawn_herdr_with_env(
+        &config_home,
+        &runtime_dir,
+        &socket_path,
+        Some(&bin),
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "100"),
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
+    );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     let created = run_cli_json(
         &socket_path,
@@ -708,10 +760,20 @@ fn agent_start_follows_its_named_terminal_when_the_pane_moves() {
     let bin = base.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let fake_pi = bin.join("pi");
-    fs::write(&fake_pi, "#!/bin/sh\nHERDR_AGENT=pi exec /bin/sleep 10\n").unwrap();
+    fs::write(&fake_pi, "#!/bin/sh\nHERDR_AGENT=pi exec /bin/sleep 5\n").unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let herdr = spawn_herdr_with_path(&config_home, &runtime_dir, &socket_path, Some(&bin));
+    let herdr = spawn_herdr_with_env(
+        &config_home,
+        &runtime_dir,
+        &socket_path,
+        Some(&bin),
+        &[
+            ("HERDR_TEST_AGENT_START_SETTLE_MS", "500"),
+            ("HERDR_TEST_AGENT_STARTUP_GRACE_MS", "150"),
+            ("HERDR_TEST_DETECT_POLL_MS", "50"),
+        ],
+    );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     let created = run_cli_json(
         &socket_path,
@@ -724,7 +786,7 @@ fn agent_start_follows_its_named_terminal_when_the_pane_moves() {
     let start_socket = socket_path.clone();
     let start_pane = first.clone();
     let starter = thread::spawn(move || {
-        run_cli(
+        run_cli_with_env(
             &start_socket,
             &[
                 "agent",
@@ -735,8 +797,9 @@ fn agent_start_follows_its_named_terminal_when_the_pane_moves() {
                 "--pane",
                 &start_pane,
                 "--timeout",
-                "8000",
+                "4000",
             ],
+            &[("HERDR_TEST_AGENT_START_SETTLE_MS", "500")],
         )
     });
     assert!(wait_until(

@@ -579,13 +579,29 @@ mod tests {
         std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()))
     }
 
-    fn run_git(repo: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+    fn git_command(repo: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.stdin(std::process::Stdio::null())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "user.name=Herdr Test",
+                "-c",
+                "user.email=herdr@example.invalid",
+            ])
             .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+            .arg(repo);
+        cmd
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = git_command(repo).args(args).status().unwrap();
         assert!(
             status.success(),
             "git command failed: git -C {} {}",
@@ -598,8 +614,6 @@ mod tests {
         let repo = unique_temp_path(name);
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init", "--quiet"]);
-        run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
-        run_git(&repo, &["config", "user.name", "Herdr Test"]);
         std::fs::write(repo.join("README.md"), "test\n").unwrap();
         run_git(&repo, &["add", "README.md"]);
         run_git(&repo, &["commit", "--quiet", "-m", "initial"]);
@@ -996,9 +1010,7 @@ prunable stale
         run_worktree_command(&add).unwrap();
 
         assert!(checkout.join("README.md").exists());
-        let branch_name = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&checkout)
+        let branch_name = git_command(&checkout)
             .args(["branch", "--show-current"])
             .output()
             .unwrap();

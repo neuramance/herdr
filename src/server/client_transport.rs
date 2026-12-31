@@ -40,6 +40,29 @@ const MIN_CLIENT_ROWS: u16 = 1;
 /// within the 5-second deadline, even with OS timer slack, thread scheduling,
 /// and cleanup overhead.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const _: () = assert!(HANDSHAKE_TIMEOUT.as_secs() < 5);
+
+#[cfg(any(test, debug_assertions))]
+const TEST_HANDSHAKE_TIMEOUT_MS_ENV: &str = "HERDR_TEST_HANDSHAKE_TIMEOUT_MS";
+
+#[cfg(any(test, debug_assertions))]
+fn handshake_timeout_from_env(raw: Option<&str>) -> Duration {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(HANDSHAKE_TIMEOUT)
+}
+
+fn handshake_timeout() -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    {
+        handshake_timeout_from_env(std::env::var(TEST_HANDSHAKE_TIMEOUT_MS_ENV).ok().as_deref())
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        HANDSHAKE_TIMEOUT
+    }
+}
 
 #[cfg(unix)]
 const OBSERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -146,7 +169,7 @@ impl ClientWriter {
         self.render.queue.discard_pending_render();
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn test_paused() -> Self {
         let queue = ClientWriterQueue::new();
         Self {
@@ -155,7 +178,7 @@ impl ClientWriter {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
         let mut state = self.render.queue.lock_state();
         let mut frames = Vec::new();
@@ -820,7 +843,7 @@ pub(crate) fn handle_client_handshake(
 
     set_client_recv_timeout(
         &stream,
-        Some(HANDSHAKE_TIMEOUT),
+        Some(handshake_timeout()),
         "client handshake read timeout unavailable",
         client_id,
     )?;
@@ -1144,21 +1167,29 @@ fn client_read_loop(
     client_read_loop_with_endpoint_controls(stream, client_id, server_event_tx, should_quit, None)
 }
 
+#[cfg(unix)]
+struct BufferedClientStream(LocalStream);
+
+#[cfg(unix)]
+impl io::Read for BufferedClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        crate::platform::ClientStreamReader(&mut self.0).read(buf)
+    }
+}
+
 fn client_read_loop_with_endpoint_controls(
-    mut stream: LocalStream,
+    stream: LocalStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
     endpoint_control_writer: Option<&ClientControlWriter>,
 ) -> io::Result<()> {
+    #[cfg(unix)]
+    let mut reader = io::BufReader::with_capacity(16 * 1024, BufferedClientStream(stream));
+    #[cfg(windows)]
+    let mut reader = io::BufReader::with_capacity(16 * 1024, stream);
     while !should_quit.load(Ordering::Acquire) {
-        #[cfg(unix)]
-        let message = protocol::read_message(
-            &mut crate::platform::ClientStreamReader(&mut stream),
-            MAX_GRAPHICS_FRAME_SIZE,
-        );
-        #[cfg(windows)]
-        let message = protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE);
+        let message = protocol::read_message(&mut reader, MAX_GRAPHICS_FRAME_SIZE);
         let msg: ClientMessage = match message {
             Ok(msg) => msg,
             Err(protocol::FramingError::UnexpectedEof) => {
@@ -1219,11 +1250,13 @@ fn client_read_loop_with_endpoint_controls(
                 {
                     // macOS Unix sockets can block even with per-send MSG_DONTWAIT.
                     // ClientStreamReader preserves blocking reads on the shared socket.
-                    let configured = stream
+                    let configured = reader
+                        .get_mut()
+                        .0
                         .set_send_timeout(Some(OBSERVER_WRITE_TIMEOUT))
-                        .and_then(|()| stream.set_nonblocking(true));
+                        .and_then(|()| reader.get_mut().0.set_nonblocking(true));
                     if let Err(err) = configured {
-                        let _ = crate::platform::shutdown_client_stream(&stream);
+                        let _ = crate::platform::shutdown_client_stream(&reader.get_ref().0);
                         let _ = server_event_tx
                             .blocking_send(ServerEvent::ClientDisconnected { client_id });
                         return Err(err);
@@ -2065,9 +2098,9 @@ mod tests {
         // the write timeout so a loaded runner's scheduler jitter cannot manufacture a
         // stall, while the transfer still outlasts the timeout so the reset is required
         // (otherwise the writer could finish within one timeout window without resetting).
-        const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
-        const DRAIN_INTERVAL: Duration = Duration::from_millis(25);
-        const TOTAL_BYTES: usize = 1024 * 1024;
+        const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+        const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
+        const TOTAL_BYTES: usize = 512 * 1024;
 
         let (mut client, mut server, _path) = local_stream_pair("slow-observer");
         limit_local_stream_buffers(&server);
@@ -2168,34 +2201,19 @@ mod tests {
     }
 
     #[test]
-    fn clamp_terminal_size_zero_zero() {
-        assert_eq!(
-            clamp_terminal_size(0, 0),
-            (MIN_CLIENT_COLS, MIN_CLIENT_ROWS)
-        );
-    }
-
-    #[test]
-    fn clamp_terminal_size_one_one() {
-        assert_eq!(clamp_terminal_size(1, 1), (1, 1));
-    }
-
-    #[test]
-    fn clamp_terminal_size_preserves_narrow_client_size() {
-        assert_eq!(clamp_terminal_size(40, 12), (40, 12));
-    }
-
-    #[test]
-    fn clamp_terminal_size_valid() {
-        assert_eq!(clamp_terminal_size(120, 40), (120, 40));
-    }
-
-    #[test]
-    fn clamp_terminal_size_exact_minimum() {
-        assert_eq!(
-            clamp_terminal_size(MIN_CLIENT_COLS, MIN_CLIENT_ROWS),
-            (MIN_CLIENT_COLS, MIN_CLIENT_ROWS)
-        );
+    fn clamp_terminal_size_enforces_minimum_and_preserves_valid_sizes() {
+        for ((cols, rows), expected) in [
+            ((0, 0), (MIN_CLIENT_COLS, MIN_CLIENT_ROWS)),
+            ((1, 1), (1, 1)),
+            ((40, 12), (40, 12)),
+            ((120, 40), (120, 40)),
+            (
+                (MIN_CLIENT_COLS, MIN_CLIENT_ROWS),
+                (MIN_CLIENT_COLS, MIN_CLIENT_ROWS),
+            ),
+        ] {
+            assert_eq!(clamp_terminal_size(cols, rows), expected);
+        }
     }
 
     #[test]
@@ -2858,15 +2876,23 @@ mod tests {
     }
 
     #[test]
-    fn handshake_timeout_is_within_five_second_deadline() {
-        // The handshake timeout must be short enough that
-        // the connection is guaranteed to close within 5 seconds even with
-        // OS overhead (thread scheduling, timer slack, cleanup).
-        assert!(
-            HANDSHAKE_TIMEOUT < Duration::from_secs(5),
-            "HANDSHAKE_TIMEOUT ({:?}) must be less than 5 seconds to guarantee \
-             connection close within the 5-second deadline",
-            HANDSHAKE_TIMEOUT
+    fn handshake_timeout_defaults_and_parses_override() {
+        assert_eq!(handshake_timeout_from_env(None), Duration::from_secs(4));
+        assert_eq!(handshake_timeout_from_env(Some("")), Duration::from_secs(4));
+        assert_eq!(
+            handshake_timeout_from_env(Some("0")),
+            Duration::from_secs(4)
         );
+        assert_eq!(
+            handshake_timeout_from_env(Some("abc")),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            handshake_timeout_from_env(Some("250")),
+            Duration::from_millis(250)
+        );
+        if std::env::var_os(TEST_HANDSHAKE_TIMEOUT_MS_ENV).is_none() {
+            assert_eq!(handshake_timeout(), Duration::from_secs(4));
+        }
     }
 }

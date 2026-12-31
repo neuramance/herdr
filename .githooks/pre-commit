@@ -17,5 +17,5 @@ if ! git diff --cached --quiet -- skills/herdr/SKILL.md; then
     fi
 fi
 
-echo "pre-commit: running just lint"
-just lint
+echo "pre-commit: running cargo fmt --check && cargo clippy"
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings

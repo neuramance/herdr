@@ -40,8 +40,23 @@ impl App {
         if !self.policy.persist_plugin_registry {
             return Ok(());
         }
+        if self
+            .plugin_registry_cache
+            .as_ref()
+            .is_some_and(crate::persist::plugin_registry::registry_cache_stamp_is_current)
+        {
+            return Ok(());
+        }
+        let pending_registry = crate::persist::plugin_registry::begin_registry_cache_stamp();
         let entries = crate::plugin_installations::load(&mut self.plugin_installation_leases)?;
+        let pending_manifests = crate::persist::plugin_registry::capture_manifest_file_stamps(
+            entries.iter().map(|entry| entry.manifest_path.as_str()),
+        );
         self.replace_installed_plugins(entries);
+        self.plugin_registry_cache = crate::persist::plugin_registry::finish_registry_cache_stamp(
+            pending_registry,
+            pending_manifests,
+        );
         Ok(())
     }
 
@@ -61,6 +76,7 @@ impl App {
             *entries = registry.into_values().collect();
             result
         })?;
+        self.plugin_registry_cache = None;
         self.refresh_installed_plugins()?;
         Ok(result)
     }
@@ -1812,7 +1828,11 @@ command = ["cmd.exe", "/d", "/c", "slot.cmd", "default"]
             let root = std::path::PathBuf::from(root);
             let executable = std::env::current_exe().unwrap();
             let replacement = root.join("replacement");
-            std::fs::copy(&executable, &replacement).unwrap();
+            if std::fs::hard_link(&executable, &replacement).is_ok() {
+                std::fs::remove_file(&executable).unwrap();
+            } else {
+                std::fs::copy(&executable, &replacement).unwrap();
+            }
             std::fs::rename(&replacement, &executable).unwrap();
             assert!(!std::env::current_exe().unwrap().exists());
 
@@ -1891,7 +1911,10 @@ command = ["sh", "-c", '"$HERDR_BIN_PATH" --list >/dev/null; printf "%s\n" "$?" 
         ));
         std::fs::create_dir_all(&root).unwrap();
         let executable = root.join("herdr test");
-        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let current = std::env::current_exe().unwrap();
+        std::fs::hard_link(&current, &executable)
+            .or_else(|_| std::fs::copy(&current, &executable).map(|_| ()))
+            .unwrap();
         let result = std::process::Command::new(&executable)
             .args([
                 "--exact",

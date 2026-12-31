@@ -5,7 +5,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_millis(300);
+const TIMEOUT: Duration = Duration::from_millis(80);
 
 #[test]
 fn bridge_child() {
@@ -72,7 +72,7 @@ impl Bridge {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_millis(100)))
+            .set_write_timeout(Some(Duration::from_millis(50)))
             .unwrap();
         Self {
             child,
@@ -88,7 +88,7 @@ impl Bridge {
                 return status;
             }
             assert!(Instant::now() < deadline, "bridge did not exit");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -152,7 +152,7 @@ fn bridge_preserves_one_way_progress_and_drains_after_stdin_eof() {
             } else {
                 bridge.stream.write_all(b"output").unwrap();
             }
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(15));
             assert!(bridge.child.try_wait().unwrap().is_none());
         }
         assert!(bridge.finish().contains("final-output-after-stdin-eof"));

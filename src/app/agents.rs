@@ -7,7 +7,19 @@ use crate::api::schema::AgentStartParams;
 
 const DEFAULT_AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_AGENT_START_TIMEOUT: Duration = Duration::from_secs(300);
-pub(crate) const AGENT_START_SETTLE_DELAY: Duration = Duration::from_secs(3);
+const AGENT_START_SETTLE_DELAY: Duration = Duration::from_secs(3);
+
+pub(crate) fn agent_start_settle_delay() -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_AGENT_START_SETTLE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    AGENT_START_SETTLE_DELAY
+}
 const INVALID_AGENT_TIMEOUT_MESSAGE: &str =
     "agent start timeout must be greater than 3000ms and at most 300000ms";
 const INVALID_AGENT_NAME_MESSAGE: &str = "agent name must start with a lowercase letter and contain only lowercase letters, digits, '-' or '_' (1-32 characters)";
@@ -204,7 +216,8 @@ impl App {
                 .timeout_ms
                 .unwrap_or(DEFAULT_AGENT_START_TIMEOUT.as_millis() as u64),
         );
-        if timeout <= AGENT_START_SETTLE_DELAY || timeout > MAX_AGENT_START_TIMEOUT {
+        let settle_delay = agent_start_settle_delay();
+        if timeout <= settle_delay || timeout > MAX_AGENT_START_TIMEOUT {
             return Err(AgentStartError::InvalidTimeout);
         }
 
@@ -218,7 +231,7 @@ impl App {
             .terminals
             .get_mut(&terminal_id)
             .ok_or_else(|| AgentStartError::TargetUnavailable(params.pane_id.clone()))?;
-        terminal.begin_managed_agent(name.clone(), kind, now, AGENT_START_SETTLE_DELAY, timeout);
+        terminal.begin_managed_agent(name.clone(), kind, now, settle_delay, timeout);
         if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
             terminal.clear_agent_name();
             return Err(AgentStartError::InputFailed(err.to_string()));
@@ -367,6 +380,45 @@ impl App {
         }
     }
 
+    pub(super) fn agent_info_from_pane(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        pane: &crate::api::schema::PaneInfo,
+    ) -> Option<crate::api::schema::AgentInfo> {
+        let ws = self.state.workspaces.get(ws_idx)?;
+        let pane_state = ws.pane_state(pane_id)?;
+        let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
+        if !terminal.is_agent_terminal() {
+            return None;
+        }
+        Some(crate::api::schema::AgentInfo {
+            terminal_id: pane.terminal_id.clone(),
+            name: terminal.agent_name.clone(),
+            agent: pane.agent.clone(),
+            title: pane.title.clone(),
+            terminal_title: pane.terminal_title.clone(),
+            terminal_title_stripped: pane.terminal_title_stripped.clone(),
+            display_agent: pane.display_agent.clone(),
+            agent_status: pane.agent_status,
+            screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
+            state_labels: pane.state_labels.clone(),
+            tokens: pane.tokens.clone(),
+            agent_session: pane.agent_session.clone(),
+            workspace_id: pane.workspace_id.clone(),
+            tab_id: pane.tab_id.clone(),
+            pane_id: pane.pane_id.clone(),
+            focused: pane.focused,
+            launch_pending: terminal.managed_agent_launch_pending(),
+            interactive_ready: terminal.managed_agent_interactive_ready(),
+            state_change_seq: terminal.last_agent_state_change_seq.unwrap_or(0),
+            completion_seq: terminal.last_agent_completion_seq,
+            cwd: pane.cwd.clone(),
+            foreground_cwd: pane.foreground_cwd.clone(),
+            revision: pane.revision,
+        })
+    }
+
     pub(super) fn agent_info(
         &self,
         ws_idx: usize,
@@ -379,31 +431,7 @@ impl App {
             return None;
         }
         let pane = self.pane_metadata(ws_idx, pane_id)?;
-        Some(crate::api::schema::AgentInfo {
-            terminal_id: pane.terminal_id,
-            name: terminal.agent_name.clone(),
-            agent: pane.agent,
-            title: pane.title,
-            terminal_title: pane.terminal_title,
-            terminal_title_stripped: pane.terminal_title_stripped,
-            display_agent: pane.display_agent,
-            agent_status: pane.agent_status,
-            screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
-            state_labels: pane.state_labels,
-            tokens: pane.tokens,
-            agent_session: pane.agent_session,
-            workspace_id: pane.workspace_id,
-            tab_id: pane.tab_id,
-            pane_id: pane.pane_id,
-            focused: pane.focused,
-            launch_pending: terminal.managed_agent_launch_pending(),
-            interactive_ready: terminal.managed_agent_interactive_ready(),
-            state_change_seq: terminal.last_agent_state_change_seq.unwrap_or(0),
-            completion_seq: terminal.last_agent_completion_seq,
-            cwd: pane.cwd,
-            foreground_cwd: pane.foreground_cwd,
-            revision: pane.revision,
-        })
+        self.agent_info_from_pane(ws_idx, pane_id, &pane)
     }
 
     fn agent_name_conflicts(
@@ -478,7 +506,13 @@ pub(super) enum AgentRenameError {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_agent_name;
+    use super::{valid_agent_name, AGENT_START_SETTLE_DELAY};
+    use std::time::Duration;
+
+    #[test]
+    fn agent_start_settle_delay_default_is_three_seconds() {
+        assert_eq!(AGENT_START_SETTLE_DELAY, Duration::from_secs(3));
+    }
 
     #[test]
     fn agent_names_use_a_small_cli_safe_grammar() {

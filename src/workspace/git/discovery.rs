@@ -328,6 +328,139 @@ pub(super) fn git_repo_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PackedRefsStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn packed_refs_stamp_from_meta(meta: &std::fs::Metadata) -> PackedRefsStamp {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    PackedRefsStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    }
+}
+
+fn packed_refs_stamp(path: &Path) -> Option<PackedRefsStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(packed_refs_stamp_from_meta(&meta))
+}
+
+struct PackedRefsCacheEntry {
+    stamp: PackedRefsStamp,
+    captured_at: std::time::SystemTime,
+    refs: std::collections::HashMap<String, String>,
+}
+
+fn packed_refs_stamp_is_racy(stamp: PackedRefsStamp, captured_at: std::time::SystemTime) -> bool {
+    const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    let Some(modified) = stamp.modified else {
+        return true;
+    };
+    captured_at
+        .duration_since(modified)
+        .map(|age| age < RACY_WINDOW)
+        .unwrap_or(true)
+}
+
+fn scan_packed_ref_oid(packed_refs: &str, full_ref: &str) -> Option<String> {
+    for line in packed_refs.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let oid = parts.next()?;
+        let name = parts.next()?;
+        if name == full_ref {
+            return Some(oid.to_string());
+        }
+    }
+    None
+}
+
+fn read_packed_ref_oid(common_dir: &Path, full_ref: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::sync::{Mutex, OnceLock};
+
+    type PackedRefsCache = HashMap<PathBuf, PackedRefsCacheEntry>;
+
+    const MAX_CACHED_REPOS: usize = 64;
+    const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+    let path = common_dir.join("packed-refs");
+    let stat = packed_refs_stamp(&path)?;
+
+    static CACHE: OnceLock<Mutex<PackedRefsCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if stat.len <= MAX_CACHED_FILE_BYTES {
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(&path) {
+                if entry.stamp == stat && !packed_refs_stamp_is_racy(entry.stamp, entry.captured_at)
+                {
+                    return entry.refs.get(full_ref).cloned();
+                }
+            }
+        }
+    }
+
+    let captured_at = std::time::SystemTime::now();
+    let mut file = std::fs::File::open(&path).ok()?;
+    let open_stamp = packed_refs_stamp_from_meta(&file.metadata().ok()?);
+    let mut packed_refs = String::new();
+    file.read_to_string(&mut packed_refs).ok()?;
+    if open_stamp.len > MAX_CACHED_FILE_BYTES {
+        return scan_packed_ref_oid(&packed_refs, full_ref);
+    }
+
+    let mut parsed = HashMap::new();
+    for line in packed_refs.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(oid) = parts.next() else {
+            break;
+        };
+        let Some(name) = parts.next() else {
+            break;
+        };
+        parsed
+            .entry(name.to_string())
+            .or_insert_with(|| oid.to_string());
+    }
+    let result = parsed.get(full_ref).cloned();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_REPOS && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(
+            path,
+            PackedRefsCacheEntry {
+                stamp: open_stamp,
+                captured_at,
+                refs: parsed,
+            },
+        );
+    }
+    result
+}
+
 pub(super) fn read_ref_oid(common_dir: &Path, full_ref: &str) -> Option<String> {
     let loose_ref = common_dir.join(full_ref);
     match read_git_ref_file_state(&loose_ref) {
@@ -348,20 +481,7 @@ pub(super) fn read_ref_oid(common_dir: &Path, full_ref: &str) -> Option<String> 
         RefFileRead::Absent => {}
     }
 
-    let packed_refs = std::fs::read_to_string(common_dir.join("packed-refs")).ok()?;
-    for line in packed_refs.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let oid = parts.next()?;
-        let name = parts.next()?;
-        if name == full_ref {
-            return Some(oid.to_string());
-        }
-    }
-    None
+    read_packed_ref_oid(common_dir, full_ref)
 }
 
 #[cfg(test)]
@@ -370,7 +490,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::workspace::git::test_support::run_git;
+    use crate::workspace::git::test_support::{git_command, run_git};
 
     fn temp_test_dir(name: &str) -> PathBuf {
         let unique = format!(
@@ -618,9 +738,8 @@ mod tests {
     #[test]
     fn git_branch_reads_symbolic_head_from_reftable_repo() {
         let root = temp_test_dir("reftable-branch");
-        let root_arg = root.to_string_lossy().to_string();
-        let output = std::process::Command::new("git")
-            .args(["init", "--ref-format=reftable", "-b", "main", &root_arg])
+        let output = git_command(&root)
+            .args(["init", "--ref-format=reftable", "-b", "main"])
             .output()
             .unwrap();
         if !output.status.success() {
@@ -713,8 +832,6 @@ mod tests {
         std::fs::create_dir_all(&seed).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&seed, &["init", "--quiet"]);
-        run_git(&seed, &["config", "user.email", "herdr@example.invalid"]);
-        run_git(&seed, &["config", "user.name", "Herdr Test"]);
         run_git(
             &seed,
             &["commit", "--quiet", "--allow-empty", "-m", "initial"],
@@ -803,9 +920,8 @@ mod tests {
     #[test]
     fn git_rev_parse_verify_reads_reftable_refs() {
         let root = temp_test_dir("reftable-ref-oid");
-        let root_arg = root.to_string_lossy().to_string();
-        let output = std::process::Command::new("git")
-            .args(["init", "--ref-format=reftable", "-b", "main", &root_arg])
+        let output = git_command(&root)
+            .args(["init", "--ref-format=reftable", "-b", "main"])
             .output()
             .unwrap();
         if !output.status.success() {
@@ -813,8 +929,6 @@ mod tests {
             return;
         }
 
-        run_git(&root, &["config", "user.email", "herdr@example.invalid"]);
-        run_git(&root, &["config", "user.name", "Herdr Test"]);
         run_git(&root, &["commit", "--allow-empty", "-m", "initial"]);
 
         let head_oid = git_rev_parse_verify(&root, "HEAD").unwrap();

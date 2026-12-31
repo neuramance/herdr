@@ -16,25 +16,69 @@ impl KittyKeyboardTracker {
     }
 
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
-        let combined;
-        let bytes = if self.pending.is_empty() {
-            bytes
-        } else {
-            combined = self
-                .pending
-                .iter()
-                .copied()
-                .chain(bytes.iter().copied())
-                .collect::<Vec<_>>();
+        if bytes.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        if !self.pending.is_empty() {
+            let need = 64usize.saturating_sub(self.pending.len()).min(bytes.len());
+            let mut scratch = [0u8; 64];
+            let pending_len = self.pending.len();
+            scratch[..pending_len].copy_from_slice(&self.pending);
+            scratch[pending_len..pending_len + need].copy_from_slice(&bytes[..need]);
+            let total = pending_len + need;
             self.pending.clear();
-            &combined
-        };
+            let consumed = self.observe_one_pending(&scratch[..total]);
+            if consumed == 0 {
+                if total < 64 {
+                    self.pending.extend_from_slice(&scratch[..total]);
+                    return;
+                }
+                start = need;
+            } else {
+                start = consumed.saturating_sub(pending_len);
+            }
+        }
+        self.observe_slice(&bytes[start..]);
+    }
+
+    fn observe_one_pending(&mut self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() || bytes[0] != 0x1b {
+            return 1;
+        }
+        if bytes.len() < 2 {
+            return 0;
+        }
+        if bytes[1] == b'c' {
+            self.stack.clear();
+            self.flags = 0;
+            self.modify_other_keys_level = 0;
+            return 2;
+        }
+        if bytes[1] != b'[' {
+            return 1;
+        }
+        let mut end = 2;
+        while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) && bytes[end] != 0x1b {
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return 0;
+        }
+        if bytes[end] == 0x1b {
+            return end;
+        }
+        self.dispatch_csi(&bytes[2..end], bytes[end]);
+        end + 1
+    }
+
+    fn observe_slice(&mut self, bytes: &[u8]) {
         let mut index = 0;
         while index < bytes.len() {
-            if bytes[index] != 0x1b {
-                index += 1;
-                continue;
-            }
+            let Some(rel) = bytes[index..].iter().position(|&b| b == 0x1b) else {
+                break;
+            };
+            index += rel;
             if index + 1 >= bytes.len() {
                 self.store_pending(&bytes[index..]);
                 break;
@@ -50,28 +94,34 @@ impl KittyKeyboardTracker {
             }
 
             let mut end = index + 2;
-            while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+            while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) && bytes[end] != 0x1b {
                 end += 1;
             }
             if end >= bytes.len() {
                 self.store_pending(&bytes[index..]);
                 break;
             }
-
-            match bytes[end] {
-                b'u' => self.observe_csi_u(&bytes[index + 2..end]),
-                b'm' => self.observe_modify_other_keys(&bytes[index + 2..end]),
-                b'n' if bytes[index + 2..end]
-                    .strip_prefix(b">")
-                    .is_some_and(|params| {
-                        !params.contains(&b';') && parse_kitty_keyboard_flags(params) == 4
-                    }) =>
-                {
-                    self.modify_other_keys_level = 0;
-                }
-                _ => {}
+            if bytes[end] == 0x1b {
+                index = end;
+                continue;
             }
+
+            self.dispatch_csi(&bytes[index + 2..end], bytes[end]);
             index = end + 1;
+        }
+    }
+
+    fn dispatch_csi(&mut self, params: &[u8], final_byte: u8) {
+        match final_byte {
+            b'u' => self.observe_csi_u(params),
+            b'm' => self.observe_modify_other_keys(params),
+            b'n' if params.strip_prefix(b">").is_some_and(|params| {
+                !params.contains(&b';') && parse_kitty_keyboard_flags(params) == 4
+            }) =>
+            {
+                self.modify_other_keys_level = 0;
+            }
+            _ => {}
         }
     }
 
@@ -103,7 +153,7 @@ impl KittyKeyboardTracker {
 
     fn store_pending(&mut self, bytes: &[u8]) {
         self.pending.clear();
-        if bytes.len() <= 64 {
+        if bytes.len() < 64 {
             self.pending.extend_from_slice(bytes);
         }
     }
@@ -236,5 +286,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_malformed_csi_does_not_swallow_embedded_escape() {
+        let mut tracker = KittyKeyboardTracker::default();
+        let mut partial = Vec::from(&b"\x1b["[..]);
+        partial.resize(50, b'0');
+        tracker.observe(&partial);
+        tracker.observe(b"1234567890\x1b[>1u");
+        assert_eq!(tracker.flags, 1);
+
+        let mut boundary = Vec::from(&b"\x1b[>"[..]);
+        boundary.resize(63, b'0');
+        tracker.observe(&boundary);
+        tracker.observe(b"1u\x1b[>2u");
+        assert_eq!(tracker.flags, 2);
     }
 }

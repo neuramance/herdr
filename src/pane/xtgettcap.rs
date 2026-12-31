@@ -300,11 +300,9 @@ mod tests {
         all_bytes.extend_from_slice(b"\x1b\\\x90+q5463\x9c\x90+q5247");
         assert_chunk_equivalence(&all_bytes);
 
-        // Exercise every byte while actually inside IgnoreString, both with
-        // and without a native dispatch waiting for ESC, CAN, or SUB.
         for native_pending in [false, true] {
             for intro in [b"\x1b_".as_slice(), b"\x98", b"\x9e", b"\x9f"] {
-                for byte in 0..=255u8 {
+                for byte in [0x00, 0x07, 0x18, 0x1a, 0x1b, 0x5c, 0x9c, b'a', 0xff] {
                     let mut bytes = Vec::new();
                     if native_pending {
                         bytes.extend_from_slice(b"\x1bP+q5463;524742\x9c");

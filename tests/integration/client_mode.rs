@@ -1,22 +1,18 @@
 //! Integration tests for thin client mode.
 
-#![cfg(unix)]
-
-pub mod support;
-#[path = "support/terminal_screen.rs"]
+use crate::support;
+#[path = "../support/terminal_screen.rs"]
 mod terminal_screen;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde_json::Value;
-use support::{
+use crate::support::{
     cleanup_test_base, client_shell_handshake, read_server_message, register_runtime_dir,
     register_spawned_herdr_pid, unregister_spawned_herdr_pid, wait_for_client_shell_bootstrap,
     wait_for_message_variant, wait_for_message_variants, wait_for_socket, wait_until,
@@ -24,14 +20,18 @@ use support::{
     SERVER_MESSAGE_PANE_SURFACE_PATCH, SERVER_MESSAGE_SEMANTIC_NOTIFICATION,
     SERVER_MESSAGE_SERVER_SHUTDOWN,
 };
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde_json::Value;
 
 fn unique_test_dir() -> PathBuf {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PathBuf::from(format!(
-        "/tmp/herdr-client-test-{}-{nanos}",
+        "/tmp/herdr-client-test-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
@@ -73,13 +73,6 @@ impl Drop for SpawnedHerdr {
 fn cleanup_spawned_herdr(spawned: SpawnedHerdr, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
-}
-
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn spawn_client_process(
@@ -260,7 +253,6 @@ fn app_dir_name() -> &'static str {
 
 #[test]
 fn client_connects_and_receives_pane_surface() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -284,7 +276,6 @@ fn client_connects_and_receives_pane_surface() {
 
 #[test]
 fn direct_attach_initial_mouse_capture_follows_config() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -406,7 +397,6 @@ fn direct_attach_initial_mouse_capture_follows_config() {
 
 #[test]
 fn client_sees_headless_startup_config_diagnostic() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -483,7 +473,6 @@ fn client_sees_headless_startup_config_diagnostic() {
 fn server_unreachable_shows_clear_error() {
     // when server is unreachable, the client exits quickly
     // with an actionable connection-failed message.
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -535,7 +524,6 @@ fn server_unreachable_shows_clear_error() {
 fn server_crash_after_attach_causes_lost_connection_error() {
     // attach a real thin client connection, kill server unexpectedly,
     // assert clean non-zero client exit plus lost-connection signal.
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -647,8 +635,32 @@ fn server_crash_after_attach_causes_lost_connection_error() {
 
     // Ensure server is gone.
     let _ = spawned.child.wait();
+    drop(thin_client);
+    drop(spawned);
 
-    cleanup_test_base(&base);
+    let server2 = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_socket(&client_socket, Duration::from_secs(10));
+
+    let mut reconnect_client =
+        UnixStream::connect(&client_socket).expect("new client should connect after restart");
+    let (version, error) = client_shell_handshake(&mut reconnect_client, CURRENT_PROTOCOL, 80, 24)
+        .expect("shell handshake");
+    assert_eq!(version, CURRENT_PROTOCOL);
+    assert!(
+        error.is_none(),
+        "shell handshake after restart failed: {error:?}"
+    );
+    wait_for_client_shell_bootstrap(&mut reconnect_client, Duration::from_secs(5))
+        .expect("new client should receive frame after restart");
+
+    let ping = ping_socket(&api_socket);
+    assert!(
+        ping.contains("pong"),
+        "restarted server should respond over API: {ping}"
+    );
+
+    cleanup_spawned_herdr(server2, base);
 }
 
 /// Any of the mouse-disable modes emitted by `clear_host_mouse_reporting` on
@@ -719,7 +731,6 @@ fn read_output(output: &SharedOutput) -> String {
 
 #[test]
 fn sigwinch_refreshes_host_palette_without_resizing() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -907,7 +918,6 @@ fn attach_thin_client_with_config(
 fn federated_launch_opens_local_directly_while_saved_ssh_is_unavailable() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = test_lock();
     for select_remote in [false, true] {
         let base = unique_test_dir();
         let config_home = base.join("config");
@@ -1019,7 +1029,6 @@ const REMOTE_INPUT_TIMEOUT: Duration = Duration::from_secs(20);
 fn federated_client_starts_without_local_and_survives_its_restart() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1086,7 +1095,7 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
         &runtime_dir,
         &api_socket,
         &["client"],
-        &[("PATH", &path)],
+        &[("PATH", &path), ("HERDR_TEST_RECONNECT_BASE_MS", "25")],
     );
     let output = spawn_pty_drain(client._master.as_ref().unwrap().try_clone_reader().unwrap());
     let screen_text = || {
@@ -1312,7 +1321,6 @@ fn federated_client_starts_without_local_and_survives_its_restart() {
 
 #[test]
 fn client_shell_detaches_restores_and_freshly_reattaches_to_current_state() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1487,7 +1495,6 @@ fn send_pane_shell_command(socket_path: &PathBuf, pane_id: &str, command: &str) 
 
 #[test]
 fn configured_window_title_tracks_all_tokens_and_focused_osc_only() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1633,7 +1640,6 @@ fn drain_until_client_exits(
 /// appear in normal attach output, so only bytes emitted after the trigger
 /// (past the watermark) count.
 fn assert_client_restores_terminal(trigger: impl FnOnce(&mut SpawnedHerdr, &mut SpawnedHerdr)) {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1726,7 +1732,6 @@ fn read_until_client_attaches(client: &SpawnedHerdr) -> String {
 
 #[test]
 fn client_exits_cleanly_when_terminal_and_transport_hang_up() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1785,7 +1790,6 @@ fn client_exits_cleanly_when_terminal_and_transport_hang_up() {
 
 #[test]
 fn client_exits_cleanly_when_terminal_hangs_up() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1832,7 +1836,6 @@ fn client_exits_cleanly_when_terminal_hangs_up() {
 
 #[test]
 fn client_receives_pane_surface_after_pane_output() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1898,7 +1901,6 @@ fn client_receives_pane_surface_after_pane_output() {
 
 #[test]
 fn unavailable_restored_pane_keeps_saved_cwd_in_server() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2016,7 +2018,6 @@ fn unavailable_restored_pane_keeps_saved_cwd_in_server() {
 fn graceful_shutdown_sends_server_shutdown_to_client() {
     // Issue 2 fix: SIGINT triggers initiate_shutdown → ServerShutdown
     // broadcast to all clients before the server exits.
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2073,7 +2074,6 @@ fn client_receives_notify_on_agent_state_change() {
     // Notification events (sound/toast) are forwarded as
     // ServerMessage::Notify to connected clients when an agent state change
     // is triggered via the API (pane.report_agent).
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");

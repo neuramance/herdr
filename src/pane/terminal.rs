@@ -203,6 +203,7 @@ pub(crate) struct GhosttyPaneTerminal {
     pub(super) detection_text_reads: std::sync::atomic::AtomicUsize,
     key_encoder: Mutex<crate::ghostty::KeyEncoder>,
     key_encoder_dirty: std::sync::atomic::AtomicBool,
+    agent_osc_seq: std::sync::atomic::AtomicU64,
     pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
 }
 
@@ -666,6 +667,10 @@ impl PaneTerminal {
 
     pub fn agent_osc_progress(&self) -> String {
         self.ghostty.agent_osc_progress()
+    }
+
+    pub fn agent_osc_seq(&self) -> u64 {
+        self.ghostty.agent_osc_seq()
     }
 
     /// Clears retained OSC title/progress evidence on foreground agent change.
@@ -1253,6 +1258,7 @@ impl GhosttyPaneTerminal {
             }),
             key_encoder: Mutex::new(key_encoder),
             key_encoder_dirty: std::sync::atomic::AtomicBool::new(false),
+            agent_osc_seq: std::sync::atomic::AtomicU64::new(0),
             pending_pty_responses,
         })
     }
@@ -1389,11 +1395,20 @@ impl GhosttyPaneTerminal {
             .unwrap_or_default()
     }
 
+    pub fn agent_osc_seq(&self) -> u64 {
+        self.agent_osc_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Clears retained OSC title/progress evidence when the pane's foreground
     /// agent changes, so a new agent process starts from a blank OSC slate.
     pub fn clear_agent_osc_state(&self) {
         if let Ok(mut core) = self.core.lock() {
             core.agent_osc_state.clear_retained();
+            self.agent_osc_seq.store(
+                core.agent_osc_state.detection_seq(),
+                std::sync::atomic::Ordering::Release,
+            );
         }
     }
 
@@ -1451,6 +1466,15 @@ impl GhosttyPaneTerminal {
         }
         let terminal_title_changed = (has_esc_or_c1 || !core.agent_osc_state.is_idle())
             && core.agent_osc_state.observe(bytes);
+        let osc_seq = core.agent_osc_state.detection_seq();
+        if self
+            .agent_osc_seq
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != osc_seq
+        {
+            self.agent_osc_seq
+                .store(osc_seq, std::sync::atomic::Ordering::Release);
+        }
 
         if has_esc_or_c1 || !core.kitty_keyboard.is_idle() {
             core.kitty_keyboard.observe(bytes);
@@ -1763,14 +1787,18 @@ impl GhosttyPaneTerminal {
                         .saturating_sub(scrollbar.offset + scrollbar.len)
                 })
                 .unwrap_or(0);
-            let bottom_before_resize = ghostty_detection_text(&mut core)
-                .map(|text| !text.trim().is_empty())
-                .unwrap_or(false);
+            let dims_changed =
+                core.terminal.rows().ok() != Some(rows) || core.terminal.cols().ok() != Some(cols);
+            let bottom_before_resize = dims_changed
+                && core
+                    .terminal
+                    .active_screen_has_non_whitespace()
+                    .unwrap_or(false);
             let resize_recovery_probe_lines = usize::from(rows)
                 .saturating_mul(8)
                 .max(DEFAULT_DETECTION_ROWS);
-            let replay_ansi = if core.terminal.active_screen().ok()
-                == Some(crate::ghostty::ActiveScreen::Primary)
+            let replay_ansi = if dims_changed
+                && core.terminal.active_screen().ok() == Some(crate::ghostty::ActiveScreen::Primary)
                 && bottom_before_resize
             {
                 ghostty_recent_ansi(&mut core, resize_recovery_probe_lines, true)
@@ -1798,9 +1826,11 @@ impl GhosttyPaneTerminal {
             }
             let terminal_responses = self.drain_pending_pty_responses();
 
-            let bottom_is_blank = ghostty_detection_text(&mut core)
-                .map(|text| text.trim().is_empty())
-                .unwrap_or(false);
+            let bottom_is_blank = replay_ansi.is_some()
+                && !core
+                    .terminal
+                    .active_screen_has_non_whitespace()
+                    .unwrap_or(true);
             if bottom_is_blank {
                 if let Some(ansi) = replay_ansi.as_deref() {
                     core.terminal.scroll_viewport_bottom();
@@ -3679,10 +3709,6 @@ fn ghostty_visible_ansi(core: &GhosttyPaneCore) -> Result<String, crate::ghostty
     )
 }
 
-fn ghostty_detection_text(core: &mut GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
-    ghostty_detection_text_for_cache(core).map(|(text, _)| text)
-}
-
 fn ghostty_detection_text_for_cache(
     core: &mut GhosttyPaneCore,
 ) -> Result<(String, bool), crate::ghostty::Error> {
@@ -4477,7 +4503,18 @@ fn recent_text_from_rows(rows: &[String], lines: usize) -> String {
 }
 
 fn contains_kitty_graphics_sequence(bytes: &[u8]) -> bool {
-    bytes.windows(3).any(|window| window == b"\x1b_G")
+    let mut pos = 0;
+    while pos + 2 < bytes.len() {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == 0x1b) else {
+            return false;
+        };
+        let idx = pos + rel;
+        if idx + 2 < bytes.len() && bytes[idx + 1] == b'_' && bytes[idx + 2] == b'G' {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
 }
 
 fn should_probe_host_terminal_theme_restore(core: &GhosttyPaneCore) -> bool {

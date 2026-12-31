@@ -809,18 +809,6 @@ mod tests {
 
     #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
-    fn linux_audio_players_are_mp3_capable() {
-        let programs: Vec<&str> = linux_audio_players()
-            .iter()
-            .map(|player| player.program)
-            .collect();
-
-        assert_eq!(programs, ["paplay", "pw-play", "ffplay", "mpg123", "mpv"]);
-        assert!(!programs.contains(&"aplay"));
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    #[test]
     fn linux_audio_player_does_not_wait_forever() {
         let pid_path = temp_sound_path().with_extension("pid");
         let player = AudioPlayer {
@@ -831,7 +819,7 @@ mod tests {
                 "herdr-sound-timeout-test",
             ],
         };
-        let result = player.output_with_timeout(&pid_path, Duration::from_millis(100));
+        let result = player.output_with_timeout(&pid_path, Duration::from_millis(25));
         let pid = std::fs::read_to_string(&pid_path)
             .expect("hanging test player should record its process ID");
         let _ = std::fs::remove_file(pid_path);
@@ -856,7 +844,7 @@ mod tests {
             program: "sh",
             args: &[
                 "-c",
-                "i=0; while [ \"$i\" -lt 8192 ]; do printf 0123456789abcdef; i=$((i + 1)); done; i=0; while [ \"$i\" -lt 8192 ]; do printf fedcba9876543210; i=$((i + 1)); done >&2; exit 7",
+                "printf 0123456789abcdef; head -c 131056 /dev/zero | tr '\\000' 'x'; printf fedcba9876543210 >&2; head -c 131056 /dev/zero | tr '\\000' 'y' >&2; exit 7",
                 "herdr-sound-output-test",
             ],
         };

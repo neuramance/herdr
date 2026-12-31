@@ -1,6 +1,11 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+#[test]
+fn clipboard_production_timeout_is_five_seconds() {
+    assert_eq!(clipboard::TIMEOUT, Duration::from_secs(5));
+}
+
 fn hung_helper(case: &str) {
     let marker = std::env::temp_dir().join(format!(
         "herdr-clipboard-hang-{}-{case}",
@@ -10,7 +15,7 @@ fn hung_helper(case: &str) {
     let (cancel, watchdog) = std::sync::mpsc::channel();
     let watchdog_marker = marker.clone();
     let watchdog = std::thread::spawn(move || {
-        if watchdog.recv_timeout(Duration::from_secs(8)).is_err() {
+        if watchdog.recv_timeout(Duration::from_secs(2)).is_err() {
             if let Ok(pid) = std::fs::read_to_string(&watchdog_marker) {
                 if let Ok(pid) = pid.trim().parse::<i32>() {
                     unsafe {
@@ -24,15 +29,16 @@ fn hung_helper(case: &str) {
     let mut command = Command::new("sh");
     command.args(["-c", &script]);
     let failed = if case == "exec sleep 30" {
-        clipboard::run(
+        clipboard::run_with_timeout(
             command,
             Some(&vec![b'x'; 1024 * 1024]),
             0,
-            Instant::now() + clipboard::TIMEOUT,
+            clipboard::TEST_TIMEOUT,
         )
         .is_err()
     } else {
-        read_clipboard_image_with_spawned_command_max(command, 16).is_none()
+        read_clipboard_image_with_spawned_command_timeout(command, 16, clipboard::TEST_TIMEOUT)
+            .is_none()
     };
     let elapsed = started.elapsed();
     let pid: u32 = std::fs::read_to_string(&marker)
@@ -46,7 +52,7 @@ fn hung_helper(case: &str) {
     let _ = std::fs::remove_file(marker);
     assert!(failed, "hung helper must fail");
     assert!(
-        elapsed < Duration::from_secs(7),
+        elapsed < Duration::from_secs(2),
         "clipboard deadline exceeded: {elapsed:?}"
     );
     assert!(!survived, "helper must be killed and reaped before return");
@@ -70,7 +76,7 @@ fn clipboard_hung_exit_after_stdout_closes_is_bounded() {
 #[test]
 fn clipboard_slow_success_is_not_a_startup_failure() {
     let mut command = Command::new("sh");
-    command.args(["-c", "sleep 0.3; printf image"]);
+    command.args(["-c", "sleep 0.05; printf image"]);
     assert_eq!(
         read_clipboard_image_with_spawned_command_max(command, 16),
         Some(b"image".to_vec())

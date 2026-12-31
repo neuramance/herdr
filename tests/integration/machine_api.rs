@@ -1,5 +1,3 @@
-#![cfg(all(unix, not(target_os = "macos")))]
-
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -42,7 +40,7 @@ fi
 printf '%s' "$control" > "$TEST_ROOT/control-path"
 if [ -n "$TEST_CONTROL" ] && [ -S "$TEST_CONTROL" ]; then
     if [ "$TEST_MODE" = frozen ] && [ "$last" != '/bin/sh -s' ]; then
-        exec sleep 30
+        exec sleep 5
     else
         echo 'test reused transport failed' >&2
         exit 255
@@ -502,6 +500,7 @@ fn machine_api_recovers_a_ping_timeout_without_child_exit_before_one_mutation() 
             .command(&["--machine", "mac", "pane", "close", "w4:p1"])
             .env("TEST_MODE", "frozen")
             .env("TEST_CONTROL", &control)
+            .env("HERDR_TEST_REMOTE_STATUS_TIMEOUT_MS", "200")
             .output()
             .unwrap(),
     );

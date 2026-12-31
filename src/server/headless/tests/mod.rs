@@ -330,13 +330,13 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
     assert!(server.app.event_rx.try_recv().is_err());
 }
 
-fn window_title_test_server() -> (HeadlessServer, std::sync::mpsc::Receiver<Vec<u8>>) {
+fn window_title_test_server() -> (HeadlessServer, ClientWriter) {
     let mut server = test_headless_server();
     server.app.state.workspaces = vec![crate::workspace::Workspace::test_new("herd")];
     server.app.state.active = Some(0);
     server.app.state.selected = 0;
 
-    let (client_tx, control_rx, _render_rx) = test_client_writer();
+    let client_tx = ClientWriter::test_paused();
     server.clients.insert(
         1,
         ClientConnection::new(
@@ -344,40 +344,63 @@ fn window_title_test_server() -> (HeadlessServer, std::sync::mpsc::Receiver<Vec<
             crate::kitty_graphics::HostCellSize::default(),
             1,
             RenderEncoding::SemanticFrame,
-            Some(client_tx),
+            Some(client_tx.clone()),
         ),
     );
     server.promote_client_to_foreground(1);
-    drain_window_titles(&control_rx);
-    (server, control_rx)
+    drain_window_titles(&client_tx);
+    (server, client_tx)
 }
 
-/// The test client writer drains its queue on a background thread, so
-/// reading a pushed message needs a timeout rather than `try_recv`.
-fn next_window_title(control_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Option<Option<String>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        let Ok(bytes) = control_rx.recv_timeout(remaining) else {
-            return None;
-        };
-        if let ServerMessage::WindowTitle { title } = read_server_message(bytes) {
-            return Some(title);
-        }
-    }
-    None
+fn connect_paused_test_shell(server: &mut HeadlessServer, client_id: u64) -> ClientWriter {
+    let writer = ClientWriter::test_paused();
+    assert!(
+        server.handle_server_event(ServerEvent::ClientShellConnected {
+            surface_reuse: false,
+            surface_delta: false,
+            surface_scroll: false,
+            client_id,
+            surface_cols: 80,
+            surface_rows: 23,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            direct_graphics: false,
+            endpoint_keybindings: false,
+            mouse_capture: false,
+            surface_active: true,
+            writer: writer.clone(),
+        })
+    );
+    writer
 }
 
-fn drain_window_titles(control_rx: &std::sync::mpsc::Receiver<Vec<u8>>) {
-    while control_rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
+fn drained_window_titles(writer: &ClientWriter) -> Vec<Option<String>> {
+    writer
+        .test_drain()
+        .into_iter()
+        .filter_map(|bytes| match read_server_message(bytes) {
+            ServerMessage::WindowTitle { title } => Some(title),
+            _ => None,
+        })
+        .collect()
 }
 
-fn no_window_title(control_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> bool {
-    while let Ok(bytes) = control_rx.recv_timeout(Duration::from_millis(200)) {
-        if let ServerMessage::WindowTitle { .. } = read_server_message(bytes) {
-            return false;
-        }
-    }
-    true
+fn next_window_title(writer: &ClientWriter) -> Option<Option<String>> {
+    let mut titles = drained_window_titles(writer);
+    assert!(
+        titles.len() <= 1,
+        "expected at most one window title, got {titles:?}"
+    );
+    titles.pop()
+}
+
+fn drain_window_titles(writer: &ClientWriter) {
+    let _ = writer.test_drain();
+}
+
+fn no_window_title(writer: &ClientWriter) -> bool {
+    drained_window_titles(writer).is_empty()
 }
 
 #[test]
@@ -392,7 +415,7 @@ fn window_title_waits_for_a_foreground_client_to_exist() {
     server.sync_window_title();
     assert_eq!(server.sent_window_title, None);
 
-    let (client_tx, control_rx, _render_rx) = test_client_writer();
+    let client_tx = ClientWriter::test_paused();
     server.clients.insert(
         1,
         ClientConnection::new(
@@ -400,14 +423,14 @@ fn window_title_waits_for_a_foreground_client_to_exist() {
             crate::kitty_graphics::HostCellSize::default(),
             1,
             RenderEncoding::SemanticFrame,
-            Some(client_tx),
+            Some(client_tx.clone()),
         ),
     );
     server.promote_client_to_foreground(1);
     server.sync_window_title();
 
     assert_eq!(
-        next_window_title(&control_rx),
+        next_window_title(&client_tx),
         Some(Some("herd".to_string()))
     );
     shutdown_test_runtimes(&mut server);
@@ -415,18 +438,18 @@ fn window_title_waits_for_a_foreground_client_to_exist() {
 
 #[test]
 fn an_attaching_client_gets_the_title_even_when_it_has_not_changed() {
-    let (mut server, first_control_rx) = window_title_test_server();
+    let (mut server, first_writer) = window_title_test_server();
     server.app.configure_window_title("{workspace}");
     server.sync_window_title();
     assert_eq!(
-        next_window_title(&first_control_rx),
+        next_window_title(&first_writer),
         Some(Some("herd".to_string()))
     );
 
     // ClientConnected assigns the foreground client directly rather than
     // going through promote_client_to_foreground, so the cache must notice
     // the new client on its own.
-    let (client_tx, second_control_rx, _render_rx) = test_client_writer();
+    let second_writer = ClientWriter::test_paused();
     server.clients.insert(
         2,
         ClientConnection::new(
@@ -434,14 +457,14 @@ fn an_attaching_client_gets_the_title_even_when_it_has_not_changed() {
             crate::kitty_graphics::HostCellSize::default(),
             2,
             RenderEncoding::SemanticFrame,
-            Some(client_tx),
+            Some(second_writer.clone()),
         ),
     );
     server.foreground_client_id = Some(2);
     server.sync_window_title();
 
     assert_eq!(
-        next_window_title(&second_control_rx),
+        next_window_title(&second_writer),
         Some(Some("herd".to_string()))
     );
     shutdown_test_runtimes(&mut server);
@@ -449,23 +472,20 @@ fn an_attaching_client_gets_the_title_even_when_it_has_not_changed() {
 
 #[test]
 fn configured_window_title_reaches_the_foreground_client_once_per_change() {
-    let (mut server, control_rx) = window_title_test_server();
+    let (mut server, writer) = window_title_test_server();
     server.app.configure_window_title("{workspace}/{tab}");
 
     server.sync_window_title();
-    assert_eq!(
-        next_window_title(&control_rx),
-        Some(Some("herd/1".to_string()))
-    );
+    assert_eq!(next_window_title(&writer), Some(Some("herd/1".to_string())));
 
     // An unchanged title must not re-emit an OSC on every render.
     server.sync_window_title();
-    assert!(no_window_title(&control_rx));
+    assert!(no_window_title(&writer));
 
     server.app.state.workspaces[0].tabs[0].custom_name = Some("build".into());
     server.sync_window_title();
     assert_eq!(
-        next_window_title(&control_rx),
+        next_window_title(&writer),
         Some(Some("herd/build".to_string()))
     );
 
@@ -474,7 +494,7 @@ fn configured_window_title_reaches_the_foreground_client_once_per_change() {
 
 #[tokio::test]
 async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
-    let (mut server, control_rx) = window_title_test_server();
+    let (mut server, writer) = window_title_test_server();
     server.app.configure_window_title("{terminal_title}");
     server.app.state.ensure_test_terminals();
     let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
@@ -494,7 +514,7 @@ async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
         (false, true)
     );
     assert_eq!(
-        next_window_title(&control_rx),
+        next_window_title(&writer),
         Some(Some("building".to_string()))
     );
 
@@ -508,14 +528,14 @@ async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
         server.sync_terminal_title_sources(&HashSet::from([pane_id])),
         (false, true)
     );
-    assert!(no_window_title(&control_rx));
+    assert!(no_window_title(&writer));
 
     shutdown_test_runtimes(&mut server);
 }
 
 #[test]
 fn a_foreground_client_without_a_writer_does_not_cache_the_window_title() {
-    let (mut server, _control_rx) = window_title_test_server();
+    let (mut server, _writer) = window_title_test_server();
     server.app.configure_window_title("{workspace}");
 
     // A detached client keeps its entry but loses its writer, so nothing
@@ -527,84 +547,78 @@ fn a_foreground_client_without_a_writer_does_not_cache_the_window_title() {
     assert!(server.sent_window_title.is_none());
 
     // Attaching again has to deliver the title rather than skip it as sent.
-    let (client_tx, control_rx, _render_rx) = test_client_writer();
+    let writer = ClientWriter::test_paused();
     if let Some(client) = server.clients.get_mut(&1) {
-        client.writer = Some(client_tx);
+        client.writer = Some(writer.clone());
     }
     server.sync_window_title();
-    assert_eq!(
-        next_window_title(&control_rx),
-        Some(Some("herd".to_string()))
-    );
+    assert_eq!(next_window_title(&writer), Some(Some("herd".to_string())));
 
     shutdown_test_runtimes(&mut server);
 }
 
 #[test]
 fn empty_window_title_config_leaves_the_outer_title_alone() {
-    let (mut server, control_rx) = window_title_test_server();
+    let (mut server, writer) = window_title_test_server();
     server.app.configure_window_title("");
 
     server.sync_window_title();
 
-    assert!(no_window_title(&control_rx));
+    assert!(no_window_title(&writer));
     shutdown_test_runtimes(&mut server);
 }
 
 #[test]
 fn api_window_title_wins_until_it_is_cleared() {
-    let (mut server, control_rx) = window_title_test_server();
+    let (mut server, writer) = window_title_test_server();
     server.app.configure_window_title("{workspace}");
 
     server.handle_client_window_title_api("set".into(), Some("herdr api".into()));
     assert_eq!(
-        next_window_title(&control_rx),
+        next_window_title(&writer),
         Some(Some("herdr api".to_string()))
     );
 
     server.app.state.workspaces[0].custom_name = Some("ops".into());
     server.sync_window_title();
-    assert!(no_window_title(&control_rx));
+    assert!(no_window_title(&writer));
 
     // Clearing hands the title back to ui.window_title, not to "herdr".
     server.handle_client_window_title_api("clear".into(), None);
-    assert_eq!(
-        next_window_title(&control_rx),
-        Some(Some("ops".to_string()))
-    );
+    assert_eq!(next_window_title(&writer), Some(Some("ops".to_string())));
 
     shutdown_test_runtimes(&mut server);
 }
 
 #[test]
 fn clearing_the_api_title_falls_back_to_herdr_when_window_titles_are_disabled() {
-    let (mut server, control_rx) = window_title_test_server();
+    let (mut server, writer) = window_title_test_server();
     server.app.configure_window_title("");
 
     server.handle_client_window_title_api("set".into(), Some("herdr api".into()));
     assert_eq!(
-        next_window_title(&control_rx),
+        next_window_title(&writer),
         Some(Some("herdr api".to_string()))
     );
 
     server.handle_client_window_title_api("clear".into(), None);
-    assert_eq!(next_window_title(&control_rx), Some(None));
+    assert_eq!(next_window_title(&writer), Some(None));
 
     shutdown_test_runtimes(&mut server);
 }
 
 #[test]
 fn a_newly_promoted_client_gets_the_window_title_again() {
-    let (mut server, first_control_rx) = window_title_test_server();
+    let (mut server, first_writer) = window_title_test_server();
     server.app.configure_window_title("{workspace}");
     server.sync_window_title();
     assert_eq!(
-        next_window_title(&first_control_rx),
+        next_window_title(&first_writer),
         Some(Some("herd".to_string()))
     );
 
     // A second terminal starts on whatever its shell or ssh left behind.
-    let (client_tx, second_control_rx, _render_rx) = test_client_writer();
+    let second_writer = ClientWriter::test_paused();
     server.clients.insert(
         2,
         ClientConnection::new(
@@ -612,14 +626,14 @@ fn a_newly_promoted_client_gets_the_window_title_again() {
             crate::kitty_graphics::HostCellSize::default(),
             2,
             RenderEncoding::SemanticFrame,
-            Some(client_tx),
+            Some(second_writer.clone()),
         ),
     );
     server.promote_client_to_foreground(2);
     server.sync_window_title();
 
     assert_eq!(
-        next_window_title(&second_control_rx),
+        next_window_title(&second_writer),
         Some(Some("herd".to_string()))
     );
     shutdown_test_runtimes(&mut server);
@@ -653,22 +667,22 @@ async fn promoted_client_window_title_uses_its_own_view() {
         .app
         .configure_window_title("{workspace}/{tab}/{pane}/{terminal_title}");
 
-    let (survivor_control, _) = connect_matching_test_shell(&mut server, 1);
-    let (disconnected_control, _) = connect_matching_test_shell(&mut server, 2);
+    let survivor_writer = connect_paused_test_shell(&mut server, 1);
+    let disconnected_writer = connect_paused_test_shell(&mut server, 2);
     let survivor_tab_id = server
         .app
         .public_tab_id(0, survivor_tab_index)
         .expect("survivor tab id");
     assert!(server.focus_shell_client_on_tab(1, &survivor_tab_id));
     server.promote_client_to_foreground(2);
-    drain_window_titles(&survivor_control);
-    drain_window_titles(&disconnected_control);
+    drain_window_titles(&survivor_writer);
+    drain_window_titles(&disconnected_writer);
 
     assert!(server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 2 }));
     server.sync_window_title();
 
     assert_eq!(
-        next_window_title(&survivor_control),
+        next_window_title(&survivor_writer),
         Some(Some("survivor/survivor-tab/client-pane/CLIENT OSC".into()))
     );
     assert_eq!(server.app.state.active, Some(1));
@@ -689,7 +703,7 @@ async fn promoted_client_window_title_uses_its_own_view() {
             .1
     );
     assert_eq!(
-        next_window_title(&survivor_control),
+        next_window_title(&survivor_writer),
         Some(Some("survivor/survivor-tab/client-pane/UPDATED OSC".into()))
     );
     assert!(
@@ -697,7 +711,7 @@ async fn promoted_client_window_title_uses_its_own_view() {
             .sync_terminal_title_sources(&HashSet::from([disconnected_pane]))
             .1
     );
-    assert!(no_window_title(&survivor_control));
+    assert!(no_window_title(&survivor_writer));
 
     shutdown_test_runtimes(&mut server);
 }
@@ -3443,6 +3457,11 @@ async fn deferred_worktree_open_disconnect_keeps_other_clients_focus() {
     let checkout = repo.with_extension("checkout");
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
+            .stdin(std::process::Stdio::null())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
             .output()
             .unwrap();

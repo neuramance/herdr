@@ -37,7 +37,14 @@ class ReleaseTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/master", "HEAD")
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], text=True, stderr=subprocess.STDOUT).strip()
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+        return subprocess.check_output(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+            text=True,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            env=env,
+        ).strip()
 
     def put(self, path, text):
         target = Path(path)

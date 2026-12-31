@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::api::schema::{
@@ -52,10 +53,36 @@ impl App {
         source: WorktreeSource,
         entries: Vec<crate::worktree::ExistingWorktree>,
     ) -> String {
-        let worktrees = entries
-            .into_iter()
-            .map(|entry| self.worktree_info_for_entry(&source, entry))
-            .collect();
+        let worktrees = if entries.is_empty() {
+            Vec::new()
+        } else {
+            let repo_root = crate::worktree::canonical_or_original(&source.source_repo_root);
+            let (by_canonical, by_checkout_key) = self.open_workspace_checkout_index();
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let canonical_path = crate::worktree::canonical_or_original(&entry.path);
+                    let checkout_key = canonical_path.display().to_string();
+                    let open_idx = match (
+                        by_canonical.get(&canonical_path).copied(),
+                        by_checkout_key.get(&checkout_key).copied(),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    WorktreeInfo {
+                        path: entry.path.display().to_string(),
+                        branch: entry.branch,
+                        is_bare: entry.is_bare,
+                        is_detached: entry.is_detached,
+                        is_prunable: entry.is_prunable,
+                        is_linked_worktree: canonical_path != repo_root,
+                        open_workspace_id: open_idx.map(|idx| self.public_workspace_id(idx)),
+                        label: source.repo_name.clone(),
+                    }
+                })
+                .collect()
+        };
 
         encode_success(
             id,
@@ -439,6 +466,37 @@ impl App {
         }
     }
 
+    fn open_workspace_checkout_index(&self) -> (HashMap<PathBuf, usize>, HashMap<String, usize>) {
+        let mut by_canonical = HashMap::with_capacity(self.state.workspaces.len());
+        let mut by_checkout_key = HashMap::with_capacity(self.state.workspaces.len());
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            if let Some(space) = ws.worktree_space() {
+                by_canonical
+                    .entry(crate::worktree::canonical_or_original(&space.checkout_path))
+                    .or_insert(ws_idx);
+                continue;
+            }
+            let identity_cwd =
+                ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes);
+            let git_space = ws.git_space().cloned().or_else(|| {
+                identity_cwd
+                    .as_deref()
+                    .and_then(crate::workspace::git_space_metadata)
+            });
+            if let Some(metadata) = git_space {
+                by_checkout_key
+                    .entry(metadata.checkout_key)
+                    .or_insert(ws_idx);
+            }
+            if let Some(cwd) = identity_cwd {
+                by_canonical
+                    .entry(crate::worktree::canonical_or_original(&cwd))
+                    .or_insert(ws_idx);
+            }
+        }
+        (by_canonical, by_checkout_key)
+    }
+
     pub(crate) fn open_workspace_idx_for_checkout(&self, checkout_path: &Path) -> Option<usize> {
         let canonical_checkout = crate::worktree::canonical_or_original(checkout_path);
         let checkout_key = canonical_checkout.display().to_string();
@@ -606,13 +664,29 @@ mod tests {
         std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()))
     }
 
-    fn run_git(repo: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+    fn git_command(repo: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.stdin(std::process::Stdio::null())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "user.name=Herdr Test",
+                "-c",
+                "user.email=herdr@example.invalid",
+            ])
             .arg("-C")
-            .arg(repo)
-            .args(args)
-            .status()
-            .unwrap();
+            .arg(repo);
+        cmd
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = git_command(repo).args(args).status().unwrap();
         assert!(
             status.success(),
             "git command failed: git -C {} {}",
@@ -625,8 +699,6 @@ mod tests {
         let repo = unique_temp_path(name);
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init", "--quiet"]);
-        run_git(&repo, &["config", "user.email", "herdr@example.invalid"]);
-        run_git(&repo, &["config", "user.name", "Herdr Test"]);
         std::fs::write(repo.join("README.md"), "test\n").unwrap();
         run_git(&repo, &["add", "README.md"]);
         run_git(&repo, &["commit", "--quiet", "-m", "initial"]);
@@ -959,9 +1031,7 @@ mod tests {
         assert_eq!(worktree.branch.as_deref(), Some(branch));
         let checkout = Path::new(&worktree.path);
         assert!(checkout.join("README.md").exists());
-        let branch_name = std::process::Command::new("git")
-            .arg("-C")
-            .arg(checkout)
+        let branch_name = git_command(checkout)
             .args(["branch", "--show-current"])
             .output()
             .unwrap();
@@ -983,9 +1053,7 @@ mod tests {
     fn deferred_api_worktree_create_failure_clears_pending_checkout() {
         let repo = create_committed_repo("api-worktree-create-failure-repo");
         let worktree_root = unique_temp_path("api-worktree-create-failure-root");
-        let branch_name = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
+        let branch_name = git_command(&repo)
             .args(["branch", "--show-current"])
             .output()
             .unwrap();

@@ -9,7 +9,7 @@ mod agent_resume;
 mod agent_suspend_tests;
 pub(crate) mod agent_view;
 mod agents;
-pub(crate) use agents::{AGENT_START_SETTLE_DELAY, MAX_AGENT_START_TIMEOUT};
+pub(crate) use agents::{agent_start_settle_delay, MAX_AGENT_START_TIMEOUT};
 mod api;
 #[cfg(test)]
 pub(crate) use api::test_support::exiting_test_command;
@@ -43,6 +43,18 @@ const GIT_REPO_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60
 const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
+
+fn session_save_debounce() -> Duration {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(ms) = std::env::var("HERDR_TEST_SESSION_SAVE_DEBOUNCE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    SESSION_SAVE_DEBOUNCE
+}
 
 use ratatui::layout::Rect;
 use tokio::sync::{mpsc, Notify};
@@ -175,6 +187,7 @@ pub struct App {
     // ponytail: server-lifetime pins defer reclamation until restart; use
     // per-pane leases only if reclamation during long-running sessions matters.
     pub(crate) plugin_installation_leases: crate::plugin_installations::Leases,
+    pub(crate) plugin_registry_cache: Option<crate::persist::plugin_registry::RegistryCacheStamp>,
     // False when startup could not pin every installation; cleanup could
     // otherwise reclaim files a restored consumer still uses.
     pub(crate) plugin_installation_cleanup_allowed: bool,
@@ -633,6 +646,7 @@ impl App {
 
         let mut app = Self {
             plugin_installation_leases,
+            plugin_registry_cache: None,
             plugin_installation_cleanup_allowed,
             config_diagnostic_deadline: None,
             toast_deadline: None,
@@ -3548,5 +3562,10 @@ mod tests {
             AgentState::Idle,
             "Working→Idle should still apply after temporary queue pressure"
         );
+    }
+
+    #[test]
+    fn session_save_debounce_default_is_five_seconds() {
+        assert_eq!(SESSION_SAVE_DEBOUNCE, Duration::from_secs(5));
     }
 }

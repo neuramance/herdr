@@ -12,6 +12,17 @@ use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 
+fn agent_prompt_submit_delay() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(20)
+    }
+    #[cfg(not(test))]
+    {
+        AGENT_PROMPT_SUBMIT_DELAY
+    }
+}
+
 // Codex's Windows input reader does not surface bracketed paste. It detects the prompt as a
 // "paste burst" and, while that burst is buffered, rewrites a following Enter into a newline
 // instead of submitting. The burst only flushes after an idle timeout, so any size-based delay is
@@ -261,7 +272,7 @@ impl App {
             .queue_user_input_submission(
                 Bytes::from(text),
                 Bytes::from(enter),
-                AGENT_PROMPT_SUBMIT_DELAY,
+                agent_prompt_submit_delay(),
                 submit_deadline,
             )
             .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
@@ -637,7 +648,8 @@ mod tests {
             Bytes::from_static(b"\x1b[200~A != B\x1b[201~")
         );
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
-        assert!(bracketed_started.elapsed() >= AGENT_PROMPT_SUBMIT_DELAY);
+        assert_eq!(AGENT_PROMPT_SUBMIT_DELAY, Duration::from_millis(300));
+        assert!(bracketed_started.elapsed() >= agent_prompt_submit_delay());
 
         app.lookup_runtime_sender(0, pane_id)
             .unwrap()
@@ -656,7 +668,7 @@ mod tests {
         assert!(matches!(raw.result, ResponseResult::AgentPrompted { .. }));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"A != B"));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
-        assert!(raw_started.elapsed() >= AGENT_PROMPT_SUBMIT_DELAY);
+        assert!(raw_started.elapsed() >= agent_prompt_submit_delay());
 
         let rejected = run_deferred_agent_prompt(
             &mut app,
@@ -698,7 +710,7 @@ mod tests {
 
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "agent_prompt_failed");
-        std::thread::sleep(AGENT_PROMPT_SUBMIT_DELAY * 2);
+        std::thread::sleep(agent_prompt_submit_delay() * 2);
         assert!(rx.try_recv().is_err(), "a failed prompt must not be sent");
     }
 
@@ -767,7 +779,7 @@ mod tests {
         assert_eq!(error.error.code, "agent_blocked");
         assert!(
             tokio::time::timeout(
-                AGENT_PROMPT_SUBMIT_DELAY + Duration::from_millis(100),
+                agent_prompt_submit_delay() + Duration::from_millis(30),
                 rx.recv()
             )
             .await

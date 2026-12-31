@@ -673,7 +673,13 @@ fn unloaded_session_survives_autosave_and_shutdown_when_recovery_is_blocked() {
     fs::write(&session_path, original).unwrap();
     fs::write(data_dir.join("session-backups"), b"blocks recovery").unwrap();
 
-    let mut herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let mut herdr = spawn_herdr_with_env(
+        &config_home,
+        &runtime_dir,
+        &socket_path,
+        None,
+        &[("HERDR_TEST_SESSION_SAVE_DEBOUNCE_MS", "100")],
+    );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     run_cli_json(
         &socket_path,
@@ -704,7 +710,13 @@ fn session_appearing_after_startup_is_preserved_before_autosave() {
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
     let data_dir = config_home.join(app_dir_name());
-    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    let herdr = spawn_herdr_with_env(
+        &config_home,
+        &runtime_dir,
+        &socket_path,
+        None,
+        &[("HERDR_TEST_SESSION_SAVE_DEBOUNCE_MS", "100")],
+    );
     wait_for_socket(&socket_path, Duration::from_secs(5));
     // The API socket binds before restore; a read-only App request waits for it.
     let ready = run_cli_json(&socket_path, &["workspace", "list"]);

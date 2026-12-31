@@ -3515,7 +3515,7 @@ fn copy_reader_to_local_stream<R: io::Read>(
     connection_stop: &AtomicBool,
     bridge_stop: &AtomicBool,
 ) -> io::Result<u64> {
-    let mut buffer = [0_u8; 16 * 1024];
+    let mut buffer = [0_u8; if cfg!(windows) { 16 * 1024 } else { 64 * 1024 }];
     let mut total = 0;
 
     loop {
@@ -3532,7 +3532,7 @@ fn copy_reader_to_local_stream<R: io::Read>(
             }
             // Match the endpoint writer: larger nonblocking Windows writes can make
             // no progress when a client polls its 512-byte named-pipe buffer.
-            let chunk_len = (read - written).min(if cfg!(windows) { 512 } else { 4 * 1024 });
+            let chunk_len = (read - written).min(if cfg!(windows) { 512 } else { 64 * 1024 });
             match stream.write(&buffer[written..written + chunk_len]) {
                 Ok(0) => thread::sleep(BRIDGE_IO_POLL),
                 Ok(count) => written += count,

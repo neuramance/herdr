@@ -265,8 +265,7 @@ fn subscriptions_drain_retained_bursts_without_per_event_poll_delay() {
     for index in 0..128 {
         test.hub.push(renamed_event(index));
     }
-    // One deadline for the entire batch detects a 100 ms delay per event.
-    client.assert_renames(0..128, Instant::now() + RESPONSE_TIMEOUT);
+    client.assert_renames(0..128, Instant::now() + Duration::from_secs(1));
 }
 
 #[test]

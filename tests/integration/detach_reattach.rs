@@ -1,25 +1,22 @@
 //! Integration tests for detach/reattach flow.
 //!
 
-#![cfg(unix)]
-
-pub mod support;
+use crate::support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde_json::Value;
-use support::{
+use crate::support::{
     cleanup_test_base, client_shell_handshake, drain_messages, register_runtime_dir,
     register_spawned_herdr_pid, send_detach, unregister_spawned_herdr_pid, wait_for_disconnect,
     wait_for_socket, wait_until, CURRENT_ENDPOINT_PROTOCOL_GENERATION as CURRENT_PROTOCOL,
 };
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde_json::Value;
 
 const CUSTOM_HEADLESS_SIZE_CONFIG: &str = r#"onboarding = false
 
@@ -35,12 +32,14 @@ pane_scrollbars = false
 "#;
 
 fn unique_test_dir() -> PathBuf {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PathBuf::from(format!(
-        "/tmp/herdr-detach-test-{}-{nanos}",
+        "/tmp/herdr-detach-test-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
@@ -75,13 +74,6 @@ impl Drop for SpawnedHerdr {
 fn cleanup_spawned_herdr(spawned: SpawnedHerdr, base: PathBuf) {
     drop(spawned);
     cleanup_test_base(&base);
-}
-
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn spawn_server(
@@ -287,7 +279,6 @@ fn explicit_detach_message_causes_clean_disconnect() {
     // Client sends ClientMessage::Detach
     // directly (not via keybind), server handles it gracefully.
     // This is the flow when the client process is exiting cleanly (Ctrl+C).
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -346,7 +337,6 @@ fn reattach_after_detach_shows_current_state() {
     // 3. Client A detaches
     // 4. Connect client B (reattach), verify it receives a frame
     // 5. Verify client B can see the workspace created by client A
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -437,7 +427,6 @@ fn processes_survive_during_and_after_detach() {
     // 3. Detach client
     // 4. Verify server is still alive and API works
     // 5. Reattach and verify we can receive a frame
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -524,7 +513,6 @@ fn server_persists_after_client_connection_drop() {
     // disconnects (not just detach — also connection drop).
     // Verify that after a client connection is abruptly closed (not via Detach),
     // the server continues running and can accept new connections.
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -574,7 +562,6 @@ fn server_persists_after_client_connection_drop() {
 
 #[test]
 fn pane_created_without_client_uses_configured_headless_size() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -613,7 +600,6 @@ fn pane_created_without_client_uses_configured_headless_size() {
 
 #[test]
 fn pane_created_after_detach_uses_configured_headless_size() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -684,7 +670,6 @@ fn pane_created_after_detach_uses_configured_headless_size() {
 
 #[test]
 fn detached_output_preserves_last_attached_pty_size() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -752,7 +737,6 @@ fn output_accumulated_while_detached_visible_on_reattach() {
     // 4. Reattach as client B
     // 5. Verify client B receives a frame
     // 6. Verify the pane content via API includes the text sent while detached
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");

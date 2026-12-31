@@ -475,6 +475,10 @@ pub enum ClientMessage {
     /// Raw input bytes read from the client's stdin.
     Input {
         /// Raw terminal input (possibly multi-byte escape sequences).
+        #[serde(
+            serialize_with = "serialize_graphics_bytes",
+            deserialize_with = "deserialize_graphics_bytes"
+        )]
         data: Vec<u8>,
     },
 
@@ -485,6 +489,10 @@ pub enum ClientMessage {
         /// Image file extension without a leading dot.
         extension: String,
         /// Raw image bytes.
+        #[serde(
+            serialize_with = "serialize_graphics_bytes",
+            deserialize_with = "deserialize_graphics_bytes"
+        )]
         data: Vec<u8>,
     },
 
@@ -798,6 +806,10 @@ pub struct FrameData {
     /// OSC 8 hyperlink URIs referenced by cells.
     pub hyperlinks: Vec<String>,
     /// Kitty graphics protocol bytes to apply after the text frame.
+    #[serde(
+        serialize_with = "serialize_graphics_bytes",
+        deserialize_with = "deserialize_graphics_bytes"
+    )]
     pub graphics: Vec<u8>,
 }
 
@@ -1201,13 +1213,17 @@ impl From<ratatui::layout::Rect> for SurfaceRect {
     }
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
+#[derive(
+    Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, bincode::Decode,
+)]
 pub enum SurfaceGraphicsTarget {
     Pane { pane_id: String },
     Popup { terminal_id: String },
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
+#[derive(
+    Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, bincode::Decode,
+)]
 pub enum SurfaceGraphicsSource {
     Terminal {
         target: SurfaceGraphicsTarget,
@@ -1389,6 +1405,10 @@ pub struct TerminalFrame {
     /// Whether bytes contain a full redraw rather than an incremental diff.
     pub full: bool,
     /// Terminal escape bytes ready to write directly to stdout.
+    #[serde(
+        serialize_with = "serialize_graphics_bytes",
+        deserialize_with = "deserialize_graphics_bytes"
+    )]
     pub bytes: Vec<u8>,
 }
 
@@ -1455,6 +1475,10 @@ pub enum ServerMessage {
     /// Client-local Kitty graphics bytes to write directly to the host terminal.
     Graphics {
         /// Raw Kitty graphics protocol bytes.
+        #[serde(
+            serialize_with = "serialize_graphics_bytes",
+            deserialize_with = "deserialize_graphics_bytes"
+        )]
         bytes: Vec<u8>,
     },
 
@@ -1509,6 +1533,10 @@ pub enum ServerMessage {
         expected_len: u64,
         image_id: u32,
         transfer_id: u64,
+        #[serde(
+            serialize_with = "serialize_graphics_bytes",
+            deserialize_with = "deserialize_graphics_bytes"
+        )]
         leading: Vec<u8>,
         control: String,
         /// ClientShell upload identity. `None` targets a direct terminal client.
@@ -1546,6 +1574,10 @@ pub enum ServerMessage {
         boot_id: String,
         request_id: String,
         final_chunk: bool,
+        #[serde(
+            serialize_with = "serialize_graphics_bytes",
+            deserialize_with = "deserialize_graphics_bytes"
+        )]
         data: Vec<u8>,
     },
 
@@ -1630,7 +1662,7 @@ fn u32_to_color(val: u32) -> ratatui::style::Color {
 }
 
 const UNDERLINE_STYLE_SHIFT: u16 = 12;
-const UNDERLINE_STYLE_MASK: u16 = 0xF000;
+pub(crate) const UNDERLINE_STYLE_MASK: u16 = 0xF000;
 
 /// Converts a ratatui `Modifier` bitmask to a u16 for wire transport.
 pub(crate) fn modifier_to_u16(modifier: ratatui::style::Modifier) -> u16 {
@@ -1753,6 +1785,31 @@ impl Drop for ScratchVec {
             });
         }
     }
+}
+
+pub fn encode_framed_message_with_max<M: Serialize>(
+    msg: &M,
+    max_frame_size: usize,
+) -> Result<Vec<u8>, FramingError> {
+    let mut buf = Vec::with_capacity(LENGTH_PREFIX_BYTES + 256);
+    buf.resize(LENGTH_PREFIX_BYTES, 0);
+    bincode::serde::encode_into_writer(msg, VecEncodeWriter(&mut buf), bincode::config::standard())
+        .map_err(|e| FramingError::Bincode(e.to_string()))?;
+    let len = buf.len() - LENGTH_PREFIX_BYTES;
+    if len > u32::MAX as usize {
+        return Err(FramingError::Bincode(format!(
+            "payload length {len} exceeds u32::MAX ({}), would be truncated by length prefix",
+            u32::MAX
+        )));
+    }
+    if len > max_frame_size {
+        return Err(FramingError::Oversized {
+            claimed: len,
+            max: max_frame_size,
+        });
+    }
+    buf[..LENGTH_PREFIX_BYTES].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(buf)
 }
 
 pub fn write_message<W: Write, M: Serialize>(writer: &mut W, msg: &M) -> Result<(), FramingError> {

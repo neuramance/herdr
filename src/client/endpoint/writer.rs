@@ -139,8 +139,7 @@ impl EndpointTransport for NativeEndpointTransport {
                 "endpoint writer stopped",
             ));
         }
-        let mut frame = Vec::new();
-        crate::protocol::write_message(&mut frame, message)
+        let frame = crate::protocol::encode_framed_message_with_max(message, usize::MAX)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         let len = frame.len();
         if self

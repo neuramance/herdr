@@ -558,6 +558,9 @@ impl HeadlessServer {
         }
 
         let mut broken_clients: Vec<u64> = Vec::new();
+        let mut shared_shell_snapshot_base: Option<
+            crate::server::client_shell::ClientShellSnapshotBase,
+        > = None;
         for (client_id, (cols, rows), cell_size, _is_foreground, mode) in render_targets {
             #[cfg(unix)]
             if matches!(mode, ClientConnectionMode::TerminalObserve { .. })
@@ -629,12 +632,17 @@ impl HeadlessServer {
                     .get(&client_id)
                     .and_then(|client| client.shell_location.clone());
                 let agent_view = self.app.state.agent_view_override.clone();
+                let base = shared_shell_snapshot_base.get_or_insert_with(|| {
+                    crate::server::client_shell::ClientShellSnapshotBase::capture(
+                        &self.app,
+                        &self.client_shell_boot_id,
+                    )
+                });
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     continue;
                 };
-                let (mut candidate, mut completions) = client_shell_snapshot(
+                let (mut candidate, mut completions) = base.materialize(
                     &self.app,
-                    &self.client_shell_boot_id,
                     client.shell_projection_revision,
                     None,
                     location.as_ref(),

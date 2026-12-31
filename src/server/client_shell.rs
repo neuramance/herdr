@@ -14,6 +14,333 @@ pub(super) fn snapshot(
     snapshot_with_completions(app, boot_id, revision, config_diagnostic, location).0
 }
 
+pub(super) struct ClientShellSnapshotBase {
+    boot_id: String,
+    session: crate::api::schema::SessionSnapshot,
+    pane_right_click_passthrough: Vec<bool>,
+    completion_pairs: std::collections::BTreeMap<String, u64>,
+    default_new_workspace_cwds: Vec<(String, String)>,
+    agent_view_label: Option<String>,
+    agent_order: Vec<String>,
+    product_announcement: Option<protocol::ClientShellProductAnnouncement>,
+    release_notes: Option<protocol::ClientShellReleaseNotes>,
+    update_available: Option<String>,
+    update_install_command: String,
+    server_keybindings_toml: Option<String>,
+    latest_release_notes_available: bool,
+    integration_updates_available: bool,
+    worktree_directory: String,
+    tab_bar_right_separator: String,
+    commands: Vec<protocol::ClientShellCommand>,
+}
+
+impl ClientShellSnapshotBase {
+    pub(super) fn capture(app: &app::App, boot_id: &str) -> Self {
+        let (session, pane_right_click_passthrough) = app.session_metadata_snapshot_for_shell();
+        let completion_pairs = session
+            .agents
+            .iter()
+            .filter_map(|agent| agent.completion_seq.map(|seq| (agent.pane_id.clone(), seq)))
+            .collect();
+        let default_new_workspace_cwds = session
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(workspace_index, workspace)| {
+                let active_tab_index = app.parse_tab_id(&workspace.active_tab_id).and_then(
+                    |(tab_workspace_index, tab_index)| {
+                        (tab_workspace_index == workspace_index).then_some(tab_index)
+                    },
+                );
+                let cwd = app
+                    .resolved_new_workspace_cwd_from_tab(workspace_index, active_tab_index)
+                    .display()
+                    .to_string();
+                (workspace.active_tab_id.clone(), cwd)
+            })
+            .collect();
+        let agent_view_label = app
+            .state
+            .agent_view_override
+            .as_ref()
+            .map(|view| view.label.clone().unwrap_or_else(|| "filtered".to_owned()));
+        let agent_order = crate::ui::agent_panel_entries_from(&app.state, &app.terminal_runtimes)
+            .into_iter()
+            .filter_map(|entry| app.public_pane_id(entry.ws_idx, entry.pane_id))
+            .collect();
+        let product_announcement = app.state.product_announcement.as_ref().map(|announcement| {
+            protocol::ClientShellProductAnnouncement {
+                version: announcement.version.clone(),
+                id: announcement.id.clone(),
+                title: announcement.title.clone(),
+                body: announcement.body.clone(),
+                preview: announcement.preview,
+            }
+        });
+        let release_notes = app.state.latest_release_notes.as_ref().map(|notes| {
+            protocol::ClientShellReleaseNotes {
+                version: notes.version.clone(),
+                body: notes.body.clone(),
+                preview: notes.preview,
+            }
+        });
+        Self {
+            boot_id: boot_id.to_owned(),
+            session,
+            pane_right_click_passthrough,
+            completion_pairs,
+            default_new_workspace_cwds,
+            agent_view_label,
+            agent_order,
+            product_announcement,
+            release_notes,
+            update_available: app.state.update_available.clone(),
+            update_install_command: app.state.update_install_command.clone(),
+            server_keybindings_toml: app.client_shell_keybindings_profile().map(str::to_owned),
+            latest_release_notes_available: app.state.latest_release_notes_available,
+            integration_updates_available: app.state.integration_updates_available(),
+            worktree_directory: app.state.worktree_directory.to_string_lossy().into_owned(),
+            tab_bar_right_separator: app.state.tab_bar_right_separator.clone(),
+            commands: app.client_shell_command_manifest(),
+        }
+    }
+
+    pub(super) fn materialize(
+        &self,
+        app: &app::App,
+        revision: u64,
+        config_diagnostic: Option<&str>,
+        location: Option<&crate::server::clients::ClientShellLocation>,
+    ) -> (
+        protocol::ClientShellSnapshot,
+        protocol::endpoint::EndpointAgentCompletions,
+    ) {
+        let completions = protocol::endpoint::EndpointAgentCompletions {
+            boot_id: self.boot_id.clone(),
+            revision,
+            completions: self.completion_pairs.clone(),
+        };
+        let focused_workspace_id = location
+            .and_then(|location| location.focused_workspace_id.clone())
+            .or_else(|| self.session.focused_workspace_id.clone());
+        let focused_tab_id = location
+            .and_then(|location| location.focused_tab_id().map(str::to_owned))
+            .or_else(|| self.session.focused_tab_id.clone());
+        let focused_pane_id = focused_tab_id
+            .as_deref()
+            .and_then(|tab_id| app.parse_tab_id(tab_id))
+            .and_then(|(workspace_index, tab_index)| {
+                let pane_id = app
+                    .state
+                    .workspaces
+                    .get(workspace_index)?
+                    .tabs
+                    .get(tab_index)?
+                    .layout
+                    .focused();
+                app.public_pane_id(workspace_index, pane_id)
+            })
+            .or_else(|| self.session.focused_pane_id.clone());
+        let workspaces = self
+            .session
+            .workspaces
+            .iter()
+            .zip(&app.state.workspaces)
+            .enumerate()
+            .map(|(workspace_index, (workspace, state))| {
+                let mut tokens = workspace
+                    .tokens
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                tokens.sort_by(|left, right| left.0.cmp(&right.0));
+                let workspace_id = workspace.workspace_id.clone();
+                let active_tab_id = location
+                    .and_then(|location| location.active_tab_ids.get(&workspace_id))
+                    .cloned()
+                    .unwrap_or_else(|| workspace.active_tab_id.clone());
+                let new_workspace_cwd = if self
+                    .default_new_workspace_cwds
+                    .get(workspace_index)
+                    .is_some_and(|(default_tab_id, _)| *default_tab_id == active_tab_id)
+                {
+                    self.default_new_workspace_cwds[workspace_index].1.clone()
+                } else {
+                    let active_tab_index = app.parse_tab_id(&active_tab_id).and_then(
+                        |(tab_workspace_index, tab_index)| {
+                            (tab_workspace_index == workspace_index).then_some(tab_index)
+                        },
+                    );
+                    app.resolved_new_workspace_cwd_from_tab(workspace_index, active_tab_index)
+                        .display()
+                        .to_string()
+                };
+                protocol::ClientShellWorkspace {
+                    focused: focused_workspace_id.as_deref() == Some(workspace_id.as_str()),
+                    workspace_id,
+                    active_tab_id,
+                    new_workspace_cwd,
+                    number: workspace.number,
+                    label: workspace.label.clone(),
+                    custom_label: state.custom_name.is_some(),
+                    branch: state.branch(),
+                    git_ahead_behind: state.git_ahead_behind(),
+                    tokens,
+                    worktree: workspace.worktree.as_ref().map(|worktree| {
+                        protocol::ClientShellWorktree {
+                            key: worktree.repo_key.clone(),
+                            label: worktree.repo_name.clone(),
+                            is_linked_worktree: worktree.is_linked_worktree,
+                        }
+                    }),
+                    agent_status: workspace.agent_status,
+                }
+            })
+            .collect();
+        let tabs = self
+            .session
+            .tabs
+            .iter()
+            .zip(
+                app.state
+                    .workspaces
+                    .iter()
+                    .flat_map(|workspace| workspace.tabs.iter()),
+            )
+            .map(|(tab, state)| {
+                let tab_id = tab.tab_id.clone();
+                protocol::ClientShellTab {
+                    focused: focused_tab_id.as_deref() == Some(tab_id.as_str()),
+                    tab_id,
+                    workspace_id: tab.workspace_id.clone(),
+                    number: tab.number,
+                    label: tab.label.clone(),
+                    custom_label: !state.is_auto_named(),
+                    zoomed: state.zoomed,
+                    agent_status: tab.agent_status,
+                }
+            })
+            .collect();
+        let panes = self
+            .session
+            .panes
+            .iter()
+            .zip(self.pane_right_click_passthrough.iter().copied())
+            .map(|(pane, right_click_passthrough)| {
+                let pane_id = pane.pane_id.clone();
+                let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
+                protocol::ClientShellPane {
+                    pane_id,
+                    workspace_id: pane.workspace_id.clone(),
+                    tab_id: pane.tab_id.clone(),
+                    label: pane.label.clone(),
+                    cwd: pane.cwd.clone(),
+                    foreground_cwd: pane.foreground_cwd.clone(),
+                    focused,
+                    right_click_passthrough,
+                }
+            })
+            .collect();
+        let agents = self
+            .session
+            .agents
+            .iter()
+            .map(|agent| {
+                let pane_id = agent.pane_id.clone();
+                let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
+                let mut state_labels = agent
+                    .state_labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                state_labels.sort_by(|left, right| left.0.cmp(&right.0));
+                let mut tokens = agent
+                    .tokens
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                tokens.sort_by(|left, right| left.0.cmp(&right.0));
+                protocol::ClientShellAgent {
+                    pane_id,
+                    workspace_id: agent.workspace_id.clone(),
+                    tab_id: agent.tab_id.clone(),
+                    name: agent.name.clone(),
+                    display_agent: agent.display_agent.clone(),
+                    agent: agent.agent.clone(),
+                    title: agent.title.clone(),
+                    terminal_title: agent.terminal_title.clone(),
+                    terminal_title_stripped: agent.terminal_title_stripped.clone(),
+                    agent_status: agent.agent_status,
+                    state_change_seq: agent.state_change_seq,
+                    state_labels,
+                    tokens,
+                    focused,
+                }
+            })
+            .collect();
+
+        let zoomed = focused_tab_id
+            .as_deref()
+            .and_then(|tab_id| app.parse_tab_id(tab_id))
+            .and_then(|(workspace_index, tab_index)| {
+                app.state
+                    .workspaces
+                    .get(workspace_index)?
+                    .tabs
+                    .get(tab_index)
+            })
+            .is_some_and(|tab| tab.zoomed);
+        let tab_bar_right = app
+            .state
+            .tab_bar_right
+            .iter()
+            .filter_map(|segment| match segment {
+                crate::app::state::TabBarStatusSegment::Zoom if zoomed => {
+                    Some(protocol::ClientShellTabStatusSegment {
+                        text: "ZOOM".to_owned(),
+                        accent: true,
+                    })
+                }
+                crate::app::state::TabBarStatusSegment::Text(Some(text)) if !text.is_empty() => {
+                    Some(protocol::ClientShellTabStatusSegment {
+                        text: text.clone(),
+                        accent: false,
+                    })
+                }
+                crate::app::state::TabBarStatusSegment::Zoom
+                | crate::app::state::TabBarStatusSegment::Text(_) => None,
+            })
+            .collect();
+
+        let shell = protocol::ClientShellSnapshot {
+            boot_id: self.boot_id.clone(),
+            revision,
+            config_diagnostic: config_diagnostic.map(str::to_owned),
+            product_announcement: self.product_announcement.clone(),
+            update_available: self.update_available.clone(),
+            update_install_command: self.update_install_command.clone(),
+            server_keybindings_toml: self.server_keybindings_toml.clone(),
+            latest_release_notes_available: self.latest_release_notes_available,
+            integration_updates_available: self.integration_updates_available,
+            worktree_directory: self.worktree_directory.clone(),
+            release_notes: self.release_notes.clone(),
+            focused_workspace_id,
+            focused_tab_id,
+            focused_pane_id,
+            tab_bar_right,
+            tab_bar_right_separator: self.tab_bar_right_separator.clone(),
+            agent_view_label: self.agent_view_label.clone(),
+            agent_order: self.agent_order.clone(),
+            workspaces,
+            tabs,
+            panes,
+            agents,
+            commands: self.commands.clone(),
+        };
+        (shell, completions)
+    }
+}
+
 pub(super) fn snapshot_with_completions(
     app: &app::App,
     boot_id: &str,
@@ -24,247 +351,12 @@ pub(super) fn snapshot_with_completions(
     protocol::ClientShellSnapshot,
     protocol::endpoint::EndpointAgentCompletions,
 ) {
-    let snapshot = app.session_metadata_snapshot();
-    let completions = protocol::endpoint::EndpointAgentCompletions {
-        boot_id: boot_id.to_owned(),
+    ClientShellSnapshotBase::capture(app, boot_id).materialize(
+        app,
         revision,
-        completions: snapshot
-            .agents
-            .iter()
-            .filter_map(|agent| agent.completion_seq.map(|seq| (agent.pane_id.clone(), seq)))
-            .collect(),
-    };
-    let focused_workspace_id = location
-        .and_then(|location| location.focused_workspace_id.clone())
-        .or_else(|| snapshot.focused_workspace_id.clone());
-    let focused_tab_id = location
-        .and_then(|location| location.focused_tab_id().map(str::to_owned))
-        .or_else(|| snapshot.focused_tab_id.clone());
-    let focused_pane_id = focused_tab_id
-        .as_deref()
-        .and_then(|tab_id| app.parse_tab_id(tab_id))
-        .and_then(|(workspace_index, tab_index)| {
-            let pane_id = app
-                .state
-                .workspaces
-                .get(workspace_index)?
-                .tabs
-                .get(tab_index)?
-                .layout
-                .focused();
-            app.public_pane_id(workspace_index, pane_id)
-        })
-        .or_else(|| snapshot.focused_pane_id.clone());
-    let workspaces = snapshot
-        .workspaces
-        .into_iter()
-        .zip(&app.state.workspaces)
-        .enumerate()
-        .map(|(workspace_index, (workspace, state))| {
-            let mut tokens = workspace.tokens.into_iter().collect::<Vec<_>>();
-            tokens.sort_by(|left, right| left.0.cmp(&right.0));
-            let workspace_id = workspace.workspace_id;
-            let active_tab_id = location
-                .and_then(|location| location.active_tab_ids.get(&workspace_id))
-                .cloned()
-                .unwrap_or(workspace.active_tab_id);
-            let active_tab_index =
-                app.parse_tab_id(&active_tab_id)
-                    .and_then(|(tab_workspace_index, tab_index)| {
-                        (tab_workspace_index == workspace_index).then_some(tab_index)
-                    });
-            protocol::ClientShellWorkspace {
-                focused: focused_workspace_id.as_deref() == Some(workspace_id.as_str()),
-                workspace_id,
-                active_tab_id,
-                new_workspace_cwd: app
-                    .resolved_new_workspace_cwd_from_tab(workspace_index, active_tab_index)
-                    .display()
-                    .to_string(),
-                number: workspace.number,
-                label: workspace.label,
-                custom_label: state.custom_name.is_some(),
-                branch: state.branch(),
-                git_ahead_behind: state.git_ahead_behind(),
-                tokens,
-                worktree: workspace
-                    .worktree
-                    .map(|worktree| protocol::ClientShellWorktree {
-                        key: worktree.repo_key,
-                        label: worktree.repo_name,
-                        is_linked_worktree: worktree.is_linked_worktree,
-                    }),
-                agent_status: workspace.agent_status,
-            }
-        })
-        .collect();
-    let tabs = snapshot
-        .tabs
-        .into_iter()
-        .zip(
-            app.state
-                .workspaces
-                .iter()
-                .flat_map(|workspace| workspace.tabs.iter()),
-        )
-        .map(|(tab, state)| {
-            let tab_id = tab.tab_id;
-            protocol::ClientShellTab {
-                focused: focused_tab_id.as_deref() == Some(tab_id.as_str()),
-                tab_id,
-                workspace_id: tab.workspace_id,
-                number: tab.number,
-                label: tab.label,
-                custom_label: !state.is_auto_named(),
-                zoomed: state.zoomed,
-                agent_status: tab.agent_status,
-            }
-        })
-        .collect();
-    let panes = snapshot
-        .panes
-        .into_iter()
-        .map(|pane| {
-            let pane_id = pane.pane_id;
-            let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
-            let right_click_passthrough = app
-                .parse_pane_id(&pane_id)
-                .and_then(|(workspace_index, pane_id)| {
-                    app.state
-                        .workspaces
-                        .get(workspace_index)?
-                        .pane_state(pane_id)
-                })
-                .is_some_and(|pane| pane.right_click_passthrough);
-            protocol::ClientShellPane {
-                pane_id,
-                workspace_id: pane.workspace_id,
-                tab_id: pane.tab_id,
-                label: pane.label,
-                cwd: pane.cwd,
-                foreground_cwd: pane.foreground_cwd,
-                focused,
-                right_click_passthrough,
-            }
-        })
-        .collect();
-    let agents = snapshot
-        .agents
-        .into_iter()
-        .map(|agent| {
-            let pane_id = agent.pane_id;
-            let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
-            let mut state_labels = agent.state_labels.into_iter().collect::<Vec<_>>();
-            state_labels.sort_by(|left, right| left.0.cmp(&right.0));
-            let mut tokens = agent.tokens.into_iter().collect::<Vec<_>>();
-            tokens.sort_by(|left, right| left.0.cmp(&right.0));
-            protocol::ClientShellAgent {
-                pane_id,
-                workspace_id: agent.workspace_id,
-                tab_id: agent.tab_id,
-                name: agent.name,
-                display_agent: agent.display_agent,
-                agent: agent.agent,
-                title: agent.title,
-                terminal_title: agent.terminal_title,
-                terminal_title_stripped: agent.terminal_title_stripped,
-                agent_status: agent.agent_status,
-                state_change_seq: agent.state_change_seq,
-                state_labels,
-                tokens,
-                focused,
-            }
-        })
-        .collect();
-
-    let agent_view_label = app
-        .state
-        .agent_view_override
-        .as_ref()
-        .map(|view| view.label.clone().unwrap_or_else(|| "filtered".to_owned()));
-    let agent_order = crate::ui::agent_panel_entries_from(&app.state, &app.terminal_runtimes)
-        .into_iter()
-        .filter_map(|entry| app.public_pane_id(entry.ws_idx, entry.pane_id))
-        .collect();
-
-    let zoomed = focused_tab_id
-        .as_deref()
-        .and_then(|tab_id| app.parse_tab_id(tab_id))
-        .and_then(|(workspace_index, tab_index)| {
-            app.state
-                .workspaces
-                .get(workspace_index)?
-                .tabs
-                .get(tab_index)
-        })
-        .is_some_and(|tab| tab.zoomed);
-    let tab_bar_right = app
-        .state
-        .tab_bar_right
-        .iter()
-        .filter_map(|segment| match segment {
-            crate::app::state::TabBarStatusSegment::Zoom if zoomed => {
-                Some(protocol::ClientShellTabStatusSegment {
-                    text: "ZOOM".to_owned(),
-                    accent: true,
-                })
-            }
-            crate::app::state::TabBarStatusSegment::Text(Some(text)) if !text.is_empty() => {
-                Some(protocol::ClientShellTabStatusSegment {
-                    text: text.clone(),
-                    accent: false,
-                })
-            }
-            crate::app::state::TabBarStatusSegment::Zoom
-            | crate::app::state::TabBarStatusSegment::Text(_) => None,
-        })
-        .collect();
-
-    let product_announcement = app.state.product_announcement.as_ref().map(|announcement| {
-        protocol::ClientShellProductAnnouncement {
-            version: announcement.version.clone(),
-            id: announcement.id.clone(),
-            title: announcement.title.clone(),
-            body: announcement.body.clone(),
-            preview: announcement.preview,
-        }
-    });
-    let release_notes =
-        app.state
-            .latest_release_notes
-            .as_ref()
-            .map(|notes| protocol::ClientShellReleaseNotes {
-                version: notes.version.clone(),
-                body: notes.body.clone(),
-                preview: notes.preview,
-            });
-
-    let shell = protocol::ClientShellSnapshot {
-        boot_id: boot_id.to_owned(),
-        revision,
-        config_diagnostic: config_diagnostic.map(str::to_owned),
-        product_announcement,
-        update_available: app.state.update_available.clone(),
-        update_install_command: app.state.update_install_command.clone(),
-        server_keybindings_toml: app.client_shell_keybindings_profile().map(str::to_owned),
-        latest_release_notes_available: app.state.latest_release_notes_available,
-        integration_updates_available: app.state.integration_updates_available(),
-        worktree_directory: app.state.worktree_directory.to_string_lossy().into_owned(),
-        release_notes,
-        focused_workspace_id,
-        focused_tab_id,
-        focused_pane_id,
-        tab_bar_right,
-        tab_bar_right_separator: app.state.tab_bar_right_separator.clone(),
-        agent_view_label,
-        agent_order,
-        workspaces,
-        tabs,
-        panes,
-        agents,
-        commands: app.client_shell_command_manifest(),
-    };
-    (shell, completions)
+        config_diagnostic,
+        location,
+    )
 }
 
 pub(super) struct RenderedPaneSurface {

@@ -13,11 +13,13 @@ pub(super) use crate::support::{
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 pub(super) fn unique_test_dir() -> PathBuf {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    PathBuf::from(format!("/tmp/hcli-{}-{nanos}", std::process::id()))
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PathBuf::from(format!("/tmp/hcli-{}-{nanos}-{seq}", std::process::id()))
 }
 
 pub(super) fn managed_github_plugin_dir(config_home: &Path) -> PathBuf {
@@ -35,10 +37,28 @@ pub(super) fn path_missing_or_empty(path: &Path) -> bool {
     }
 }
 
+fn isolate_git_command(command: &mut Command) {
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+}
+
 pub(super) fn run_git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let mut command = Command::new("git");
+    isolate_git_command(&mut command);
+    let status = command
+        .stdin(Stdio::null())
         .arg("-C")
         .arg(repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .status()
         .unwrap();
@@ -175,6 +195,7 @@ pub(super) fn spawn_named_server(
     .unwrap();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    isolate_git_command(&mut command);
     command
         .args(["--session", session, "server"])
         .env("XDG_CONFIG_HOME", config_home)
@@ -227,6 +248,7 @@ pub(super) fn run_named_cli_with_env_and_socket_override(
     socket_override: Option<&Path>,
 ) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    isolate_git_command(&mut command);
     command
         .args(args)
         .env("XDG_CONFIG_HOME", config_home)
@@ -261,18 +283,20 @@ pub(super) fn run_named_cli_json(
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-pub(super) fn spawn_herdr_with_path(
+pub(super) fn spawn_herdr_with_env(
     config_home: &Path,
     runtime_dir: &Path,
     socket_path: &Path,
     path_override: Option<&Path>,
+    extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
-    spawn_herdr_with_config(
+    spawn_herdr_with_config_and_env(
         config_home,
         runtime_dir,
         socket_path,
         path_override,
         "onboarding = false\n",
+        extra_env,
     )
 }
 
@@ -282,6 +306,24 @@ pub(super) fn spawn_herdr_with_config(
     socket_path: &Path,
     path_override: Option<&Path>,
     config_toml: &str,
+) -> SpawnedHerdr {
+    spawn_herdr_with_config_and_env(
+        config_home,
+        runtime_dir,
+        socket_path,
+        path_override,
+        config_toml,
+        &[],
+    )
+}
+
+pub(super) fn spawn_herdr_with_config_and_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    socket_path: &Path,
+    path_override: Option<&Path>,
+    config_toml: &str,
+    extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join(app_dir_name())).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
@@ -313,6 +355,9 @@ pub(super) fn spawn_herdr_with_config(
     if let Some(path) = path_override {
         cmd.env("PATH", path);
     }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_herdr_pid(child.process_id());
@@ -323,10 +368,31 @@ pub(super) fn spawn_herdr_with_config(
 }
 
 pub(super) fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {
+    run_cli_with_env(socket_path, args, &[])
+}
+
+pub(super) fn run_cli_with_env(
+    socket_path: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    isolate_git_command(&mut command);
     command.args(args);
     command.env("HERDR_SOCKET_PATH", socket_path);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     command.output().unwrap()
+}
+
+pub(super) fn run_cli_json_with_env(
+    socket_path: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> serde_json::Value {
+    let output = run_cli_with_env(socket_path, args, extra_env);
+    parse_cli_json_output(args, output)
 }
 
 pub(super) fn run_cli_in_dir(
@@ -335,6 +401,7 @@ pub(super) fn run_cli_in_dir(
     current_dir: &Path,
 ) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    isolate_git_command(&mut command);
     command.args(args);
     command.current_dir(current_dir);
     command.env("HERDR_SOCKET_PATH", socket_path);
@@ -444,7 +511,15 @@ pub(super) fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
 
 pub(super) fn wait_for_pid_file(pid_file: &Path, timeout: Duration) -> Result<u32, String> {
     const STABLE_PID_CONTENT_WINDOW: Duration = Duration::from_millis(250);
+    wait_for_pid_file_with_window(pid_file, timeout, STABLE_PID_CONTENT_WINDOW)
+}
 
+fn wait_for_pid_file_with_window(
+    pid_file: &Path,
+    timeout: Duration,
+    stable_window: Duration,
+) -> Result<u32, String> {
+    let poll_interval = stable_window.min(Duration::from_millis(25));
     let deadline = Instant::now() + timeout;
     let mut last_contents = String::new();
     let mut stable_candidate: Option<(String, u32, Instant)> = None;
@@ -459,7 +534,7 @@ pub(super) fn wait_for_pid_file(pid_file: &Path, timeout: Duration) -> Result<u3
                     Some((candidate_text, candidate_pid, stable_since))
                         if candidate_text == &trimmed && *candidate_pid == pid =>
                     {
-                        if stable_since.elapsed() >= STABLE_PID_CONTENT_WINDOW {
+                        if stable_since.elapsed() >= stable_window {
                             return Ok(pid);
                         }
                     }
@@ -472,7 +547,7 @@ pub(super) fn wait_for_pid_file(pid_file: &Path, timeout: Duration) -> Result<u3
             }
         }
 
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(poll_interval);
     }
 
     Err(format!(
@@ -492,12 +567,14 @@ fn wait_for_pid_file_retries_until_pid_is_written() {
     let writer = thread::spawn({
         let pid_file = pid_file.clone();
         move || {
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(15));
             fs::write(pid_file, "424242\n").unwrap();
         }
     });
 
-    let pid = wait_for_pid_file(&pid_file, Duration::from_secs(2)).unwrap();
+    let pid =
+        wait_for_pid_file_with_window(&pid_file, Duration::from_secs(2), Duration::from_millis(10))
+            .unwrap();
     assert_eq!(pid, 424242);
 
     writer.join().unwrap();
@@ -511,7 +588,12 @@ fn wait_for_pid_file_errors_when_file_never_contains_pid() {
     let pid_file = base.join("empty.pid");
     fs::write(&pid_file, "").unwrap();
 
-    let err = wait_for_pid_file(&pid_file, Duration::from_millis(150)).unwrap_err();
+    let err = wait_for_pid_file_with_window(
+        &pid_file,
+        Duration::from_millis(30),
+        Duration::from_millis(10),
+    )
+    .unwrap_err();
     assert!(
         err.contains("did not contain stable parseable pid"),
         "unexpected error: {err}"
@@ -530,20 +612,22 @@ fn wait_for_pid_file_rejects_unparseable_partial_write_until_stable_contents() {
     let writer = thread::spawn({
         let pid_file = pid_file.clone();
         move || {
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(10));
             fs::write(&pid_file, "pid=").unwrap();
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(10));
             fs::write(&pid_file, "pid=424242").unwrap();
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(10));
             fs::write(&pid_file, "424242\n").unwrap();
         }
     });
 
     let start = Instant::now();
-    let pid = wait_for_pid_file(&pid_file, Duration::from_secs(2)).unwrap();
+    let pid =
+        wait_for_pid_file_with_window(&pid_file, Duration::from_secs(2), Duration::from_millis(10))
+            .unwrap();
     assert_eq!(pid, 424242);
     assert!(
-        start.elapsed() >= Duration::from_millis(300),
+        start.elapsed() >= Duration::from_millis(30),
         "helper should wait for stable complete contents, elapsed={:?}",
         start.elapsed()
     );

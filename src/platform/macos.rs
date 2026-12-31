@@ -428,6 +428,12 @@ fn target_nofile_soft_limit(
 }
 
 pub(crate) fn available_pane_shell(child_pid: u32) -> Option<String> {
+    if child_pid == 0 {
+        return None;
+    }
+    if foreground_process_group_id(child_pid)? != child_pid {
+        return None;
+    }
     super::available_pane_shell_from_job(child_pid, foreground_job(child_pid)?)
 }
 
@@ -451,11 +457,11 @@ pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
         let Some(name) = comm_from_bsdinfo(&info) else {
             continue;
         };
-        let argv = process_argv(pid);
+        let (argv, argv0) = process_argv_and_argv0(pid);
         processes.push(ForegroundProcess {
             pid,
             name,
-            argv0: process_argv0_name(pid),
+            argv0,
             cmdline: argv.as_ref().map(|parts| parts.join(" ")),
             argv,
         });
@@ -478,13 +484,13 @@ pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJo
     }
 
     let name = comm_from_bsdinfo(&info)?;
-    let argv = process_argv(process_group_id);
+    let (argv, argv0) = process_argv_and_argv0(process_group_id);
     Some(ForegroundJob {
         process_group_id,
         processes: vec![ForegroundProcess {
             pid: process_group_id,
             name,
-            argv0: process_argv0_name(process_group_id),
+            argv0,
             cmdline: argv.as_ref().map(|parts| parts.join(" ")),
             argv,
         }],
@@ -554,14 +560,7 @@ pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {
     (pgid > 0).then_some(pgid as u32)
 }
 
-/// Get the effective process name from `argv[0]` via `sysctl(KERN_PROCARGS2)`.
-///
-/// This is the macOS equivalent of reading `/proc/{pid}/cmdline` on Linux.
-/// It reflects runtime title changes like Node.js `process.title = "pi"`.
-fn process_argv0_name(pid: u32) -> Option<String> {
-    let buf = kern_procargs2(pid)?;
-
-    // Layout: [argc: i32] [exec_path\0] [padding\0...] [argv[0]\0] [argv[1]\0] ...
+fn procargs2_argv0_name(buf: &[u8]) -> Option<String> {
     if buf.len() < 4 {
         return None;
     }
@@ -571,38 +570,29 @@ fn process_argv0_name(pid: u32) -> Option<String> {
         return None;
     }
 
-    // Skip past exec_path and null padding to reach argv[0]
     let rest = &buf[4..];
-    let exec_end = rest.iter().position(|&b| b == 0)?;
-    let mut pos = exec_end;
-    while pos < rest.len() && rest[pos] == 0 {
-        pos += 1;
-    }
-    if pos >= rest.len() {
-        return None;
-    }
-
-    // Read argv[0]
+    let pos = procargs2_argv_start(rest)?;
     let argv0_end = rest[pos..]
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(rest.len() - pos);
     let argv0 = std::str::from_utf8(&rest[pos..pos + argv0_end]).ok()?;
-
     if argv0.is_empty() {
         return None;
     }
-
-    // Return basename (argv[0] may be a full path like "/usr/bin/node")
     let basename = Path::new(argv0).file_name()?.to_str()?;
-
-    // Strip leading dash (login shells show as "-zsh")
     let name = basename.strip_prefix('-').unwrap_or(basename);
     if name.is_empty() {
         return None;
     }
-
     Some(name.to_string())
+}
+
+fn process_argv_and_argv0(pid: u32) -> (Option<Vec<String>>, Option<String>) {
+    let Some(buf) = kern_procargs2(pid) else {
+        return (None, None);
+    };
+    (procargs2_argv(&buf), procargs2_argv0_name(&buf))
 }
 
 /// Raw `sysctl(KERN_PROCARGS2)` call. Returns the full buffer.
@@ -999,11 +989,6 @@ fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
 
     let bytes: Vec<u8> = info.pbi_comm[..end].iter().map(|&b| b as u8).collect();
     String::from_utf8(bytes).ok()
-}
-
-fn process_argv(pid: u32) -> Option<Vec<String>> {
-    let buf = kern_procargs2(pid)?;
-    procargs2_argv(&buf)
 }
 
 /// Read a Herdr agent identity hint from a process environment.

@@ -1020,6 +1020,59 @@ pub(crate) fn render_selection_highlight<P: PartialEq>(
     }
 }
 
+pub(crate) fn render_selection_highlight_in_frame<P: PartialEq>(
+    selection: Option<&crate::selection::Selection<P>>,
+    frame: &mut crate::protocol::FrameData,
+    pane_id: &P,
+    inner: Rect,
+    scroll_metrics: Option<crate::pane::ScrollMetrics>,
+    p: &Palette,
+    host_theme: crate::terminal_theme::TerminalTheme,
+) {
+    let Some(selection) =
+        selection.filter(|selection| selection.is_visible() && &selection.pane_id == pane_id)
+    else {
+        return;
+    };
+    let style = automatic_selection_style(p, host_theme);
+    let fg = style.fg.map(crate::protocol::color_to_u32);
+    let bg = style.bg.map(crate::protocol::color_to_u32);
+    let sub_modifier = crate::protocol::modifier_to_u16(style.sub_modifier);
+    let add_modifier = crate::protocol::modifier_to_u16(style.add_modifier);
+    let clear_underline_style = style.sub_modifier == ratatui::style::Modifier::all();
+    let frame_w = usize::from(frame.width);
+    let frame_h = usize::from(frame.height);
+    for y in 0..inner.height {
+        let fy = usize::from(inner.y.saturating_add(y));
+        if fy >= frame_h {
+            break;
+        }
+        let row_start = fy * frame_w;
+        for x in 0..inner.width {
+            if !selection.contains(y, x, scroll_metrics) {
+                continue;
+            }
+            let fx = usize::from(inner.x.saturating_add(x));
+            if fx >= frame_w {
+                break;
+            }
+            if let Some(cell) = frame.cells.get_mut(row_start + fx) {
+                if let Some(fg) = fg {
+                    cell.fg = fg;
+                }
+                if let Some(bg) = bg {
+                    cell.bg = bg;
+                }
+                let mut modifier = (cell.modifier & !sub_modifier) | add_modifier;
+                if clear_underline_style {
+                    modifier &= !crate::protocol::UNDERLINE_STYLE_MASK;
+                }
+                cell.modifier = modifier;
+            }
+        }
+    }
+}
+
 type Rgb = (u8, u8, u8);
 
 fn automatic_selection_style(

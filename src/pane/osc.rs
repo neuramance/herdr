@@ -508,6 +508,7 @@ pub(super) struct AgentOscStateTracker {
     latest_title: Option<String>,
     terminal_title: Option<String>,
     latest_progress: Option<String>,
+    detection_seq: u64,
 }
 
 impl AgentOscStateTracker {
@@ -515,12 +516,17 @@ impl AgentOscStateTracker {
         self.collector.is_idle()
     }
 
+    pub(super) fn detection_seq(&self) -> u64 {
+        self.detection_seq
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
-        let (collector, latest_title, terminal_title, latest_progress) = (
+        let (collector, latest_title, terminal_title, latest_progress, detection_seq) = (
             &mut self.collector,
             &mut self.latest_title,
             &mut self.terminal_title,
             &mut self.latest_progress,
+            &mut self.detection_seq,
         );
         let mut terminal_title_changed = false;
         collector.observe(bytes, |body| {
@@ -533,11 +539,17 @@ impl AgentOscStateTracker {
                     let title = (!title.is_empty()).then_some(title);
                     terminal_title_changed |= *terminal_title != title;
                     *terminal_title = title.clone();
-                    *latest_title = title;
+                    if *latest_title != title {
+                        *latest_title = title;
+                        *detection_seq = detection_seq.wrapping_add(1);
+                    }
                 }
                 b"9" if payload.starts_with(b"4;") || payload == b"4" => {
-                    *latest_progress =
-                        Some(sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS));
+                    let next = Some(sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS));
+                    if *latest_progress != next {
+                        *latest_progress = next;
+                        *detection_seq = detection_seq.wrapping_add(1);
+                    }
                 }
                 _ => {}
             }
@@ -572,8 +584,11 @@ impl AgentOscStateTracker {
     /// state is kept: a sequence spanning the agent change finalizes normally
     /// and is attributed to the new agent.
     pub(super) fn clear_retained(&mut self) {
-        self.latest_title = None;
-        self.latest_progress = None;
+        if self.latest_title.is_some() || self.latest_progress.is_some() {
+            self.latest_title = None;
+            self.latest_progress = None;
+            self.detection_seq = self.detection_seq.wrapping_add(1);
+        }
     }
 }
 
@@ -746,6 +761,17 @@ fn foreground_job_is_shell(job: &crate::platform::ForegroundJob, shell_pid: u32)
 }
 
 pub(super) fn current_transient_default_color_owner(shell_pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(shell_pid) {
+        if pid > 0 {
+            if let Some(fg_pgid) = crate::platform::foreground_process_group_id(shell_pid) {
+                let shell_pgid = unsafe { libc::getpgid(pid) };
+                if shell_pgid > 0 {
+                    return (fg_pgid != shell_pgid as u32).then_some(fg_pgid);
+                }
+            }
+        }
+    }
     let job = crate::detect::foreground_job(shell_pid)?;
     (!foreground_job_is_shell(&job, shell_pid)).then_some(job.process_group_id)
 }

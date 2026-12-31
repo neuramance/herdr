@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import net, { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 const originalPlatform = process.platform;
 const originalArgv = process.argv;
 const originalCreateConnection = net.createConnection;
+const originalSetTimeout = globalThis.setTimeout;
 const originalEnvironment = {
   HERDR_ENV: process.env.HERDR_ENV,
   HERDR_OMP_IDLE_DEBOUNCE_MS: process.env.HERDR_OMP_IDLE_DEBOUNCE_MS,
@@ -15,6 +16,7 @@ const originalEnvironment = {
   OMPCODE: process.env.OMPCODE,
 };
 
+const activeSpies: Array<{ mockRestore: () => void }> = [];
 let server: Server | undefined;
 let socketPath: string | undefined;
 let importCounter = 0;
@@ -34,6 +36,10 @@ afterEach(async () => {
     socketPath = undefined;
   }
 
+  for (const spy of activeSpies.splice(0)) {
+    spy.mockRestore();
+  }
+  globalThis.setTimeout = originalSetTimeout;
   Object.defineProperty(process, "platform", { value: originalPlatform });
   net.createConnection = originalCreateConnection;
   process.argv = originalArgv;
@@ -93,6 +99,31 @@ function configureIntegrationEnvironment(recordingSocketPath: string) {
   process.env.HERDR_ENV = "1";
   process.env.HERDR_SOCKET_PATH = recordingSocketPath;
   process.env.HERDR_PANE_ID = "test:p1";
+}
+
+function spyOnCreateConnection() {
+  const spy = spyOn(net, "createConnection");
+  activeSpies.push(spy);
+  return spy;
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 8; i++) {
+    await Promise.resolve();
+  }
+}
+
+function clampLongTimeouts(maxDelayMs = 15) {
+  globalThis.setTimeout = ((
+    handler: Parameters<typeof setTimeout>[0],
+    delay?: number,
+    ...args: unknown[]
+  ) =>
+    originalSetTimeout(
+      handler,
+      typeof delay === "number" && delay >= 500 ? maxDelayMs : delay,
+      ...args,
+    )) as typeof setTimeout;
 }
 
 function captureConnectionEndpoint() {
@@ -228,7 +259,7 @@ for (const integration of integrations) {
 
     const deadline = Date.now() + 1_000;
     while (Date.now() < deadline && reportedState() === undefined) {
-      await Bun.sleep(5);
+      await Bun.sleep(1);
     }
 
     expect(reportedState()).toBe("working");
@@ -237,6 +268,7 @@ for (const integration of integrations) {
 
 test("OMP ignores nested sessions launched inside another OMP shell", async () => {
   const requests = await startRecordingServer("omp-nested");
+  const connectSpy = spyOnCreateConnection();
   process.env.OMPCODE = "1";
   const { handlers, pi } = createExtensionHarness();
 
@@ -257,8 +289,9 @@ test("OMP ignores nested sessions launched inside another OMP shell", async () =
       },
     },
   );
-  await Bun.sleep(25);
+  await flushMicrotasks();
 
+  expect(connectSpy).not.toHaveBeenCalled();
   expect(requests).toEqual([]);
 });
 
@@ -297,6 +330,7 @@ test("Pi reports a Windows session path", async () => {
 
 test("Pi reports idle only after the agent settles", async () => {
   const requests = await startRecordingServer("pi-settled");
+  const connectSpy = spyOnCreateConnection();
   const { handlers, pi } = createExtensionHarness();
   const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
   install(pi);
@@ -314,8 +348,10 @@ test("Pi reports idle only after the agent settles", async () => {
   expect(handlers.has("agent_end")).toBe(false);
 
   const requestCountBeforeStaleSettlement = requests.length;
+  const connectionsBeforeStaleSettlement = connectSpy.mock.calls.length;
   handlers.get("agent_settled")?.({}, context);
-  await Bun.sleep(25);
+  await flushMicrotasks();
+  expect(connectSpy).toHaveBeenCalledTimes(connectionsBeforeStaleSettlement);
   expect(requests).toHaveLength(requestCountBeforeStaleSettlement);
   expect(requestStates(requests)).toEqual(["idle", "working"]);
 
@@ -327,6 +363,7 @@ test("Pi reports idle only after the agent settles", async () => {
 
 test("Pi ignores RPC sessions even when UI APIs are available", async () => {
   const requests = await startRecordingServer("pi-rpc");
+  const connectSpy = spyOnCreateConnection();
   const { handlers, pi } = createExtensionHarness();
   const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
   install(pi);
@@ -339,13 +376,15 @@ test("Pi ignores RPC sessions even when UI APIs are available", async () => {
   await handlers.get("session_start")?.({ reason: "startup" }, context);
   handlers.get("agent_start")?.({}, context);
   handlers.get("agent_settled")?.({}, context);
-  await Bun.sleep(25);
+  await flushMicrotasks();
 
+  expect(connectSpy).not.toHaveBeenCalled();
   expect(requests).toEqual([]);
 });
 
 test("Pi settlement preserves explicit blocked-state precedence", async () => {
   const requests = await startRecordingServer("pi-settled-blocked");
+  const connectSpy = spyOnCreateConnection();
   const { eventHandlers, handlers, pi } = createExtensionHarness();
   const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
   install(pi);
@@ -360,9 +399,11 @@ test("Pi settlement preserves explicit blocked-state precedence", async () => {
   eventHandlers.get("herdr:blocked")?.({ active: true, label: "approval" }, context);
   await waitFor(() => requestStates(requests).length === 3);
 
+  const connectionsBeforeSettled = connectSpy.mock.calls.length;
   idle = true;
   handlers.get("agent_settled")?.({}, context);
-  await Bun.sleep(25);
+  await flushMicrotasks();
+  expect(connectSpy).toHaveBeenCalledTimes(connectionsBeforeSettled);
   expect(requestStates(requests)).toEqual(["idle", "working", "blocked"]);
 
   eventHandlers.get("herdr:blocked")?.({ active: false }, context);
@@ -396,7 +437,7 @@ test("Pi reports the session replacement source", async () => {
     requests.find((request) => isRecord(request) && request.method === "pane.report_agent_session");
   const deadline = Date.now() + 1_000;
   while (Date.now() < deadline && reportedSession() === undefined) {
-    await Bun.sleep(5);
+    await Bun.sleep(1);
   }
 
   const request = reportedSession();
@@ -458,7 +499,7 @@ test("Pi waits for a replacement session report before publishing state", async 
 
   const deadline = Date.now() + 1_000;
   while (Date.now() < deadline && acknowledgeSessionReport === undefined) {
-    await Bun.sleep(5);
+    await Bun.sleep(1);
   }
   expect(acknowledgeSessionReport).toBeDefined();
   expect(
@@ -473,7 +514,7 @@ test("Pi waits for a replacement session report before publishing state", async 
     Date.now() < stateDeadline &&
     !requests.some((request) => isRecord(request) && request.method === "pane.report_agent")
   ) {
-    await Bun.sleep(5);
+    await Bun.sleep(1);
   }
   expect(requests.map((request) => (isRecord(request) ? request.method : undefined))).toEqual([
     "pane.report_agent_session",
@@ -528,23 +569,28 @@ test("Oh My Pi retries working before a queued idle state", async () => {
   process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "0";
   const { handlers, pi } = createExtensionHarness();
 
-  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
-  install(pi);
+  clampLongTimeouts(15);
+  try {
+    const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+    install(pi);
 
-  const context = {
-    hasUI: true,
-    isIdle: () => false,
-    sessionManager: {
-      getSessionFile: () => undefined,
-      getSessionId: () => undefined,
-    },
-  };
-  handlers.get("session_start")?.({ reason: "startup" }, context);
-  handlers.get("agent_end")?.({ messages: [] }, context);
+    const context = {
+      hasUI: true,
+      isIdle: () => false,
+      sessionManager: {
+        getSessionFile: () => undefined,
+        getSessionId: () => undefined,
+      },
+    };
+    handlers.get("session_start")?.({ reason: "startup" }, context);
+    handlers.get("agent_end")?.({ messages: [] }, context);
 
-  const deadline = Date.now() + 2_500;
-  while (Date.now() < deadline && attemptedRequests.length < 3) {
-    await Bun.sleep(5);
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline && attemptedRequests.length < 3) {
+      await Bun.sleep(1);
+    }
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
   }
 
   expect(attemptedRequests).toHaveLength(3);
@@ -555,6 +601,7 @@ test("Oh My Pi retries working before a queued idle state", async () => {
 
 test("Oh My Pi keeps working when a turn ends with a scheduled continuation", async () => {
   const requests = await startRecordingServer("omp-will-continue");
+  const connectSpy = spyOnCreateConnection();
   process.env.HERDR_OMP_IDLE_DEBOUNCE_MS = "0";
   const { handlers, pi } = createExtensionHarness();
 
@@ -581,8 +628,11 @@ test("Oh My Pi keeps working when a turn ends with a scheduled continuation", as
 
   // OMP already scheduled an automatic continuation, so this loop end is not a
   // user-visible settle and must not publish idle. See issue #2851.
+  const connectionsBeforeContinuationEnd = connectSpy.mock.calls.length;
   handlers.get("agent_end")?.({ messages: [], willContinue: true }, context);
-  await Bun.sleep(50);
+  await new Promise((resolve) => originalSetTimeout(resolve, 0));
+  await flushMicrotasks();
+  expect(connectSpy).toHaveBeenCalledTimes(connectionsBeforeContinuationEnd);
   expect(requestStates(requests)).toEqual(["idle", "working"]);
 
   // The real terminal end still settles the pane.
@@ -597,24 +647,6 @@ test("Pi retries working state after an unanswered socket attempt", async () => 
     await startDroppedFirstResponseServer("pi-retry");
   const { handlers, pi } = createExtensionHarness();
 
-  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
-  install(pi);
-
-  const sessionStart = handlers.get("session_start");
-  expect(sessionStart).toBeDefined();
-  await sessionStart?.(
-    { reason: "startup" },
-    {
-      hasUI: true,
-      mode: "tui",
-      isIdle: () => false,
-      sessionManager: {
-        getSessionFile: () => undefined,
-        getSessionId: () => undefined,
-      },
-    },
-  );
-
   const reportedWorking = () =>
     deliveredRequests.some((request) => {
       if (!isRecord(request) || request.method !== "pane.report_agent") {
@@ -624,9 +656,32 @@ test("Pi retries working state after an unanswered socket attempt", async () => 
       return isRecord(params) && params.state === "working";
     });
 
-  const deadline = Date.now() + 2_500;
-  while (Date.now() < deadline && !reportedWorking()) {
-    await Bun.sleep(5);
+  clampLongTimeouts(15);
+  try {
+    const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+    install(pi);
+
+    const sessionStart = handlers.get("session_start");
+    expect(sessionStart).toBeDefined();
+    await sessionStart?.(
+      { reason: "startup" },
+      {
+        hasUI: true,
+        mode: "tui",
+        isIdle: () => false,
+        sessionManager: {
+          getSessionFile: () => undefined,
+          getSessionId: () => undefined,
+        },
+      },
+    );
+
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline && !reportedWorking()) {
+      await Bun.sleep(1);
+    }
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
   }
 
   expect(connectionCount()).toBeGreaterThanOrEqual(2);
@@ -660,7 +715,7 @@ function requestStates(requests: unknown[]): unknown[] {
 async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline && !predicate()) {
-    await Bun.sleep(5);
+    await Bun.sleep(1);
   }
   expect(predicate()).toBe(true);
 }

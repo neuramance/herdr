@@ -361,6 +361,7 @@ fn run_client_with_mode(
         .map_err(io::Error::other)?;
 
     let should_quit = Arc::new(AtomicBool::new(false));
+    let quit_notify = Arc::new(tokio::sync::Notify::new());
     #[cfg(unix)]
     let mut pid_registration = (client_rendered_shell && !is_remote_client_process())
         .then(|| hot_reload::ClientPidRegistration::register(&socket_path));
@@ -368,8 +369,10 @@ fn run_client_with_mode(
     // ctrlc's "termination" feature also catches SIGTERM/SIGHUP so direct
     // termination signals still run the quit path and TerminalGuard::Drop.
     let quit_flag = should_quit.clone();
+    let quit_signal_notify = quit_notify.clone();
     if let Err(err) = ctrlc::set_handler(move || {
         quit_flag.store(true, Ordering::Release);
+        quit_signal_notify.notify_one();
     }) {
         warn!(%err, "failed to install termination handler; terminal restore relies on TerminalGuard::Drop and the panic hook");
     }
@@ -383,7 +386,10 @@ fn run_client_with_mode(
             cell_width_px,
             cell_height_px,
             exact_cell_size,
-            should_quit.clone(),
+            ClientShutdownSignal {
+                flag: should_quit.clone(),
+                notify: quit_notify.clone(),
+            },
             loop_config,
             attach_escape,
             &terminal_guard,
@@ -472,6 +478,11 @@ enum ClientLoopExit {
     HotReload,
 }
 
+struct ClientShutdownSignal {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
 /// The main client event loop.
 ///
 /// Uses a threaded architecture:
@@ -487,11 +498,15 @@ async fn run_client_loop(
     initial_cell_width_px: u32,
     initial_cell_height_px: u32,
     initial_pixel_geometry_exact: bool,
-    should_quit: Arc<AtomicBool>,
+    shutdown: ClientShutdownSignal,
     mut config: ClientLoopConfig,
     attach_escape: Option<AttachEscapeState>,
     _terminal_guard: &TerminalGuard,
 ) -> Result<ClientLoopExit, ClientError> {
+    let ClientShutdownSignal {
+        flag: should_quit,
+        notify: quit_notify,
+    } = shutdown;
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
@@ -600,6 +615,15 @@ async fn run_client_loop(
             event_tx.clone(),
             should_quit.clone(),
             shell.i9_metrics_visible(),
+        )
+    });
+    #[cfg(target_os = "macos")]
+    let m4_metrics_control = state.shell.as_mut().map(|shell| {
+        shell.enable_m4_metrics();
+        shell::spawn_m4_metrics_reader(
+            event_tx.clone(),
+            should_quit.clone(),
+            shell.m4_metrics_visible(),
         )
     });
     let pulse_feed_control = state.shell.as_ref().map(|shell| {
@@ -903,6 +927,10 @@ async fn run_client_loop(
                 if let Some(tx) = i9_metrics_control.as_ref() {
                     tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(tx) = m4_metrics_control.as_ref() {
+                    tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
+                }
                 if let Some(tx) = pulse_feed_control.as_ref() {
                     tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
                 }
@@ -913,6 +941,13 @@ async fn run_client_loop(
         }
         if let (Some(tx), Some(shell)) = (i9_metrics_control.as_ref(), state.shell.as_ref()) {
             let visible = shell.i9_metrics_visible();
+            if tx.borrow().visible != visible {
+                tx.send_modify(|ctrl| ctrl.visible = visible);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let (Some(tx), Some(shell)) = (m4_metrics_control.as_ref(), state.shell.as_ref()) {
+            let visible = shell.m4_metrics_visible();
             if tx.borrow().visible != visible {
                 tx.send_modify(|ctrl| ctrl.visible = visible);
             }
@@ -985,6 +1020,7 @@ async fn run_client_loop(
             event
         } else {
             tokio::select! {
+                _ = quit_notify.notified() => break,
                 ev = power_monitor.recv() => ClientLoopEvent::HostPower(ev),
                 _ = tokio::time::sleep_until(timer_deadline.into()) => ClientLoopEvent::Timer,
                 ev = stdin_rx.recv(), if stdin_open => match ev {
@@ -1004,6 +1040,7 @@ async fn run_client_loop(
         } else {
             tokio::select! {
                 biased;
+                _ = quit_notify.notified() => break,
                 _ = async {
                     match reload_signal.as_mut() {
                         Some(signal) => signal.recv().await,
@@ -1032,6 +1069,10 @@ async fn run_client_loop(
                     #[cfg(unix)]
                     resize_wake.notify_one();
                     if let Some(tx) = i9_metrics_control.as_ref() {
+                        tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(tx) = m4_metrics_control.as_ref() {
                         tx.send_modify(|ctrl| ctrl.wake_gen = ctrl.wake_gen.wrapping_add(1));
                     }
                     if let Some(tx) = pulse_feed_control.as_ref() {
@@ -1123,6 +1164,62 @@ async fn run_client_loop(
                         .as_mut()
                         .and_then(|shell| {
                             shell.compose_i9_metrics_patch(
+                                state.reported_size.0,
+                                state.reported_size.1,
+                            )
+                        })
+                        .is_some_and(|patch| state.present_surface_patch(patch).unwrap_or(false));
+                    if !patched {
+                        let frame = state.shell.as_mut().and_then(|shell| {
+                            shell.compose(state.reported_size.0, state.reported_size.1)
+                        });
+                        if frame.is_some() {
+                            let outcome = shell::ClientShellInput {
+                                repaint: true,
+                                ..shell::ClientShellInput::default()
+                            };
+                            if finish_client_shell_input(
+                                &mut state,
+                                outcome,
+                                frame,
+                                &mut write_stream,
+                                &mut pending_activation,
+                                &mut endpoint_commands,
+                                &mut prefix_input_source,
+                                &mut scheduled_activation,
+                            )? {
+                                return Ok(ClientLoopExit::Quit);
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ClientLoopEvent::M4Metrics(update) => {
+                let mut changed = state
+                    .shell
+                    .as_mut()
+                    .is_some_and(|shell| shell.apply_m4_metrics_update(update));
+                while let Ok(next) = event_rx.try_recv() {
+                    match next {
+                        ClientLoopEvent::M4Metrics(more) => {
+                            changed |= state
+                                .shell
+                                .as_mut()
+                                .is_some_and(|shell| shell.apply_m4_metrics_update(more));
+                        }
+                        other => {
+                            deferred_event = Some(other);
+                            break;
+                        }
+                    }
+                }
+                if changed {
+                    let patched = state
+                        .shell
+                        .as_mut()
+                        .and_then(|shell| {
+                            shell.compose_m4_metrics_patch(
                                 state.reported_size.0,
                                 state.reported_size.1,
                             )

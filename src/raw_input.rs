@@ -199,6 +199,7 @@ fn events_from_framed_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEvent> {
 #[derive(Default)]
 pub(crate) struct RawInputByteFramer {
     buffer: Vec<u8>,
+    paste_scan_offset: usize,
     discard_until: Option<ControlStringFamily>,
     discarded_tail_bytes: usize,
     // Keep the discarded prefix separate from continuation bytes awaiting validation.
@@ -276,6 +277,7 @@ impl RawInputByteFramer {
         if let Some(prefix_len) = self.awaiting_mouse_tail_after.take() {
             if !continues_escape_sequence(&self.buffer) {
                 // The prefix already outlived keyboard timing; it was a key.
+                self.paste_scan_offset = 0;
                 let mut chunks = vec![self.buffer.drain(..prefix_len).collect()];
                 chunks.extend(self.drain_available_chunks());
                 return chunks;
@@ -330,6 +332,7 @@ impl RawInputByteFramer {
             "dropping unfinished host color response before new input"
         );
         self.buffer.clear();
+        self.paste_scan_offset = 0;
         self.partial_host_color_reply_read_at = None;
     }
 
@@ -414,6 +417,14 @@ impl RawInputByteFramer {
         !self.buffer.is_empty()
     }
 
+    #[cfg(any(unix, test))]
+    pub(crate) fn needs_idle_flush(&self) -> bool {
+        !self.buffer.is_empty()
+            || self.lone_escape_recently_flushed
+            || self.host_reply_activity_at.is_some()
+            || matches!(self.discard_until, Some(ControlStringFamily::StTerminated))
+    }
+
     #[cfg(unix)]
     pub(crate) fn set_host_escape_disambiguation_active(&mut self, active: bool) {
         self.host_escape_disambiguation_active = active;
@@ -469,8 +480,14 @@ impl RawInputByteFramer {
 
     #[cfg(any(windows, test))]
     pub(crate) fn has_pending_bracketed_paste(&self) -> bool {
-        self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
+        self.buffer.starts_with(BRACKETED_PASTE_START) && {
+            let scan_from = self
+                .paste_scan_offset
+                .saturating_sub(BRACKETED_PASTE_END.len() - 1)
+                .max(BRACKETED_PASTE_START.len())
+                .min(self.buffer.len());
+            find_subsequence(&self.buffer[scan_from..], BRACKETED_PASTE_END).is_none()
+        }
     }
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<Vec<u8>> {
@@ -505,6 +522,7 @@ impl RawInputByteFramer {
             let keep_discarding = plausible_control_string_tail(family, &self.buffer);
             self.discarded_tail_bytes = self.discarded_tail_bytes.saturating_add(self.buffer.len());
             self.buffer.clear();
+            self.paste_scan_offset = 0;
             if keep_discarding && self.discarded_tail_bytes <= MAX_DISCARDED_CONTROL_TAIL_BYTES {
                 if keep_split_st {
                     self.buffer.push(ESC);
@@ -548,6 +566,7 @@ impl RawInputByteFramer {
             );
             let mut prefix = vec![ESC];
             prefix.append(&mut self.buffer);
+            self.paste_scan_offset = 0;
             self.retain_timed_out_mouse_prefix(prefix);
             self.lone_escape_recently_flushed = false;
             return chunks;
@@ -559,19 +578,27 @@ impl RawInputByteFramer {
                 "discarding incomplete SGR mouse sequence after input timeout"
             );
             let prefix = std::mem::take(&mut self.buffer);
+            self.paste_scan_offset = 0;
             self.retain_timed_out_mouse_prefix(prefix);
             return chunks;
         }
 
-        if self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
-        {
+        if self.buffer.starts_with(BRACKETED_PASTE_START) && {
+            let scan_from = self
+                .paste_scan_offset
+                .saturating_sub(BRACKETED_PASTE_END.len() - 1)
+                .max(BRACKETED_PASTE_START.len())
+                .min(self.buffer.len());
+            find_subsequence(&self.buffer[scan_from..], BRACKETED_PASTE_END).is_none()
+        } {
+            self.paste_scan_offset = self.buffer.len();
             tracing::trace!(
                 len = self.buffer.len(),
                 "waiting for bracketed paste terminator"
             );
             return chunks;
         }
+        self.paste_scan_offset = 0;
 
         #[cfg(windows)]
         if self.host_default_color_query_issued
@@ -752,13 +779,28 @@ impl RawInputByteFramer {
 
     fn drain_available_chunks(&mut self) -> Vec<Vec<u8>> {
         let mut chunks = Vec::new();
+        let mut pos = 0usize;
 
         loop {
+            let needs_front_recovery = self.timed_out_mouse_prefix.is_some()
+                || self.lone_escape_recently_flushed
+                || self.discard_until.is_some();
+            if needs_front_recovery && pos > 0 {
+                if pos >= self.buffer.len() {
+                    self.buffer.clear();
+                } else {
+                    self.buffer.drain(..pos);
+                }
+                pos = 0;
+                self.paste_scan_offset = 0;
+            }
+
             if let Some(prefix) = &self.timed_out_mouse_prefix {
                 match classify_sgr_mouse_continuation(prefix, &self.buffer) {
                     SgrMouseContinuation::Incomplete => break,
                     SgrMouseContinuation::Complete(len) => {
                         self.buffer.drain(..len);
+                        self.paste_scan_offset = 0;
                     }
                     SgrMouseContinuation::Invalid => {}
                 }
@@ -771,6 +813,7 @@ impl RawInputByteFramer {
                 }
                 if discard_complete_orphaned_sgr_mouse_tail(&mut self.buffer) {
                     self.lone_escape_recently_flushed = false;
+                    self.paste_scan_offset = 0;
                     continue;
                 }
                 self.lone_escape_recently_flushed = false;
@@ -784,6 +827,7 @@ impl RawInputByteFramer {
                         && self.buffer[1] != b'\\'
                     {
                         self.buffer.drain(..1);
+                        self.paste_scan_offset = 0;
                         self.end_host_color_tail_recovery();
                         continue;
                     }
@@ -795,6 +839,7 @@ impl RawInputByteFramer {
                     {
                         if terminator_len.is_none_or(|len| new_escape < len) {
                             self.buffer.drain(..new_escape);
+                            self.paste_scan_offset = 0;
                             self.end_host_color_tail_recovery();
                             continue;
                         }
@@ -807,6 +852,7 @@ impl RawInputByteFramer {
                         .position(|byte| !plausible_host_color_tail_byte(*byte))
                     {
                         self.buffer.drain(..invalid);
+                        self.paste_scan_offset = 0;
                         self.end_host_color_tail_recovery();
                         continue;
                     }
@@ -815,6 +861,7 @@ impl RawInputByteFramer {
                             <= MAX_DISCARDED_CONTROL_TAIL_BYTES
                         {
                             self.buffer.drain(..terminator_len);
+                            self.paste_scan_offset = 0;
                             self.end_host_color_tail_recovery();
                             continue;
                         }
@@ -833,6 +880,7 @@ impl RawInputByteFramer {
                     {
                         self.discard_until = None;
                         self.discarded_tail_bytes = 0;
+                        self.paste_scan_offset = 0;
                         continue;
                     }
                     break;
@@ -843,24 +891,78 @@ impl RawInputByteFramer {
                     break;
                 };
                 self.buffer.drain(..terminator_len);
+                self.paste_scan_offset = 0;
                 self.discard_until = None;
                 self.discarded_tail_bytes = 0;
                 continue;
+            }
+
+            let rest = &self.buffer[pos..];
+            if rest.is_empty() {
+                break;
             }
 
             // Kitty key reports carry Alt in their modifiers and are never
             // Alt-prefixed, so ESC before a complete report is its own key. WezTerm
             // sends an Escape press as bare ESC and the release as a report,
             // and a quick tap delivers both together (#1266).
-            if self.buffer.starts_with(b"\x1b\x1b")
-                && (self.split_coalesced_escape || starts_with_kitty_key_report(&self.buffer[1..]))
+            if rest.starts_with(b"\x1b\x1b")
+                && (self.split_coalesced_escape || starts_with_kitty_key_report(&rest[1..]))
             {
                 chunks.push(vec![ESC]);
-                self.buffer.drain(..1);
+                pos += 1;
+                self.paste_scan_offset = 0;
                 continue;
             }
 
-            let Some((event, consumed)) = extract_one_event(&self.buffer) else {
+            if rest.starts_with(BRACKETED_PASTE_START) {
+                let scan_from = if pos == 0 {
+                    self.paste_scan_offset
+                        .saturating_sub(BRACKETED_PASTE_END.len() - 1)
+                        .max(BRACKETED_PASTE_START.len())
+                        .min(rest.len())
+                } else {
+                    BRACKETED_PASTE_START.len()
+                };
+                let Some(rel_end) = find_subsequence(&rest[scan_from..], BRACKETED_PASTE_END)
+                else {
+                    if pos > 0 {
+                        self.buffer.drain(..pos);
+                        pos = 0;
+                    }
+                    self.paste_scan_offset = self.buffer.len();
+                    break;
+                };
+                let end = scan_from + rel_end;
+                if std::str::from_utf8(&rest[BRACKETED_PASTE_START.len()..end]).is_err() {
+                    break;
+                }
+                let consumed = end + BRACKETED_PASTE_END.len();
+                self.held_pending_host_reply_esc = false;
+                chunks.push(rest[..consumed].to_vec());
+                pos += consumed;
+                self.paste_scan_offset = 0;
+                continue;
+            }
+
+            if rest[0] != ESC {
+                let Some(consumed) = first_complete_utf8_char_len(rest) else {
+                    break;
+                };
+                let Ok(text) = std::str::from_utf8(&rest[..consumed]) else {
+                    break;
+                };
+                if parse_terminal_key_sequence(text).is_none() {
+                    break;
+                }
+                self.held_pending_host_reply_esc = false;
+                chunks.push(rest[..consumed].to_vec());
+                pos += consumed;
+                self.paste_scan_offset = 0;
+                continue;
+            }
+
+            let Some((event, consumed)) = extract_one_event(rest) else {
                 break;
             };
             if matches!(
@@ -886,8 +988,18 @@ impl RawInputByteFramer {
                 self.host_reply_activity_at = Some(Instant::now());
             }
             self.held_pending_host_reply_esc = false;
-            chunks.push(self.buffer[..consumed].to_vec());
-            self.buffer.drain(..consumed);
+            chunks.push(self.buffer[pos..pos + consumed].to_vec());
+            pos += consumed;
+            self.paste_scan_offset = 0;
+        }
+
+        if pos > 0 {
+            if pos >= self.buffer.len() {
+                self.buffer.clear();
+            } else {
+                self.buffer.drain(..pos);
+            }
+            self.paste_scan_offset = 0;
         }
 
         chunks
@@ -3797,5 +3909,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn incremental_bracketed_paste_handles_split_terminator_and_large_payloads() {
+        let mut framer = RawInputByteFramer::default();
+        let body = "hello-world-".repeat(20_000);
+        let mut wire = Vec::with_capacity(body.len() + 16);
+        wire.extend_from_slice(BRACKETED_PASTE_START);
+        wire.extend_from_slice(body.as_bytes());
+        wire.extend_from_slice(BRACKETED_PASTE_END);
+        wire.extend_from_slice(b"xy");
+
+        let split_at = wire.len() - 5;
+        let mut out = Vec::new();
+        for piece in wire[..split_at].chunks(4096) {
+            out.extend(framer.push(piece));
+        }
+        assert!(out.is_empty());
+        assert!(framer.has_pending_bracketed_paste());
+        out.extend(framer.push(&wire[split_at..]));
+        assert_eq!(out.len(), 3);
+        assert_eq!(complete_text_bracketed_paste(&out[0]), Some(body.as_str()));
+        assert_eq!(out[1], b"x");
+        assert_eq!(out[2], b"y");
+        assert!(!framer.needs_idle_flush());
     }
 }

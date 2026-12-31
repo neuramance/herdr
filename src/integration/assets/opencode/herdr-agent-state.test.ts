@@ -1,45 +1,23 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import net from "node:net";
 
 const originalArgv = process.argv;
-afterEach(() => { process.argv = originalArgv; });
+const originalEnvironment = {
+  HERDR_ENV: process.env.HERDR_ENV,
+  HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
+  HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+};
 
 const requests: unknown[] = [];
 const clients: FakeClient[] = [];
 const requestWaiters: Array<() => void> = [];
 let autoAcknowledge = true;
 let importCounter = 0;
+let createConnectionSpy: ReturnType<typeof spyOn> | undefined;
 
 type FakeClient = {
   emit: (event: string) => void;
 };
-
-mock.module("node:net", () => ({
-  default: {
-    createConnection(_path: string, onConnect: () => void) {
-      const handlers = new Map<string, () => void>();
-      const client = {
-        write(input: string) {
-          requests.push(JSON.parse(input.trim()));
-          requestWaiters.shift()?.();
-          if (autoAcknowledge) {
-            queueMicrotask(() => client.emit("data"));
-          }
-        },
-        setTimeout() {},
-        on(event: string, handler: () => void) {
-          handlers.set(event, handler);
-        },
-        destroy() {},
-        emit(event: string) {
-          handlers.get(event)?.();
-        },
-      };
-      clients.push(client);
-      queueMicrotask(onConnect);
-      return client;
-    },
-  },
-}));
 
 beforeEach(() => {
   requests.length = 0;
@@ -50,11 +28,49 @@ beforeEach(() => {
   process.env.HERDR_ENV = "1";
   process.env.HERDR_SOCKET_PATH = "test.sock";
   process.env.HERDR_PANE_ID = "test:p1";
+  createConnectionSpy = spyOn(net, "createConnection").mockImplementation(((
+    _path: unknown,
+    onConnect?: () => void,
+  ) => {
+    const handlers = new Map<string, () => void>();
+    const client = {
+      write(input: string) {
+        requests.push(JSON.parse(input.trim()));
+        requestWaiters.shift()?.();
+        if (autoAcknowledge) {
+          queueMicrotask(() => client.emit("data"));
+        }
+      },
+      setTimeout() {},
+      on(event: string, handler: () => void) {
+        handlers.set(event, handler);
+      },
+      destroy() {},
+      emit(event: string) {
+        handlers.get(event)?.();
+      },
+    };
+    clients.push(client);
+    queueMicrotask(() => onConnect?.());
+    return client;
+  }) as unknown as typeof net.createConnection);
+});
+
+afterEach(() => {
+  process.argv = originalArgv;
+  createConnectionSpy?.mockRestore();
+  createConnectionSpy = undefined;
+  for (const [name, value] of Object.entries(originalEnvironment)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
 });
 
 async function loadPlugin() {
   importCounter += 1;
-  const { HerdrAgentStatePlugin } = await import(`./herdr-agent-state.js?test=${importCounter}`);
+  const { HerdrAgentStatePlugin } = await import(
+    `./herdr-agent-state.js?opencode-test=${importCounter}`
+  );
   return HerdrAgentStatePlugin();
 }
 
@@ -253,7 +269,7 @@ function requestMethod(request: unknown): unknown {
 }
 
 test("dual server entrypoint keeps V1 hooks and never reports from the V2 shared server", async () => {
-  const module = await import(`./herdr-agent-state.js?test=${++importCounter}`);
+  const module = await import(`./herdr-agent-state.js?opencode-test=${++importCounter}`);
   expect(module.default.server).toBe(module.HerdrAgentStatePlugin);
   expect(await module.default.setup({})).toBeUndefined();
   expect(requests).toHaveLength(0);

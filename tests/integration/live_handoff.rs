@@ -1,6 +1,4 @@
-#![cfg(unix)]
-
-pub mod support;
+use crate::support;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -8,17 +6,16 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use support::{
+use crate::support::{
     cleanup_test_base, client_shell_handshake, register_runtime_dir, register_spawned_herdr_pid,
     send_client_shell_shift_enter, unregister_spawned_herdr_pid, wait_for_client_shell_bootstrap,
     wait_for_message_variant, wait_for_socket, SERVER_MESSAGE_ENDPOINT_CONTROL,
     SERVER_MESSAGE_SERVER_SHUTDOWN,
 };
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 struct SpawnedHerdr {
     _master: Box<dyn MasterPty + Send>,
@@ -36,13 +33,6 @@ impl Drop for SpawnedHerdr {
         support::stop_spawned_herdr(&mut *self.child);
         unregister_spawned_herdr_pid(pid);
     }
-}
-
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn unique_test_dir() -> PathBuf {
@@ -581,7 +571,6 @@ fn wait_for_http_contains(port: u16, needle: &str, timeout: Duration) -> String 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn live_server_holds_one_pty_master_fd_per_pane() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -663,7 +652,6 @@ fn live_server_holds_one_pty_master_fd_per_pane() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_handoff_unknown_pane_exit_preserves_session_on_shutdown() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -755,7 +743,6 @@ fn live_handoff_unknown_pane_exit_preserves_session_on_shutdown() {
 fn live_handoff_carries_more_panes_than_one_scm_rights_message() {
     const PANES: usize = 70;
 
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -825,7 +812,6 @@ fn live_handoff_carries_more_panes_than_one_scm_rights_message() {
 
 #[test]
 fn live_handoff_preserves_named_session_socket_paths() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -858,7 +844,6 @@ fn live_handoff_preserves_named_session_socket_paths() {
 
 #[test]
 fn live_handoff_ignores_leaked_default_socket_env_for_named_session() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -905,7 +890,6 @@ fn live_handoff_ignores_leaked_default_socket_env_for_named_session() {
 
 #[test]
 fn live_handoff_preserves_client_socket_env_without_api_socket_env() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -940,7 +924,6 @@ fn live_handoff_preserves_client_socket_env_without_api_socket_env() {
 
 #[test]
 fn live_handoff_preserves_installed_plugins() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -987,7 +970,6 @@ fn live_handoff_preserves_installed_plugins() {
 
 #[test]
 fn live_handoff_preserves_pane_process_io() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1177,7 +1159,6 @@ fn live_handoff_preserves_pane_process_io() {
 
 #[test]
 fn live_handoff_preserves_keyboard_protocol_for_client_input() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1273,7 +1254,6 @@ pathlib.Path({received:?}).write_text(data.hex())
 
 #[test]
 fn live_handoff_preserves_modify_other_keys_for_client_input() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1373,7 +1353,6 @@ pathlib.Path({received:?}).write_text(data.hex())
 
 #[test]
 fn live_handoff_accepts_canonical_pane_id_from_child_env() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1458,7 +1437,6 @@ fn live_handoff_accepts_canonical_pane_id_from_child_env() {
 fn live_handoff_keeps_unmanaged_agent_name_bound_to_saved_session() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1613,26 +1591,27 @@ fn live_handoff_keeps_unmanaged_agent_name_bound_to_saved_session() {
 fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let api_socket = runtime_dir.join("herdr.sock");
     let started_marker = base.join("agent-started");
+    let stop_marker = base.join("agent-stop");
     let exited_marker = base.join("agent-exited");
     let ready_marker = base.join("shell-ready");
     let shell_marker = base.join("shell-after-agent");
     let bin = base.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let delayed_shell = bin.join("delayed-shell");
-    fs::write(&delayed_shell, "#!/bin/sh\n/bin/sleep 0.4\nexec /bin/sh\n").unwrap();
+    fs::write(&delayed_shell, "#!/bin/sh\n/bin/sleep 0.05\nexec /bin/sh\n").unwrap();
     fs::set_permissions(&delayed_shell, fs::Permissions::from_mode(0o755)).unwrap();
     let fake_pi = bin.join("pi");
     fs::write(
         &fake_pi,
         format!(
-            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\n/bin/sleep 1\necho exited > {}\n",
+            "#!/bin/sh\nexport HERDR_AGENT=pi\necho started > {}\nwhile [ ! -f '{}' ]; do /bin/sleep 0.02; done\necho exited > {}\n",
             started_marker.display(),
+            stop_marker.display(),
             exited_marker.display()
         ),
     )
@@ -1703,8 +1682,26 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
     ));
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
+    fs::write(&stop_marker, "stop").unwrap();
     support::wait_for_file(&exited_marker, Duration::from_secs(5));
-    thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let info = request(
+            &api_socket,
+            serde_json::json!({
+                "id": "test:pane:process-info",
+                "method": "pane.process_info",
+                "params": {"pane_id": pane_id}
+            }),
+        );
+        let process_info = &info["result"]["process_info"];
+        if process_info["shell_pid"].as_u64().is_some()
+            && process_info["foreground_process_group_id"] == process_info["shell_pid"]
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 
     assert_ok(request(
         &api_socket,
@@ -1725,7 +1722,6 @@ fn live_handoff_keeps_agent_started_pane_after_agent_exits() {
 
 #[test]
 fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1792,7 +1788,6 @@ fn live_handoff_keeps_shell_pane_after_foreground_process_exits() {
 
 #[test]
 fn live_handoff_preserves_python_http_server() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1864,7 +1859,6 @@ fn live_handoff_preserves_python_http_server() {
 
 #[test]
 fn live_handoff_preserves_http_servers_across_multiple_sessions() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -1957,7 +1951,6 @@ fn live_handoff_preserves_http_servers_across_multiple_sessions() {
 
 #[test]
 fn live_handoff_bad_expected_protocol_rolls_back_old_server() {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -2035,7 +2028,6 @@ fn live_handoff_bad_expected_protocol_rolls_back_old_server() {
 }
 
 fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
-    let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");

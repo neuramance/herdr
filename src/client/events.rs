@@ -27,6 +27,8 @@ pub(super) enum ClientLoopEvent {
     EndpointCatalog(Result<Vec<endpoint::SavedSshEndpoint>, String>),
     HostPower(crate::platform::HostPowerEvent),
     I9Metrics(shell::I9MetricsUpdate),
+    #[cfg(target_os = "macos")]
+    M4Metrics(shell::M4MetricsUpdate),
     PulseFeed(shell::PulseFeedUpdate),
     ActivateEndpoint {
         endpoint_id: endpoint::ClientEndpointId,

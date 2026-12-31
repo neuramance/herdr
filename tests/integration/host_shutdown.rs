@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use std::io::{BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;

@@ -53,7 +53,7 @@ fn with_manifest_dirs<T>(name: &str, f: impl FnOnce() -> T) -> T {
     let _ = std::fs::remove_dir_all(&base);
     std::env::set_var("XDG_CONFIG_HOME", &config_dir);
     std::env::set_var("XDG_STATE_HOME", &state_dir);
-    reload_manifests();
+    reload_manifests_for_agents(&[Agent::Codex]);
     let result = f();
     match old_config {
         Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
@@ -63,7 +63,7 @@ fn with_manifest_dirs<T>(name: &str, f: impl FnOnce() -> T) -> T {
         Some(value) => std::env::set_var("XDG_STATE_HOME", value),
         None => std::env::remove_var("XDG_STATE_HOME"),
     }
-    reload_manifests();
+    reload_manifests_for_agents(&[Agent::Codex]);
     let _ = std::fs::remove_dir_all(&base);
     result
 }
@@ -72,7 +72,7 @@ fn write_remote_codex(content: &str) {
     let path = crate::detect::manifest_update::remote_manifest_path(Agent::Codex);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
-    reload_manifests();
+    reload_manifests_for_agents(&[Agent::Codex]);
 }
 
 fn write_remote_codex_without_reload(content: &str) {
@@ -85,7 +85,7 @@ fn write_local_codex(content: &str) {
     let path = override_path(Agent::Codex).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
-    reload_manifests();
+    reload_manifests_for_agents(&[Agent::Codex]);
 }
 
 #[test]
@@ -906,4 +906,44 @@ region = " top_non_empty_lines(1) "
 contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
+}
+
+#[test]
+fn detect_with_osc_matches_explain_for_all_bundled_manifests() {
+    let samples = [
+        DetectionInput {
+            screen: "",
+            osc_title: "",
+            osc_progress: "",
+        },
+        DetectionInput {
+            screen: "Running tests...\nWorking on task\nEsc to interrupt\n",
+            osc_title: "⠋ Claude Code",
+            osc_progress: "4;3;",
+        },
+        DetectionInput {
+            screen: "Allow tool execution?\n[y/n]\nDo you want to proceed?\n1. Yes\n2. No\n",
+            osc_title: "Claude Code",
+            osc_progress: "4;0;",
+        },
+        DetectionInput {
+            screen: "────────────────────────\n> Ask anything\n────────────────────────\n",
+            osc_title: "",
+            osc_progress: "",
+        },
+        DetectionInput {
+            screen: "Thinking...\n• Working (3s • esc to interrupt)\n› Ask Codex to do anything\n",
+            osc_title: "working",
+            osc_progress: "4;1;50",
+        },
+    ];
+    for agent in Agent::SCREEN_MANIFEST_AGENTS {
+        for input in samples {
+            assert_eq!(
+                detect_with_osc(agent, input),
+                explain_with_input(agent, input).into_detection(),
+                "mismatch for agent={agent:?} input={input:?}"
+            );
+        }
+    }
 }

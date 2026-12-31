@@ -156,6 +156,15 @@ impl BlitEncoder {
         self.last_frame.as_ref() == Some(frame)
     }
 
+    pub(crate) fn is_current_with_suppressed_visible_cursor(
+        &self,
+        frame: &FrameData,
+        suppress_visible_cursor: bool,
+    ) -> bool {
+        self.suppress_visible_cursor == suppress_visible_cursor
+            && self.last_frame.as_ref() == Some(frame)
+    }
+
     pub(crate) fn encode_patch(
         &self,
         rows: &[PaneSurfacePatchRow],
@@ -758,6 +767,15 @@ fn blit_patch_to(
 ) {
     let _ = writer.write_all(b"\x1b[?2026h\x1b[?25l\x1b]8;;\x1b\\");
     let mut state = AnsiWriteState::new();
+    let sanitized_hyperlinks = if frame.hyperlinks.is_empty()
+        || rows
+            .iter()
+            .all(|row| row.cells.iter().all(|cell| cell.hyperlink.is_none()))
+    {
+        Vec::new()
+    } else {
+        sanitized_frame_hyperlinks(frame)
+    };
     for row in rows {
         let mut invalidated = 0usize;
         let mut to_skip = 0usize;
@@ -778,7 +796,13 @@ fn blit_patch_to(
             if !cell.skip && (!equal || invalidated > 0) && to_skip == 0 {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row.y));
-                write_cell(&mut writer, cursor_position, cell, &mut state, frame);
+                write_cell(
+                    &mut writer,
+                    cursor_position,
+                    cell,
+                    &mut state,
+                    &sanitized_hyperlinks,
+                );
                 next_inline_col =
                     (cell.symbol.is_ascii() && cur_w == 1).then_some(col.saturating_add(1));
             }
@@ -787,7 +811,7 @@ fn blit_patch_to(
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
         }
     }
-    close_hyperlink(&mut writer, &mut state.active_hyperlink);
+    close_hyperlink(&mut writer, &mut state);
     if !state.last_sgr.is_empty() {
         let _ = writer.write_all(b"\x1b[0m");
     }
@@ -1036,6 +1060,11 @@ fn write_ime_anchor_cursor_state(writer: &mut impl Write, cursor: HostCursorStat
 
 fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
     let mut state = AnsiWriteState::new();
+    let sanitized_hyperlinks = if frame.hyperlinks.is_empty() {
+        Vec::new()
+    } else {
+        sanitized_frame_hyperlinks(frame)
+    };
     for row in 0..frame.height {
         let mut to_skip = 0usize;
         let mut next_inline_col = None;
@@ -1054,7 +1083,13 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
             }
 
             let cursor_position = (next_inline_col != Some(col)).then_some((col, row));
-            write_cell(writer, cursor_position, cell, &mut state, frame);
+            write_cell(
+                writer,
+                cursor_position,
+                cell,
+                &mut state,
+                &sanitized_hyperlinks,
+            );
             let width = cell_width(cell);
             next_inline_col =
                 (cell.symbol.is_ascii() && width == 1).then_some(col.saturating_add(1));
@@ -1062,15 +1097,10 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
         }
     }
 
-    close_hyperlink(writer, &mut state.active_hyperlink);
+    close_hyperlink(writer, &mut state);
 
     // Reset style at the end.
     let _ = writer.write_all(b"\x1b[0m");
-}
-
-fn cell_hyperlink_uri<'a>(frame: &'a FrameData, cell: &CellData) -> Option<&'a str> {
-    let index = cell.hyperlink? as usize;
-    frame.hyperlinks.get(index).map(String::as_str)
 }
 
 fn sanitized_hyperlink_uri(uri: &str) -> Option<String> {
@@ -1099,34 +1129,47 @@ fn sanitized_cell_hyperlink_uri<'a>(
 
 fn write_hyperlink_if_changed(
     writer: &mut impl Write,
-    active: &mut Option<String>,
-    requested: Option<&str>,
+    state: &mut AnsiWriteState,
+    sanitized_hyperlinks: &[Option<String>],
+    cell: &CellData,
 ) {
-    let requested = requested.and_then(sanitized_hyperlink_uri);
-    if active.as_deref() == requested.as_deref() {
+    if cell.hyperlink == state.active_hyperlink_raw {
         return;
     }
-
-    if active.is_some() {
+    let requested = sanitized_cell_hyperlink_uri(sanitized_hyperlinks, cell);
+    let active_uri = state
+        .active_hyperlink_idx
+        .and_then(|idx| sanitized_hyperlinks.get(idx)?.as_deref());
+    state.active_hyperlink_raw = cell.hyperlink;
+    if active_uri == requested {
+        return;
+    }
+    if state.active_hyperlink_idx.is_some() {
         let _ = writer.write_all(b"\x1b]8;;\x1b\\");
     }
-    *active = requested;
-    if let Some(uri) = active.as_deref() {
-        let _ = write!(writer, "\x1b]8;;{uri}\x1b\\");
+    if let Some(uri) = requested {
+        state.active_hyperlink_idx = cell.hyperlink.map(|idx| idx as usize);
+        let _ = writer.write_all(b"\x1b]8;;");
+        let _ = writer.write_all(uri.as_bytes());
+        let _ = writer.write_all(b"\x1b\\");
+    } else {
+        state.active_hyperlink_idx = None;
     }
 }
 
-fn close_hyperlink(writer: &mut impl Write, active: &mut Option<String>) {
-    if active.take().is_some() {
+fn close_hyperlink(writer: &mut impl Write, state: &mut AnsiWriteState) {
+    if state.active_hyperlink_idx.take().is_some() {
         let _ = writer.write_all(b"\x1b]8;;\x1b\\");
     }
+    state.active_hyperlink_raw = None;
 }
 
 struct AnsiWriteState {
     last_sgr: Vec<u8>,
     sgr_scratch: Vec<u8>,
     last_style: Option<(u32, u32, u16)>,
-    active_hyperlink: Option<String>,
+    active_hyperlink_idx: Option<usize>,
+    active_hyperlink_raw: Option<u32>,
 }
 
 impl AnsiWriteState {
@@ -1135,7 +1178,8 @@ impl AnsiWriteState {
             last_sgr: Vec::with_capacity(48),
             sgr_scratch: Vec::with_capacity(48),
             last_style: None,
-            active_hyperlink: None,
+            active_hyperlink_idx: None,
+            active_hyperlink_raw: None,
         }
     }
 }
@@ -1145,7 +1189,7 @@ fn write_cell(
     cursor_position: Option<(u16, u16)>,
     cell: &CellData,
     state: &mut AnsiWriteState,
-    frame: &FrameData,
+    sanitized_hyperlinks: &[Option<String>],
 ) {
     if cell.skip {
         return;
@@ -1165,12 +1209,8 @@ fn write_cell(
         state.last_style = Some(style);
     }
 
-    if state.active_hyperlink.is_some() || cell.hyperlink.is_some() {
-        write_hyperlink_if_changed(
-            writer,
-            &mut state.active_hyperlink,
-            cell_hyperlink_uri(frame, cell),
-        );
+    if state.active_hyperlink_idx.is_some() || cell.hyperlink.is_some() {
+        write_hyperlink_if_changed(writer, state, sanitized_hyperlinks, cell);
     }
     let _ = writer.write_all(cell.symbol.as_bytes());
 }
@@ -1241,7 +1281,13 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
             if !cell.skip && (!equal || invalidated > 0) && to_skip == 0 {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row));
-                write_cell(writer, cursor_position, cell, &mut state, frame);
+                write_cell(
+                    writer,
+                    cursor_position,
+                    cell,
+                    &mut state,
+                    &sanitized_hyperlinks,
+                );
                 next_inline_col =
                     (cell.symbol.is_ascii() && cur_w == 1).then_some(col.saturating_add(1));
             }
@@ -1252,7 +1298,7 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
         }
     }
 
-    close_hyperlink(writer, &mut state.active_hyperlink);
+    close_hyperlink(writer, &mut state);
 
     // Reset style if we wrote anything.
     if !state.last_sgr.is_empty() {

@@ -315,16 +315,14 @@ impl HeadlessServer {
         info!(%reason, "server shutdown initiated");
         self.shutting_down = true;
 
-        // Clear client-local host graphics, then send ServerShutdown to all connected clients.
-        let shutdown_msg = ServerMessage::ServerShutdown {
-            reason: Some("server is shutting down".to_owned()),
-        };
-        self.send_to_all_clients(shutdown_msg);
+        if !self.clients.is_empty() {
+            let shutdown_msg = ServerMessage::ServerShutdown {
+                reason: Some("server is shutting down".to_owned()),
+            };
+            self.send_to_all_clients(shutdown_msg);
 
-        // Give client writer threads a moment to flush the shutdown message.
-        // A short sleep ensures the message is written to the socket before
-        // we close the connections.
-        std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
+        }
 
         // Signal the main loop to exit.
         self.should_quit.store(true, Ordering::Release);

@@ -4108,3 +4108,124 @@ fn agents_and_i9_sidebar_sections_toggle_persist_and_fit_minimum_width() {
     assert!(restored.i9_metrics_collapsed);
     let _ = std::fs::remove_file(&prefs_path);
 }
+
+#[test]
+fn m4_sidebar_section_renders_below_i9_toggles_persists_and_patches() {
+    let mut config = Config::default();
+    config.ui.sidebar_width = 24;
+    let prefs_path = std::env::temp_dir().join(format!(
+        "herdr-m4-sidebar-prefs-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&prefs_path);
+
+    let mut state = ClientShellState::new(
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),
+    );
+    state.set_endpoint_snapshot(&ClientEndpointId::Local, Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.enable_i9_metrics();
+    state.enable_m4_metrics();
+    assert!(
+        state.apply_m4_metrics_update(super::super::M4MetricsUpdate::Sample(
+            super::super::m4_metrics::M4MetricsSample {
+                load1: 1.6,
+                cores: 16,
+                memory_bytes: Some(super::super::i9_metrics::MetricAmount {
+                    used: 32.0 * 1024.0 * 1024.0 * 1024.0,
+                    total: 128.0 * 1024.0 * 1024.0 * 1024.0,
+                }),
+                disk_bytes: Some(super::super::i9_metrics::MetricAmount {
+                    used: 300.0 * 1024.0 * 1024.0 * 1024.0,
+                    total: 1000.0 * 1024.0 * 1024.0 * 1024.0,
+                }),
+                cpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 48.0,
+                    total: 100.0,
+                }),
+                gpu_util_pct: Some(25.0),
+                gpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 42.0,
+                    total: 100.0,
+                }),
+            }
+        ))
+    );
+
+    let frame = state.compose(100, 56).expect("i9 + m4 frame");
+    assert!(state.hits.i9_metrics_toggle.width > 0);
+    assert!(state.hits.m4_metrics_toggle.width > 0);
+    assert_eq!(
+        state.hits.i9_metrics_toggle.y + 6,
+        state.hits.m4_metrics_toggle.y
+    );
+
+    let row_text = |f: &FrameData, y: u16| -> String {
+        f.cells.chunks(f.width as usize).nth(y as usize).unwrap()[..23]
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect()
+    };
+    let m4_header_y = state.hits.m4_metrics_toggle.y;
+    assert!(row_text(&frame, m4_header_y).starts_with(" ▾ m4"));
+    assert!(row_text(&frame, m4_header_y + 1).contains("ld  48°C"));
+    assert!(row_text(&frame, m4_header_y + 2).contains("mem  32G"));
+    assert!(row_text(&frame, m4_header_y + 3).contains("dsk 300G"));
+    assert!(row_text(&frame, m4_header_y + 4).contains("gpu 42°C"));
+
+    assert!(
+        state.apply_m4_metrics_update(super::super::M4MetricsUpdate::Sample(
+            super::super::m4_metrics::M4MetricsSample {
+                load1: 3.2,
+                cores: 16,
+                memory_bytes: Some(super::super::i9_metrics::MetricAmount {
+                    used: 32.0 * 1024.0 * 1024.0 * 1024.0,
+                    total: 128.0 * 1024.0 * 1024.0 * 1024.0,
+                }),
+                disk_bytes: Some(super::super::i9_metrics::MetricAmount {
+                    used: 300.0 * 1024.0 * 1024.0 * 1024.0,
+                    total: 1000.0 * 1024.0 * 1024.0 * 1024.0,
+                }),
+                cpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 55.0,
+                    total: 100.0,
+                }),
+                gpu_util_pct: Some(25.0),
+                gpu_celsius: Some(super::super::i9_metrics::MetricAmount {
+                    used: 42.0,
+                    total: 100.0,
+                }),
+            }
+        ))
+    );
+    let patch = state.compose_m4_metrics_patch(100, 56).expect("m4 patch");
+    assert_eq!(patch.rows.len(), 7);
+    let patched_load: String = patch.rows[2]
+        .cells
+        .iter()
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert!(patched_load.contains("ld  55°C"));
+
+    let toggle = state.hits.m4_metrics_toggle;
+    let outcome =
+        state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x,
+            row: toggle.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    assert!(state.m4_metrics_collapsed);
+    assert_eq!(outcome.ui_sound, Some(crate::sound::UiSound::Toggle));
+
+    let collapsed_frame = state.compose(100, 56).expect("collapsed m4 frame");
+    let collapsed_m4_row = row_text(&collapsed_frame, state.hits.m4_metrics_toggle.y);
+    assert!(collapsed_m4_row.starts_with(" ▸ m4"));
+    assert!(collapsed_m4_row.ends_with("● «"));
+
+    let restored = ClientShellState::new(
+        ClientShellConfig::from_config(&config).with_preferences_path(prefs_path.clone()),
+    );
+    assert!(restored.m4_metrics_collapsed);
+    let _ = std::fs::remove_file(&prefs_path);
+}

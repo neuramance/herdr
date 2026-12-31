@@ -117,6 +117,7 @@ pub(super) struct ShellHitMap {
     pub(super) pulse_range_tabs: [Rect; 4],
     pub(super) pulse_canvas: Rect,
     pub(super) i9_metrics_toggle: Rect,
+    pub(super) m4_metrics_toggle: Rect,
     pub(super) soundboard_buttons:
         [Option<(Rect, crate::sound::SoundboardSound)>; crate::sound::SoundboardSound::COUNT],
     pub(super) sidebar_divider: Rect,
@@ -921,6 +922,9 @@ pub(crate) struct ClientShellState {
     pub(super) i9_metrics: I9MetricsState,
     pub(super) i9_metrics_collapsed: bool,
     pub(super) i9_metrics_toggle_hovered: bool,
+    pub(super) m4_metrics: M4MetricsState,
+    pub(super) m4_metrics_collapsed: bool,
+    pub(super) m4_metrics_toggle_hovered: bool,
     pub(super) pulse_metrics: PulseMetricsState,
     pub(super) pulse_collapsed: bool,
     pub(super) pulse_toggle_hovered: bool,
@@ -1120,6 +1124,9 @@ impl ClientShellState {
             i9_metrics: I9MetricsState::default(),
             i9_metrics_collapsed: preferences.i9_metrics_collapsed.unwrap_or(false),
             i9_metrics_toggle_hovered: false,
+            m4_metrics: M4MetricsState::default(),
+            m4_metrics_collapsed: preferences.m4_metrics_collapsed.unwrap_or(false),
+            m4_metrics_toggle_hovered: false,
             pulse_metrics: PulseMetricsState::with_feed_configured(pulse_feed_configured),
             pulse_collapsed: preferences.pulse_collapsed.unwrap_or(false),
             pulse_toggle_hovered: false,
@@ -1219,6 +1226,16 @@ impl ClientShellState {
         !self.sidebar_collapsed && !self.mobile_layout_active()
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn enable_m4_metrics(&mut self) {
+        self.m4_metrics.enable();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn m4_metrics_visible(&self) -> bool {
+        self.m4_metrics.enabled && !self.sidebar_collapsed && !self.mobile_layout_active()
+    }
+
     pub(in crate::client) fn pulse_feed_control(&self) -> PulseFeedControl {
         PulseFeedControl {
             visible: !self.sidebar_collapsed
@@ -1241,6 +1258,19 @@ impl ClientShellState {
             return false;
         }
         if self.i9_metrics_collapsed {
+            change.header_changed
+        } else {
+            change.header_changed || change.body_changed
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn apply_m4_metrics_update(&mut self, update: M4MetricsUpdate) -> bool {
+        let change = self.m4_metrics.apply_with_change(update);
+        if self.sidebar_collapsed || self.mobile_layout_active() {
+            return false;
+        }
+        if self.m4_metrics_collapsed {
             change.header_changed
         } else {
             change.header_changed || change.body_changed

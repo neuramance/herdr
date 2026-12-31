@@ -245,6 +245,9 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) i9_metrics: &'a I9MetricsState,
     pub(super) i9_metrics_collapsed: bool,
     pub(super) i9_metrics_toggle_hovered: bool,
+    pub(super) m4_metrics: &'a M4MetricsState,
+    pub(super) m4_metrics_collapsed: bool,
+    pub(super) m4_metrics_toggle_hovered: bool,
     pub(super) pulse_metrics: &'a PulseMetricsState,
     pub(super) pulse_collapsed: bool,
     pub(super) pulse_toggle_hovered: bool,
@@ -350,6 +353,7 @@ pub(super) fn render_shell(
         hits.agents_section_toggle = Rect::default();
         hits.soundboard_section_toggle = Rect::default();
         hits.i9_metrics_toggle = Rect::default();
+        hits.m4_metrics_toggle = Rect::default();
         hits.soundboard_buttons = [None; crate::sound::SoundboardSound::COUNT];
         hits.tab_bar_scope_toggle = Rect::default();
         hits.new_workspace = Rect::default();
