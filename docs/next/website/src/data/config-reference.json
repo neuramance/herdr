@@ -1489,6 +1489,30 @@
           "type": "integer",
           "default": "60",
           "description": "Polling interval in seconds for ui.pulse.feed_url when the sidebar pulse section is visible (clamped to 5..3600)."
+        },
+        {
+          "key": "ui.remote_metrics.url",
+          "type": "string",
+          "default": "unset",
+          "description": "Optional loopback SSE URL (http only; 127.0.0.1, [::1], or localhost, with an explicit port) for the remote system and GPU metrics sidebar section. The section is hidden when unset or invalid. An omitted path defaults to /api/live?channels=system,gpu."
+        },
+        {
+          "key": "ui.remote_metrics.label",
+          "type": "string",
+          "default": "remote",
+          "description": "Header label for the remote metrics sidebar section, limited to 12 characters."
+        },
+        {
+          "key": "ui.local_metrics.enabled",
+          "type": "boolean",
+          "default": "true",
+          "description": "macOS only: show the local load, memory, disk, and GPU metrics sidebar section."
+        },
+        {
+          "key": "ui.local_metrics.label",
+          "type": "string",
+          "default": "auto-detected",
+          "description": "macOS only: header label for the local metrics sidebar section, limited to 12 characters. Defaults to the Apple Silicon chip name, such as m4, or mac when it cannot be detected."
         }
       ]
     },
