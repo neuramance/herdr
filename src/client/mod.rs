@@ -150,7 +150,6 @@ use notifications::{handle_notify_with_notifiers, sound_from_notify_message};
 #[cfg(test)]
 use terminal_sessions::terminal_control_command_from_json;
 
-#[cfg(unix)]
 use std::collections::HashMap;
 use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

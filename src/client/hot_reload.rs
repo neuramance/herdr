@@ -10,7 +10,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 pub(super) const HOT_RELOAD_ENV: &str = "NERDR_HOT_RELOAD";
-pub(super) const HOT_RELOAD_CAPS_ENV: &str = "NERDR_HOT_RELOAD_CAPS";
+#[cfg(unix)]
+const HOT_RELOAD_CAPS_ENV: &str = "NERDR_HOT_RELOAD_CAPS";
 
 pub(super) fn is_hot_reload_resume() -> bool {
     std::env::var_os(HOT_RELOAD_ENV).is_some()
