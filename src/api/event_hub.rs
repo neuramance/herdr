@@ -1,6 +1,7 @@
 #[derive(Clone, Default)]
 pub struct EventHub {
     inner: std::sync::Arc<std::sync::Mutex<EventHubState>>,
+    pushed: std::sync::Arc<std::sync::Condvar>,
 }
 
 #[derive(Default)]
@@ -29,6 +30,18 @@ impl EventHub {
         if overflow > 0 {
             state.events.drain(0..overflow);
         }
+        drop(state);
+        self.pushed.notify_all();
+    }
+
+    pub(super) fn wait_after(&self, sequence: u64, timeout: std::time::Duration) {
+        let Ok(state) = self.inner.lock() else {
+            std::thread::sleep(timeout);
+            return;
+        };
+        let _ = self
+            .pushed
+            .wait_timeout_while(state, timeout, |state| state.next_sequence <= sequence);
     }
 
     pub fn events_after(&self, sequence: u64) -> Vec<(u64, crate::api::schema::EventEnvelope)> {
@@ -86,6 +99,20 @@ mod tests {
                 workspace_id: "workspace_1".into(),
             },
         }
+    }
+
+    #[test]
+    fn wait_after_returns_for_past_and_concurrent_events() {
+        let hub = EventHub::default();
+        let timeout = std::time::Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| hub.wait_after(0, timeout));
+            hub.push(event());
+            waiter.join().unwrap();
+        });
+        hub.wait_after(0, timeout);
+        assert!(started.elapsed() < timeout);
     }
 
     #[test]

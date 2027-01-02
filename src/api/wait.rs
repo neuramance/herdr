@@ -522,7 +522,7 @@ fn wait_for_resolved_agent(
                 .map(AgentWaitOutcome::Response)
                 .map(Some);
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(last_event_sequence, CONNECTION_POLL_INTERVAL);
     }
 }
 
@@ -735,12 +735,19 @@ pub(super) fn wait_for_event(
         Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
     };
 
+    let mut next_sample = std::time::Instant::now();
     loop {
-        if should_stop_connection(stream, running)? {
-            return Ok(None);
-        }
-
-        match active.poll_for_wait(api_tx, event_hub) {
+        let seen_sequence = event_hub.current_sequence();
+        let polled = if std::time::Instant::now() >= next_sample {
+            if should_stop_connection(stream, running)? {
+                return Ok(None);
+            }
+            next_sample = std::time::Instant::now() + CONNECTION_POLL_INTERVAL;
+            active.poll_for_wait(api_tx, event_hub)
+        } else {
+            Ok(active.next_event(event_hub))
+        };
+        match polled {
             Ok(Some(event)) => return Ok(Some(wait_matched_response(&request_id, event))),
             Ok(None) => {}
             Err(mut response) if response.error.code == "pane_not_found" => {
@@ -765,7 +772,10 @@ pub(super) fn wait_for_event(
             ));
         }
 
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(
+            seen_sequence,
+            next_sample.saturating_duration_since(std::time::Instant::now()),
+        );
     }
 }
 

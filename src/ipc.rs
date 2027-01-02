@@ -14,12 +14,6 @@ type PrivateLocalListener = LocalListener;
 #[cfg(windows)]
 type PrivateLocalListener = crate::platform::PrivateLocalListener;
 
-pub(crate) enum LocalStreamRead {
-    Data,
-    Pending,
-    Closed,
-}
-
 pub(crate) enum LocalStreamReadCount {
     Data(usize),
     Pending,
@@ -194,20 +188,6 @@ pub(crate) fn bind_private_local_listener(path: &Path) -> io::Result<PrivateLoca
     }
 }
 
-pub(crate) fn poll_local_stream_read(
-    stream: &mut LocalStream,
-    buf: &mut [u8],
-) -> io::Result<LocalStreamRead> {
-    match poll_local_stream_read_count(stream, buf)? {
-        LocalStreamReadCount::Data(read) => {
-            let _ = read;
-            Ok(LocalStreamRead::Data)
-        }
-        LocalStreamReadCount::Pending => Ok(LocalStreamRead::Pending),
-        LocalStreamReadCount::Closed => Ok(LocalStreamRead::Closed),
-    }
-}
-
 pub(crate) fn poll_local_stream_read_count(
     stream: &mut LocalStream,
     buf: &mut [u8],
@@ -236,6 +216,30 @@ pub(crate) fn poll_local_stream_read_count(
                 Err(err) => Err(err),
             },
         }
+    }
+}
+
+pub(crate) fn wait_local_stream_readable(
+    stream: &LocalStream,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let LocalStream::UdSocket(stream) = stream;
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        match crate::platform::poll_fd_readable(stream.inner().as_raw_fd(), timeout_ms) {
+            Err(err) if err.kind() != io::ErrorKind::Interrupted => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = stream;
+        std::thread::sleep(timeout.min(std::time::Duration::from_millis(2)));
+        Ok(())
     }
 }
 

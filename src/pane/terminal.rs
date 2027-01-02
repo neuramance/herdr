@@ -25,6 +25,7 @@ mod windows_recent_fallback;
 #[cfg(test)]
 use super::cursor::CURSOR_POSITION_SETTLE;
 use super::cursor::{CursorPositionSettleState, DecscusrTracker};
+use super::tracked_escape::tracked_start;
 use super::{
     input::{
         configure_key_encoder, ghostty_key_event_from_terminal_key,
@@ -1438,11 +1439,12 @@ impl GhosttyPaneTerminal {
         // Those effects must not be delivered as live pane output.
         let _ = core.terminal.take_bell_count();
         let _ = core.terminal.take_clipboard_writes();
-        let has_esc_or_c1 = bytes
-            .iter()
-            .any(|&byte| byte == 0x1b || (0x90..=0x9f).contains(&byte));
-        let default_color_observation = (has_esc_or_c1 || !core.default_color_tracker.is_idle())
-            && core.default_color_tracker.observe(bytes);
+        let tracked = tracked_start(bytes);
+        let unskipped = |idle: bool, start: usize| if idle { start } else { 0 };
+        let default_color_start = unskipped(core.default_color_tracker.is_idle(), tracked.escape);
+        let default_color_observation = core
+            .default_color_tracker
+            .observe(&bytes[default_color_start..]);
         if shell_pid > 0 && default_color_observation {
             if let Some(owner_pgid) = current_transient_default_color_owner(shell_pid) {
                 core.transient_default_color_owner_pgid = Some(owner_pgid);
@@ -1453,8 +1455,9 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        if has_esc_or_c1 || !core.osc_debug_tracker.is_idle() {
-            core.osc_debug_tracker.observe(bytes);
+        let osc_debug_start = unskipped(core.osc_debug_tracker.is_idle(), tracked.escape);
+        if osc_debug_start < bytes.len() {
+            core.osc_debug_tracker.observe(&bytes[osc_debug_start..]);
             for event in core.osc_debug_tracker.drain_pending() {
                 debug!(
                     pane = pane_id.raw(),
@@ -1464,8 +1467,8 @@ impl GhosttyPaneTerminal {
                 );
             }
         }
-        let terminal_title_changed = (has_esc_or_c1 || !core.agent_osc_state.is_idle())
-            && core.agent_osc_state.observe(bytes);
+        let agent_osc_start = unskipped(core.agent_osc_state.is_idle(), tracked.escape);
+        let terminal_title_changed = core.agent_osc_state.observe(&bytes[agent_osc_start..]);
         let osc_seq = core.agent_osc_state.detection_seq();
         if self
             .agent_osc_seq
@@ -1476,24 +1479,28 @@ impl GhosttyPaneTerminal {
                 .store(osc_seq, std::sync::atomic::Ordering::Release);
         }
 
-        if has_esc_or_c1 || !core.kitty_keyboard.is_idle() {
-            core.kitty_keyboard.observe(bytes);
-        }
+        let kitty_keyboard_start = unskipped(core.kitty_keyboard.is_idle(), tracked.escape);
+        core.kitty_keyboard.observe(&bytes[kitty_keyboard_start..]);
         let mut terminal_responses = Vec::new();
-        if has_esc_or_c1 || !core.default_color_event_tracker.is_idle() {
-            core.default_color_event_tracker.observe(bytes);
+        let color_event_start =
+            unskipped(core.default_color_event_tracker.is_idle(), tracked.escape);
+        core.default_color_event_tracker
+            .observe(&bytes[color_event_start..]);
+        let c1_xtgettcap_start =
+            unskipped(core.c1_xtgettcap_tracker.is_idle(), tracked.escape_or_c1);
+        core.c1_xtgettcap_tracker
+            .observe(&bytes[c1_xtgettcap_start..]);
+        let mut c1_xtgettcap_responses = core.c1_xtgettcap_tracker.drain_pending();
+        for response in &mut c1_xtgettcap_responses {
+            response.end_offset += c1_xtgettcap_start;
         }
-        let c1_xtgettcap_responses = if has_esc_or_c1 || !core.c1_xtgettcap_tracker.is_idle() {
-            core.c1_xtgettcap_tracker.observe(bytes);
-            core.c1_xtgettcap_tracker.drain_pending()
-        } else {
-            Vec::new()
-        };
-        if has_esc_or_c1 || !core.decscusr_tracker.is_idle() {
-            core.decscusr_tracker.observe(bytes);
-        }
+        let decscusr_start = unskipped(core.decscusr_tracker.is_idle(), tracked.escape);
+        core.decscusr_tracker.observe(&bytes[decscusr_start..]);
         let in_progress_default_color_event = core.default_color_event_tracker.in_progress_event();
-        let default_color_events = core.default_color_event_tracker.drain_pending();
+        let mut default_color_events = core.default_color_event_tracker.drain_pending();
+        for event in &mut default_color_events {
+            event.end_offset += color_event_start;
+        }
         let synchronized_output_before = core
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
@@ -1519,9 +1526,8 @@ impl GhosttyPaneTerminal {
         windows_recent_fallback::update_after_write(&mut core);
         crate::render_prof::duration_since("pty.ghostty_write", write_started);
 
-        let has_kitty_graphics_sequence = has_esc_or_c1
-            && crate::kitty_graphics::is_enabled()
-            && contains_kitty_graphics_sequence(bytes);
+        let has_kitty_graphics_sequence = crate::kitty_graphics::is_enabled()
+            && contains_kitty_graphics_sequence(&bytes[tracked.escape..]);
         if has_kitty_graphics_sequence {
             debug!(pane = pane_id.raw(), "processed kitty graphics sequence");
         }

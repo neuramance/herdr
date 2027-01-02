@@ -279,46 +279,63 @@ impl ActiveSubscription {
         }
     }
 
-    pub(super) fn poll_batch(
+    pub(super) fn next_event(&mut self, event_hub: &EventHub) -> Option<serde_json::Value> {
+        match self {
+            Self::Event(subscription) => subscription.poll(event_hub),
+            Self::AgentStatusChanged(subscription) => {
+                serde_json::to_value(subscription.next_event(event_hub)?).ok()
+            }
+            Self::OutputMatched(_) | Self::ScrollChanged(_) => None,
+        }
+    }
+
+    pub(super) fn drain_events(
         &mut self,
-        api_tx: &ApiRequestSender,
         event_hub: &EventHub,
     ) -> Result<Vec<serde_json::Value>, ErrorBody> {
+        let mut matching = Vec::new();
         match self {
             Self::Event(subscription) => {
-                let events = subscription_events_after(event_hub, subscription.last_sequence)?;
-                let mut matching = Vec::new();
-                for (sequence, event) in events {
+                for (sequence, event) in
+                    subscription_events_after(event_hub, subscription.last_sequence)?
+                {
                     subscription.last_sequence = sequence;
                     if event.event == subscription.event_kind {
                         matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
                     }
                 }
-                Ok(matching)
             }
             Self::AgentStatusChanged(subscription) => {
-                let events = subscription_events_after(event_hub, subscription.last_sequence)?;
-                let mut matching = Vec::new();
-                for (sequence, event) in events {
+                for (sequence, event) in
+                    subscription_events_after(event_hub, subscription.last_sequence)?
+                {
                     subscription.last_sequence = sequence;
                     if let Some(event) = subscription.event_from_history(event) {
                         matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
                     }
                 }
-                if matching.is_empty() {
-                    if let Some(event) =
-                        subscription.poll_snapshot(api_tx, event_hub).ok().flatten()
-                    {
-                        matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
-                    }
-                }
-                Ok(matching)
             }
+            Self::OutputMatched(_) | Self::ScrollChanged(_) => {}
+        }
+        Ok(matching)
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        api_tx: &ApiRequestSender,
+        event_hub: &EventHub,
+    ) -> Result<Option<serde_json::Value>, ErrorBody> {
+        match self {
+            Self::Event(_) => Ok(None),
+            Self::AgentStatusChanged(subscription) => subscription
+                .poll_snapshot(api_tx, event_hub)
+                .ok()
+                .flatten()
+                .map(|event| serde_json::to_value(event).map_err(event_encoding_error))
+                .transpose(),
             // These subscriptions sample current state, not retained event history.
             // Keep their existing cadence even when a lifecycle batch was nonempty.
-            Self::OutputMatched(_) | Self::ScrollChanged(_) => {
-                Ok(self.poll(api_tx, event_hub).into_iter().collect())
-            }
+            Self::OutputMatched(_) | Self::ScrollChanged(_) => Ok(self.poll(api_tx, event_hub)),
         }
     }
 }
@@ -408,14 +425,21 @@ impl ActiveAgentStatusChangedSubscription {
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
     ) -> Result<Option<SubscriptionEventEnvelope>, ErrorResponse> {
-        for (sequence, event) in event_hub.events_after(self.last_sequence) {
-            self.last_sequence = sequence;
-            if let Some(event) = self.event_from_history(event) {
-                return Ok(Some(event));
-            }
+        if let Some(event) = self.next_event(event_hub) {
+            return Ok(Some(event));
         }
 
         self.poll_snapshot(api_tx, event_hub)
+    }
+
+    fn next_event(&mut self, event_hub: &EventHub) -> Option<SubscriptionEventEnvelope> {
+        for (sequence, event) in event_hub.events_after(self.last_sequence) {
+            self.last_sequence = sequence;
+            if let Some(event) = self.event_from_history(event) {
+                return Some(event);
+            }
+        }
+        None
     }
 
     fn event_from_history(
@@ -787,14 +811,11 @@ mod tests {
         .unwrap();
         event_hub.push(presentation_event(None));
         event_hub.push(workspace_focused_event("live"));
-        let events = subscription.poll_batch(&api_tx, &event_hub).unwrap();
+        let events = subscription.drain_events(&event_hub).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["data"]["workspace_id"], "setup");
         assert_eq!(events[1]["data"]["workspace_id"], "live");
-        assert!(subscription
-            .poll_batch(&api_tx, &event_hub)
-            .unwrap()
-            .is_empty());
+        assert!(subscription.drain_events(&event_hub).unwrap().is_empty());
         let ActiveSubscription::Event(subscription) = subscription else {
             panic!("expected lifecycle subscription");
         };
@@ -837,8 +858,7 @@ mod tests {
                 *agent_status = status;
                 event_hub.push(event);
             }
-            let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
-            let events = subscription.poll_batch(&api_tx, &event_hub).unwrap();
+            let events = subscription.drain_events(&event_hub).unwrap();
             let titles = events
                 .iter()
                 .map(|event| event["data"]["title"].as_str().unwrap())

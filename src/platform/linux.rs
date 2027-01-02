@@ -1188,10 +1188,11 @@ fn read_wsl_clipboard_image_with_command(
 }
 
 fn process_session_id(pid: u32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    fields.get(3)?.parse().ok()
+    if pid == 0 {
+        return None;
+    }
+    let session_id = unsafe { libc::getsid(pid as libc::pid_t) };
+    (session_id > 0).then_some(session_id)
 }
 
 #[cfg(test)]

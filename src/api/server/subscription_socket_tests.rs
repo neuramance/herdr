@@ -269,6 +269,41 @@ fn subscriptions_drain_retained_bursts_without_per_event_poll_delay() {
 }
 
 #[test]
+fn events_wake_subscribers_without_sampling_the_app_per_event() {
+    let mut test = SocketTest::new();
+    let mut app_requests = std::mem::replace(&mut test.api_rx, mpsc::unbounded_channel().1);
+    let served = Arc::new(AtomicU64::new(0));
+    let app_served = Arc::clone(&served);
+    std::thread::spawn(move || {
+        while let Some(request) = app_requests.blocking_recv() {
+            app_served.fetch_add(1, Ordering::Relaxed);
+            reply_to_probe(request);
+        }
+    });
+
+    let started = Instant::now();
+    let mut client = test.connect();
+    client.subscribe(
+        "storm",
+        json!([
+            {"type": "workspace.renamed"},
+            {"type": "pane.agent_status_changed", "pane_id": "pane_1"}
+        ]),
+    );
+    client.assert_started("storm");
+    for index in 0..50 {
+        test.hub.push(renamed_event(index));
+        client.assert_renames(index..index + 1, Instant::now() + RESPONSE_TIMEOUT);
+    }
+    let sampling_periods = started.elapsed().as_millis() / CONNECTION_POLL_INTERVAL.as_millis();
+    let setup_probe_and_first_sample = 2;
+    assert!(
+        u128::from(served.load(Ordering::Relaxed))
+            <= sampling_periods + setup_probe_and_first_sample
+    );
+}
+
+#[test]
 fn subscriptions_report_history_loss_before_sending_a_partial_stream() {
     assert_subscription_history_loss(false);
 }

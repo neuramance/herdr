@@ -18,8 +18,9 @@ use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_ou
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
-    poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
-    socket_file_identity, LocalStream, LocalStreamRead, SocketFileIdentity,
+    poll_local_stream_read_count, remove_socket_file_if_owned, set_local_stream_polling,
+    socket_file_identity, wait_local_stream_readable, LocalStream, LocalStreamReadCount,
+    SocketFileIdentity,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
@@ -417,8 +418,8 @@ fn handle_connection_with_stop(
             set_local_stream_polling(&mut stream, true)?;
             let mut byte = [0];
             while running.load(Ordering::Relaxed) {
-                match poll_local_stream_read(&mut stream, &mut byte)? {
-                    LocalStreamRead::Pending => {
+                match poll_local_stream_read_count(&mut stream, &mut byte)? {
+                    LocalStreamReadCount::Pending => {
                         // SSH can unlink an inherited socket after its bridge's lease closes.
                         lease.refresh()?;
                         std::thread::sleep(CONNECTION_POLL_INTERVAL);
@@ -643,37 +644,41 @@ fn read_initial_request_line_with_limits(
     set_local_stream_polling(stream, true)?;
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 8192];
 
     let result = loop {
-        let read = match poll_local_stream_read(stream, &mut byte) {
+        let read = match poll_local_stream_read_count(stream, &mut chunk) {
             Ok(read) => read,
             Err(err) => break Err(err),
         };
         match read {
-            LocalStreamRead::Closed => break Ok(None),
-            LocalStreamRead::Data => {
-                bytes.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break String::from_utf8(bytes)
-                        .map(Some)
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-                }
+            LocalStreamReadCount::Closed => break Ok(None),
+            LocalStreamReadCount::Data(count) => {
+                let newline = chunk[..count].iter().position(|&byte| byte == b'\n');
+                bytes.extend_from_slice(&chunk[..newline.unwrap_or(count)]);
                 if bytes.len() > max_bytes {
                     break Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "api request line is too large",
                     ));
                 }
+                if newline.is_some() {
+                    break String::from_utf8(bytes)
+                        .map(Some)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+                }
             }
-            LocalStreamRead::Pending => {
-                if Instant::now() >= deadline {
+            LocalStreamReadCount::Pending => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     break Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out reading api request",
                     ));
                 }
-                std::thread::sleep(CONNECTION_POLL_INTERVAL);
+                if let Err(err) = wait_local_stream_readable(stream, remaining) {
+                    break Err(err);
+                }
             }
         }
     };
@@ -858,13 +863,23 @@ fn stream_subscriptions(
         return Err(err);
     }
 
+    let mut next_sample = Instant::now();
     loop {
-        if should_stop_connection(&mut stream, running)? {
-            return Ok(());
+        let seen_sequence = event_hub.current_sequence();
+        let sample_due = Instant::now() >= next_sample;
+        if sample_due {
+            if should_stop_connection(&mut stream, running)? {
+                return Ok(());
+            }
+            next_sample = Instant::now() + CONNECTION_POLL_INTERVAL;
         }
-
         for subscription in &mut subscriptions {
-            let events = match subscription.poll_batch(api_tx, event_hub) {
+            let events = match subscription.drain_events(event_hub).and_then(|mut events| {
+                if sample_due && events.is_empty() {
+                    events.extend(subscription.sample(api_tx, event_hub)?);
+                }
+                Ok(events)
+            }) {
                 Ok(events) => events,
                 Err(error) => {
                     write_json_line_allow_disconnect(
@@ -889,7 +904,10 @@ fn stream_subscriptions(
                 }
             }
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(
+            seen_sequence,
+            next_sample.saturating_duration_since(Instant::now()),
+        );
     }
 }
 
@@ -1482,6 +1500,28 @@ mod tests {
         let response = thread.join().unwrap();
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_2");
+    }
+
+    #[test]
+    fn initial_request_line_spans_reads_and_enforces_its_limit() {
+        let line = "x".repeat(20_000);
+        for (limit, accepted) in [(line.len(), true), (line.len() - 1, false)] {
+            let (mut client, mut server, _path) = local_stream_pair("request-framing");
+            let sent = line.clone();
+            let writer = std::thread::spawn(move || {
+                let _ = client.write_all(sent.as_bytes());
+                let _ = client.write_all(b"\n");
+                client
+            });
+            let read =
+                read_initial_request_line_with_limits(&mut server, Duration::from_secs(5), limit);
+            if accepted {
+                assert_eq!(read.unwrap().as_deref(), Some(line.as_str()));
+            } else {
+                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+            writer.join().unwrap();
+        }
     }
 
     #[test]

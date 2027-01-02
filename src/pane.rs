@@ -32,6 +32,7 @@ mod kitty_keyboard;
 mod osc;
 mod state;
 mod terminal;
+mod tracked_escape;
 mod xtgettcap;
 
 use self::agent_detection::{
@@ -1844,6 +1845,7 @@ fn wait_for_processes_to_exit(
     timeout: std::time::Duration,
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
+    let mut poll_interval = std::time::Duration::from_millis(1);
     loop {
         let child_wait_completed =
             child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
@@ -1860,7 +1862,8 @@ fn wait_for_processes_to_exit(
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(poll_interval);
+        poll_interval = (poll_interval * 2).min(std::time::Duration::from_millis(20));
     }
 }
 
