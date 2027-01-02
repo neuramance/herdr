@@ -1,5 +1,6 @@
 use ratatui::layout::Rect;
 
+mod dither_chart;
 mod onboarding;
 mod panes;
 mod release_notes;
@@ -9,6 +10,11 @@ mod status;
 mod tab_surface;
 mod text;
 mod widgets;
+
+pub(crate) use self::dither_chart::{
+    dither_chart_accent, dither_chart_palette_signature, rasterize_dither_area_rgba,
+    render_dither_area_braille, DitherAreaChart,
+};
 
 pub(crate) use self::onboarding::{
     onboarding_welcome_continue_rect, ONBOARDING_DESCRIPTION, ONBOARDING_HELP_LABEL,

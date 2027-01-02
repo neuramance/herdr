@@ -1,5 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{
@@ -11,7 +9,7 @@ use std::time::{Duration, Instant};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
 };
 use serde::Deserialize;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -22,6 +20,10 @@ use super::{ClientShellConfig, ShellHitMap};
 use crate::app::state::Palette;
 use crate::client::events::ClientLoopEvent;
 use crate::kitty_graphics::{GraphicsOperation, GraphicsOutput, HostCellSize};
+use crate::ui::{
+    dither_chart_accent, dither_chart_palette_signature, rasterize_dither_area_rgba,
+    render_dither_area_braille, DitherAreaChart,
+};
 
 const RULE_CHUNK: &str = "────────────────────────────────────────────────────────────────";
 const TICK_INTERVAL: Duration = Duration::from_millis(320);
@@ -650,7 +652,7 @@ impl PulseMetricsState {
             feed_version: self.feed_version,
             feed_stale: self.feed_stale,
             feed_range_idx: self.active_range_index().unwrap_or(0),
-            palette_hash: palette_signature(palette),
+            palette_hash: dither_chart_palette_signature(palette),
         };
         let mut output = GraphicsOutput::default();
         if self.last_render_key == Some(key) {
@@ -731,28 +733,6 @@ fn canvas_pixel_dimensions(rect: Rect, cell_size: HostCellSize) -> (u32, u32) {
         ((raw_w as f32 * s).round() as u32).clamp(64, MAX_CANVAS_W),
         ((raw_h as f32 * s).round() as u32).clamp(64, MAX_CANVAS_H),
     )
-}
-
-fn palette_signature(palette: &Palette) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for color in [
-        palette.sidebar_bg,
-        palette.surface0,
-        palette.surface1,
-        palette.surface_dim,
-        palette.text,
-        palette.subtext0,
-        palette.overlay1,
-        palette.overlay0,
-        palette.accent,
-        palette.green,
-        palette.blue,
-        palette.yellow,
-        palette.red,
-    ] {
-        crate::protocol::color_to_u32(color).hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 struct DemoSeries {
@@ -1019,18 +999,6 @@ fn render_pulse_header(
     }
 }
 
-fn is_dark_palette(palette: &Palette) -> bool {
-    Rgba::from_color(palette.sidebar_bg, (17, 17, 17)).luma() < 0.45
-}
-
-fn accent_violet_ratatui(palette: &Palette) -> Color {
-    if is_dark_palette(palette) {
-        Color::Rgb(197, 171, 251)
-    } else {
-        Color::Rgb(124, 58, 237)
-    }
-}
-
 fn render_kpi_row(buffer: &mut Buffer, rect: Rect, pulse: &PulseMetricsState, palette: &Palette) {
     if rect.width < 10 {
         return;
@@ -1121,7 +1089,7 @@ fn render_footer_row(
         return;
     }
     let palette = ctx.palette;
-    let violet = accent_violet_ratatui(palette);
+    let active_accent = dither_chart_accent(palette);
     let start = rect.x.saturating_add(1);
     let usable = rect.width.saturating_sub(1);
     let end = start.saturating_add(usable);
@@ -1153,7 +1121,7 @@ fn render_footer_row(
         let tab_rect = Rect::new(cx, rect.y, w, 1);
         let style = if active_idx == Some(idx) {
             Style::default()
-                .fg(violet)
+                .fg(active_accent)
                 .bg(palette.surface0)
                 .add_modifier(Modifier::BOLD)
         } else if ctx.mouse_capture && ctx.hovered_range == Some(idx) {
@@ -1169,364 +1137,7 @@ fn render_footer_row(
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rgba(f32, f32, f32, f32);
-
-impl Rgba {
-    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
-        Self(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
-    }
-
-    fn from_color(color: Color, fallback: (u8, u8, u8)) -> Self {
-        let (r, g, b) = match color {
-            Color::Rgb(r, g, b) => (r, g, b),
-            _ => fallback,
-        };
-        Self::from_rgb(r, g, b)
-    }
-
-    fn with_alpha(self, a: f32) -> Self {
-        Self(self.0, self.1, self.2, a.clamp(0.0, 1.0))
-    }
-
-    fn luma(self) -> f32 {
-        0.2126 * self.0 + 0.7152 * self.1 + 0.0722 * self.2
-    }
-}
-
-struct ThemeColors {
-    dark: bool,
-    bg: Rgba,
-    divider: Rgba,
-    ref_line: Rgba,
-    violet_stroke: Rgba,
-    violet_fill: Rgba,
-}
-
-impl ThemeColors {
-    fn from_palette(palette: &Palette) -> Self {
-        let bg = Rgba::from_color(palette.sidebar_bg, (17, 17, 17));
-        let dark = bg.luma() < 0.45;
-        let surface_dim = Rgba::from_color(
-            palette.surface_dim,
-            if dark { (38, 38, 41) } else { (208, 208, 214) },
-        );
-        let muted = Rgba::from_color(
-            palette.overlay0,
-            if dark {
-                (119, 119, 119)
-            } else {
-                (113, 113, 122)
-            },
-        );
-        let (violet_stroke, violet_fill) = if dark {
-            (Rgba::from_rgb(197, 171, 251), Rgba::from_rgb(174, 146, 224))
-        } else {
-            (Rgba::from_rgb(124, 58, 237), Rgba::from_rgb(139, 92, 246))
-        };
-        let ref_line = muted.with_alpha(if dark { 0.56 } else { 0.42 });
-        let divider = surface_dim.with_alpha(if dark { 0.90 } else { 0.95 });
-        Self {
-            dark,
-            bg,
-            divider,
-            ref_line,
-            violet_stroke,
-            violet_fill,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AreaChartStyle {
-    stroke: Rgba,
-    fill: Rgba,
-    stroke_w: f32,
-    fill_top_alpha: f32,
-    show_nodes: bool,
-}
-
-struct Canvas {
-    w: usize,
-    h: usize,
-    buf: Vec<u8>,
-}
-
-impl Canvas {
-    fn new(w: u32, h: u32, fill: Rgba) -> Self {
-        let w = w as usize;
-        let h = h as usize;
-        let r = to_u8(fill.0);
-        let g = to_u8(fill.1);
-        let b = to_u8(fill.2);
-        let mut buf = vec![0u8; w * h * 4];
-        for px in buf.chunks_exact_mut(4) {
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-            px[3] = 255;
-        }
-        Self { w, h, buf }
-    }
-
-    #[inline]
-    fn blend(&mut self, x: i32, y: i32, c: Rgba) {
-        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || c.3 <= 0.001 {
-            return;
-        }
-        let idx = (y as usize * self.w + x as usize) * 4;
-        let a = c.3.clamp(0.0, 1.0);
-        let inv = 1.0 - a;
-        let dr = self.buf[idx] as f32 * (1.0 / 255.0);
-        let dg = self.buf[idx + 1] as f32 * (1.0 / 255.0);
-        let db = self.buf[idx + 2] as f32 * (1.0 / 255.0);
-        self.buf[idx] = to_u8(dr * inv + c.0 * a);
-        self.buf[idx + 1] = to_u8(dg * inv + c.1 * a);
-        self.buf[idx + 2] = to_u8(db * inv + c.2 * a);
-    }
-
-    fn draw_hline(&mut self, x0: f32, x1: f32, y: f32, color: Rgba) {
-        let iy = y.round() as i32;
-        let ix0 = x0.floor().max(0.0) as i32;
-        let ix1 = x1.ceil().min((self.w - 1) as f32) as i32;
-        for x in ix0..=ix1 {
-            self.blend(x, iy, color);
-        }
-    }
-
-    fn draw_vline(&mut self, x: f32, y0: f32, y1: f32, color: Rgba) {
-        let ix = x.round() as i32;
-        let iy0 = y0.floor().max(0.0) as i32;
-        let iy1 = y1.ceil().min((self.h - 1) as f32) as i32;
-        for y in iy0..=iy1 {
-            self.blend(ix, y, color);
-        }
-    }
-
-    fn draw_circle_fill(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
-        let bound = radius + 1.5;
-        let ix0 = ((cx - bound).floor() as i32).max(0);
-        let iy0 = ((cy - bound).floor() as i32).max(0);
-        let ix1 = ((cx + bound).ceil() as i32).min(self.w as i32 - 1);
-        let iy1 = ((cy + bound).ceil() as i32).min(self.h as i32 - 1);
-        for y in iy0..=iy1 {
-            let dy = y as f32 + 0.5 - cy;
-            for x in ix0..=ix1 {
-                let dx = x as f32 + 0.5 - cx;
-                let d = (dx * dx + dy * dy).sqrt();
-                let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend(x, y, color.with_alpha(color.3 * cov));
-                }
-            }
-        }
-    }
-
-    fn draw_cloudflare_area(
-        &mut self,
-        plot: (f32, f32, f32, f32),
-        samples: &[f32],
-        style: AreaChartStyle,
-    ) {
-        let (x0, y0, x1, y1) = plot;
-        let pw = (x1 - x0).max(1.0);
-        let ph = (y1 - y0).max(1.0);
-        let ix0 = x0.floor().max(0.0) as i32;
-        let ix1 = x1.ceil().min((self.w - 1) as f32) as i32;
-        let iy0 = (y0.floor() as i32 - 2).max(0);
-        let iy1 = (y1.ceil() as i32 + 1).min(self.h as i32 - 1);
-        let half = style.stroke_w * 0.5;
-        let tangents = monotone_tangents(samples);
-
-        for x in ix0..=ix1 {
-            let px = x as f32 + 0.5;
-            let u = ((px - x0) / pw).clamp(0.0, 1.0);
-            let du = 0.5 / pw;
-            let val = eval_monotone_cubic(samples, &tangents, u);
-            let val_prev = eval_monotone_cubic(samples, &tangents, (u - du).max(0.0));
-            let val_next = eval_monotone_cubic(samples, &tangents, (u + du).min(1.0));
-            let cy = y1 - val * ph;
-            let cy_prev = y1 - val_prev * ph;
-            let cy_next = y1 - val_next * ph;
-            let seg_lo = cy.min(cy_prev).min(cy_next);
-            let seg_hi = cy.max(cy_prev).max(cy_next);
-            let slope = (val_prev - val_next) * ph;
-            let inv_norm = 1.0 / (1.0 + slope * slope).sqrt();
-            let y_top = ((seg_lo - half - 1.5).floor() as i32).max(iy0);
-
-            for y in y_top..=iy1 {
-                let py = y as f32 + 0.5;
-                let dy = py - cy;
-                if py <= y1 && dy > -1.0 && style.fill_top_alpha > 0.0 {
-                    let edge_cov = (dy * inv_norm + 0.5).clamp(0.0, 1.0);
-                    let y_frac = ((y1 - py) / ph).clamp(0.0, 1.0);
-                    let a = style.fill_top_alpha * y_frac * edge_cov;
-                    if a > 0.002 {
-                        self.blend(x, y, style.fill.with_alpha(a));
-                    }
-                }
-                let dist_y = if py < seg_lo {
-                    seg_lo - py
-                } else if py > seg_hi {
-                    py - seg_hi
-                } else {
-                    0.0
-                };
-                let perp = (dy.abs() * inv_norm).max(dist_y);
-                let cov = (half + 0.55 - perp).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend(x, y, style.stroke.with_alpha(style.stroke.3 * cov));
-                }
-            }
-        }
-
-        if style.show_nodes && samples.len() >= 4 {
-            let step = (samples.len() / 7).max(2);
-            let mut idx = 0;
-            while idx < samples.len() {
-                let u = idx as f32 / (samples.len() - 1) as f32;
-                let nx = x0 + u * pw;
-                let ny = y1 - samples[idx] * ph;
-                self.draw_circle_fill(nx, ny, 2.2, style.stroke);
-                idx += step;
-            }
-            let last_y = y1 - samples[samples.len() - 1] * ph;
-            self.draw_circle_fill(x1, last_y, 2.4, style.stroke);
-        }
-    }
-}
-
-fn to_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
-fn monotone_tangents(samples: &[f32]) -> Vec<f32> {
-    let n = samples.len();
-    if n < 2 {
-        return vec![0.0; n];
-    }
-    let mut deltas = vec![0.0f32; n - 1];
-    for i in 0..(n - 1) {
-        deltas[i] = samples[i + 1] - samples[i];
-    }
-    let mut m = vec![0.0f32; n];
-    m[0] = deltas[0];
-    m[n - 1] = deltas[n - 2];
-    for i in 1..(n - 1) {
-        if deltas[i - 1] * deltas[i] <= 0.0 {
-            m[i] = 0.0;
-        } else {
-            m[i] = 0.5 * (deltas[i - 1] + deltas[i]);
-        }
-    }
-    for i in 0..(n - 1) {
-        let d = deltas[i];
-        if d.abs() < 1e-6 {
-            m[i] = 0.0;
-            m[i + 1] = 0.0;
-            continue;
-        }
-        let a = m[i] / d;
-        let b = m[i + 1] / d;
-        let h2 = a * a + b * b;
-        if h2 > 9.0 {
-            let tau = 3.0 / h2.sqrt();
-            m[i] = tau * a * d;
-            m[i + 1] = tau * b * d;
-        }
-    }
-    m
-}
-
-fn eval_monotone_cubic(samples: &[f32], tangents: &[f32], u: f32) -> f32 {
-    let n = samples.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if n == 1 {
-        return samples[0];
-    }
-    let pos = u.clamp(0.0, 1.0) * (n - 1) as f32;
-    let i = (pos.floor() as usize).min(n - 2);
-    let t = pos - i as f32;
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-    let h10 = t3 - 2.0 * t2 + t;
-    let h01 = -2.0 * t3 + 3.0 * t2;
-    let h11 = t3 - t2;
-    let v = h00 * samples[i] + h10 * tangents[i] + h01 * samples[i + 1] + h11 * tangents[i + 1];
-    let lo = samples[i].min(samples[i + 1]);
-    let hi = samples[i].max(samples[i + 1]);
-    v.clamp(lo, hi).clamp(0.0, 1.0)
-}
-
-struct PanelSpec<'a> {
-    points: &'a [f32],
-    ref_line: Option<f32>,
-    focus_index: Option<usize>,
-    stroke: Rgba,
-    fill: Rgba,
-    top_alpha: f32,
-}
-
-fn draw_cloudflare_panel(
-    canvas: &mut Canvas,
-    plot: (f32, f32, f32, f32),
-    spec: PanelSpec<'_>,
-    theme: &ThemeColors,
-) {
-    let points = spec.points;
-    if points.len() < 2 {
-        canvas.draw_hline(plot.0, plot.2, plot.3, theme.divider);
-        return;
-    }
-    if let Some(rl) = spec.ref_line {
-        let ry = plot.3 - rl.clamp(0.0, 1.0) * (plot.3 - plot.1);
-        canvas.draw_hline(plot.0, plot.2, ry, theme.ref_line);
-    }
-
-    let focus = spec
-        .focus_index
-        .unwrap_or_else(|| points.len().saturating_sub(1))
-        .min(points.len().saturating_sub(1));
-    let fu = focus as f32 / (points.len() - 1) as f32;
-    let fx = plot.0 + fu * (plot.2 - plot.0);
-    let fy = plot.3 - points[focus] * (plot.3 - plot.1);
-    if focus > 0 && focus + 1 < points.len() {
-        canvas.draw_vline(
-            fx,
-            plot.1,
-            plot.3,
-            spec.stroke
-                .with_alpha(spec.stroke.3 * if theme.dark { 0.42 } else { 0.34 }),
-        );
-    }
-    canvas.draw_cloudflare_area(
-        plot,
-        points,
-        AreaChartStyle {
-            stroke: spec.stroke,
-            fill: spec.fill,
-            stroke_w: 2.3,
-            fill_top_alpha: spec.top_alpha,
-            show_nodes: true,
-        },
-    );
-
-    if let Some((peak_idx, &peak_val)) = points.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
-    {
-        if peak_idx != focus && peak_val > points[focus] + 0.12 {
-            let pu = peak_idx as f32 / (points.len() - 1) as f32;
-            let px = plot.0 + pu * (plot.2 - plot.0);
-            let py = plot.3 - peak_val * (plot.3 - plot.1);
-            canvas.draw_circle_fill(px, py, 3.0, spec.stroke);
-        }
-    }
-
-    canvas.draw_circle_fill(fx, fy, 5.2, spec.stroke.with_alpha(spec.stroke.3 * 0.24));
-    canvas.draw_circle_fill(fx, fy, 3.8, spec.stroke);
-}
+const DEFAULT_GRID_LINES: &[f32] = &[0.5];
 
 fn rasterize_pulse_state(
     width: u32,
@@ -1534,54 +1145,40 @@ fn rasterize_pulse_state(
     pulse: &PulseMetricsState,
     palette: &Palette,
 ) -> Vec<u8> {
-    let theme = ThemeColors::from_palette(palette);
-    let mut canvas = Canvas::new(width, height, theme.bg);
-    let wf = width as f32;
-    let hf = height as f32;
-    let plot = (6.0, 8.0, wf - 8.0, hf - 6.0);
-    if plot.2 <= plot.0 + 24.0 || plot.3 <= plot.1 + 16.0 {
-        return canvas.buf;
-    }
-
     if pulse.feed_configured {
         let Some(range) = pulse.active_range() else {
-            canvas.draw_hline(plot.0, plot.2, plot.3, theme.divider);
-            return canvas.buf;
+            let empty = DitherAreaChart {
+                points: &[],
+                ref_line: None,
+                grid_lines: &[],
+                focus_index: None,
+                dim: 1.0,
+            };
+            return rasterize_dither_area_rgba(width, height, &empty, palette);
         };
-        let dim = if pulse.feed_stale { 0.58 } else { 1.0 };
-        let top_alpha = (if theme.dark { 0.56 } else { 0.34 }) * dim;
-        draw_cloudflare_panel(
-            &mut canvas,
-            plot,
-            PanelSpec {
-                points: &range.points,
-                ref_line: range.ref_line,
-                focus_index: range.focus_index,
-                stroke: theme.violet_stroke.with_alpha(dim),
-                fill: theme.violet_fill,
-                top_alpha,
+        let chart = DitherAreaChart {
+            points: &range.points,
+            ref_line: range.ref_line,
+            grid_lines: if range.ref_line.is_some() {
+                &[]
+            } else {
+                DEFAULT_GRID_LINES
             },
-            &theme,
-        );
+            focus_index: range.focus_index,
+            dim: if pulse.feed_stale { 0.58 } else { 1.0 },
+        };
+        rasterize_dither_area_rgba(width, height, &chart, palette)
     } else {
         let demo = sample_demo_series(pulse.tick);
-        let top_alpha = if theme.dark { 0.56 } else { 0.34 };
-        draw_cloudflare_panel(
-            &mut canvas,
-            plot,
-            PanelSpec {
-                points: &demo.points,
-                ref_line: Some(demo.p90),
-                focus_index: Some(demo.focus),
-                stroke: theme.violet_stroke,
-                fill: theme.violet_fill,
-                top_alpha,
-            },
-            &theme,
-        );
+        let chart = DitherAreaChart {
+            points: &demo.points,
+            ref_line: Some(demo.p90),
+            grid_lines: &[],
+            focus_index: Some(demo.focus),
+            dim: 1.0,
+        };
+        rasterize_dither_area_rgba(width, height, &chart, palette)
     }
-
-    canvas.buf
 }
 
 fn render_braille_fallback(
@@ -1590,56 +1187,36 @@ fn render_braille_fallback(
     pulse: &PulseMetricsState,
     palette: &Palette,
 ) {
-    let cols = usize::from(rect.width);
-    let rows = usize::from(rect.height);
-    if cols == 0 || rows == 0 {
-        return;
-    }
-    let sub_w = cols * 2;
-    let sub_h = rows * 4;
-    let mut dots = vec![0u8; cols * rows];
-    let violet = accent_violet_ratatui(palette);
-    let demo = sample_demo_series(pulse.tick);
-    let points: &[f32] = if pulse.feed_configured {
-        pulse
-            .active_range()
-            .map(|r| r.points.as_slice())
-            .unwrap_or(&[])
-    } else {
-        &demo.points
-    };
-    if points.len() >= 2 {
-        let tangents = monotone_tangents(points);
-        for sx in 0..sub_w {
-            let u = sx as f32 / (sub_w.saturating_sub(1).max(1)) as f32;
-            let v = eval_monotone_cubic(points, &tangents, u);
-            let sy = ((1.0 - v) * (sub_h.saturating_sub(1)) as f32).round() as usize;
-            let cx = sx / 2;
-            let cy = sy / 4;
-            let bit = match (sx % 2, sy % 4) {
-                (0, 0) => 0x01,
-                (0, 1) => 0x02,
-                (0, 2) => 0x04,
-                (1, 0) => 0x08,
-                (1, 1) => 0x10,
-                (1, 2) => 0x20,
-                (0, 3) => 0x40,
-                _ => 0x80,
+    if pulse.feed_configured {
+        let Some(range) = pulse.active_range() else {
+            let empty = DitherAreaChart {
+                points: &[],
+                ref_line: None,
+                grid_lines: &[],
+                focus_index: None,
+                dim: 1.0,
             };
-            dots[cy * cols + cx] |= bit;
-        }
-    }
-
-    for ry in 0..rows {
-        for rx in 0..cols {
-            let idx = ry * cols + rx;
-            let ch = char::from_u32(0x2800 + u32::from(dots[idx])).unwrap_or(' ');
-            if let Some(cell) = buffer.cell_mut((rect.x + rx as u16, rect.y + ry as u16)) {
-                let mut sym = [0u8; 4];
-                cell.set_symbol(ch.encode_utf8(&mut sym));
-                cell.set_style(Style::default().fg(violet).bg(palette.sidebar_bg));
-            }
-        }
+            render_dither_area_braille(buffer, rect, &empty, palette);
+            return;
+        };
+        let chart = DitherAreaChart {
+            points: &range.points,
+            ref_line: range.ref_line,
+            grid_lines: &[],
+            focus_index: range.focus_index,
+            dim: if pulse.feed_stale { 0.58 } else { 1.0 },
+        };
+        render_dither_area_braille(buffer, rect, &chart, palette);
+    } else {
+        let demo = sample_demo_series(pulse.tick);
+        let chart = DitherAreaChart {
+            points: &demo.points,
+            ref_line: Some(demo.p90),
+            grid_lines: &[],
+            focus_index: Some(demo.focus),
+            dim: 1.0,
+        };
+        render_dither_area_braille(buffer, rect, &chart, palette);
     }
 }
 
@@ -1677,17 +1254,6 @@ mod tests {
                 parse_loopback_http_url(rejected).is_none(),
                 "expected rejection for {rejected}"
             );
-        }
-    }
-
-    #[test]
-    fn monotone_cubic_never_overshoots_sharp_drop() {
-        let samples = [0.1, 0.1, 0.95, 0.95, 0.01, 0.01, 0.01];
-        let tangents = monotone_tangents(&samples);
-        for step in 0..=200 {
-            let u = step as f32 / 200.0;
-            let v = eval_monotone_cubic(&samples, &tangents, u);
-            assert!((0.01..=0.95).contains(&v), "overshoot at u={u}: {v}");
         }
     }
 
@@ -1738,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn rasterizes_compact_purple_canvas_in_dark_and_light_themes() {
+    fn rasterizes_compact_dither_canvas_in_dark_and_light_themes() {
         for palette in [Palette::catppuccin(), Palette::catppuccin_latte()] {
             let state = PulseMetricsState {
                 tick: 7,
@@ -1752,8 +1318,8 @@ mod tests {
                 distinct_rgb.insert((px[0], px[1], px[2]));
             }
             assert!(
-                distinct_rgb.len() > 25,
-                "expected rich gradient detail, got {}",
+                distinct_rgb.len() >= 10,
+                "expected multi-tier dither detail, got {}",
                 distinct_rgb.len()
             );
         }
